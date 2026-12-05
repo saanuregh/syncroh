@@ -18,3 +18,5 @@ postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 unicode-normalization.workspace = true
+cedar-policy.workspace = true
+miette.workspace = true

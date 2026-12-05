@@ -73,9 +73,48 @@ Only devices listed for a folder, directly or through a group, may read or write
 
 ## Policy files (`*.cedar`)
 
-Every `*.cedar` file at the top of the directory is stored with the spec and signed with it. In
-this release the files are listed and kept verbatim; their Cedar rules are parsed, validated and
-enforced in a later release. The file name must end in `.cedar`.
+Every `*.cedar` file at the top of the directory is stored with the spec and signed with it. The
+file name must end in `.cedar`. The files hold [Cedar](https://www.cedarpolicy.com/) rules that
+narrow what `cluster.toml` grants. Write only `forbid` rules.
+
+- `cluster.toml` already grants the basics: folder members may `Read`, `Write` and `Delete` in the
+  folder, receive-only members may only `Read`, and admins may `Admin` the cluster.
+- A `forbid` rule in a file overrides those grants.
+- A `permit` rule has no effect: a request is allowed only when `cluster.toml` alone would allow
+  it and no rule forbids it. `syncroh config check` warns about each `permit` rule.
+- A device that is not in the spec is refused everything, whatever the files say.
+- A rule that fails at run time denies the request.
+- Every file must parse and match the schema below. `syncroh config check` reports each problem
+  with its file, line and column. Errors make a device refuse the spec rather than skip the file;
+  warnings, such as a `permit` rule or text that mixes scripts (for example a Cyrillic `а` in
+  `"nas"`), do not. Templates (`?principal`, `?resource`) are not supported.
+
+Schema:
+
+```cedar
+entity Group;
+entity Device in [Group] { name: String };
+entity Folder;
+entity Cluster;
+type Request = { path: String };
+action Read, Write, Delete appliesTo { principal: Device, resource: Folder, context: Request };
+action Admin appliesTo { principal: Device, resource: Cluster, context: Request };
+```
+
+| Name | Value | Notes |
+| --- | --- | --- |
+| `Device` | key fingerprint, 96 hex digits without `sha384:` | `name` is the device name; parents are its groups. |
+| `Group` | group name | |
+| `Folder` | folder id | The resource of every `Read`, `Write` and `Delete`, including requests about one path in the folder. |
+| `Cluster` | `cluster` | The only resource of `Admin`. |
+| `context.path` | path relative to the folder root, separated by `/` | Empty when a request is about the whole folder or the cluster. |
+
+Example: keep the `private` directory of `photos` away from the `family` group.
+
+```cedar
+forbid (principal in Group::"family", action, resource in Folder::"photos")
+  when { context.path like "private/*" };
+```
 
 ## Admins and the recovery words
 

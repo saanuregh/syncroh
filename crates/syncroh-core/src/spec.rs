@@ -95,7 +95,8 @@ pub struct FolderEntry {
     pub receive_only: Vec<String>,
 }
 
-/// Policy text is kept verbatim here; task 5 parses and enforces it.
+/// One `*.cedar` file, kept verbatim so the signed spec holds exactly what the admin wrote;
+/// `policy::Authorizer` parses and enforces it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PolicyFile {
     pub name: String,

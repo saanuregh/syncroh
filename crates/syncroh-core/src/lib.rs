@@ -11,5 +11,6 @@ pub mod ignore;
 pub mod index;
 pub mod log;
 pub mod paths;
+pub mod policy;
 pub mod spec;
 mod wire;
