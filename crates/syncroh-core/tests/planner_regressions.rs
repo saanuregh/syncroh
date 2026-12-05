@@ -520,7 +520,7 @@ fn unignore_rescans_and_pulls_without_deleting() {
             case_insensitive: false,
             windows_names: true,
         },
-        is_ignored: IgnoreMatcher::new(|_| true),
+        is_ignored: IgnoreMatcher::new(|_, _| true),
         ..world.config()
     };
     let mut planner = world.build(config, world.local.clone());

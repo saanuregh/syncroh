@@ -69,7 +69,8 @@ fn first_sync_merges_identical_and_copies_different() {
         DiskState::File {
             content: Some(hash(2)),
             size: 10,
-            mtime_ns: 100 * SECOND
+            mtime_ns: 100 * SECOND,
+            exec: false,
         }
     );
     let OldFile::ConflictCopy(copy) = &plan.old else {
@@ -294,7 +295,8 @@ fn tombstoned_local_file_goes_to_trash_not_resent() {
         DiskState::File {
             content: Some(hash(1)),
             size: 10,
-            mtime_ns: 10 * SECOND
+            mtime_ns: 10 * SECOND,
+            exec: false,
         }
     );
     assert_eq!(sent_paths(&commands), vec![("new.jpg".to_owned(), false)]);

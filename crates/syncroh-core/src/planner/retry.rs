@@ -107,7 +107,7 @@ impl Planner {
         let in_scope: Vec<NfcPath> = self
             .failed
             .keys()
-            .filter(|path| scan.scope.covers(path))
+            .filter(|path| scan.covers(path))
             .cloned()
             .collect();
         for path in in_scope {

@@ -1,0 +1,301 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Regression tests for storage and scanner safety and upkeep: concurrent chmod, unseen
+//! paths, directory-only ignore patterns, temp cleanup and outboard removal.
+
+mod storage_support;
+
+use storage_support::*;
+
+#[test]
+fn replace_detects_concurrent_chmod() {
+    let root = local_root();
+    write_local(root.path(), "tool.sh", b"echo hi", T1);
+    let folder = open_local(LocalFs::new(), root.path());
+    let planned = expected(&scan_full(&folder), "tool.sh");
+    let target = root.path().join("tool.sh");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let replaced = replace_file(
+        &folder,
+        "tool.sh",
+        b"remote",
+        T2,
+        planned.clone(),
+        OldFile::Trash,
+    );
+    assert!(is_concurrent(&replaced), "{replaced:?}");
+    let metadata = folder.set_metadata(&MetadataPlan {
+        path: path("tool.sh"),
+        expected: planned.clone(),
+        mtime_ns: T3,
+        exec: false,
+    });
+    assert!(is_concurrent(&metadata), "{metadata:?}");
+    let deleted = folder.trash(&TrashPlan {
+        path: path("tool.sh"),
+        expected: planned,
+        old: OldFile::Trash,
+    });
+    assert!(is_concurrent(&deleted), "{deleted:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"echo hi");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(folder.list_trash().unwrap().is_empty());
+}
+
+#[test]
+fn scan_reports_unseen_paths_as_unknown() {
+    let root = local_root();
+    write_local(root.path(), "locked/inside.txt", b"private", T1);
+    write_local(root.path(), "caf\u{e9}.txt", b"composed", T1);
+    write_local(root.path(), "cafe\u{301}.txt", b"decomposed", T1);
+    write_local(root.path(), "plain.txt", b"plain", T1);
+    let locked = root.path().join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let folder = open_local(LocalFs::new(), root.path());
+    let report = scan_full(&folder);
+    let readable_anyway = fs::read_dir(&locked).is_ok();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut unknown = vec![path("caf\u{e9}.txt")];
+    if !readable_anyway {
+        unknown.push(path("locked"));
+    }
+    unknown.sort();
+    assert_eq!(report.result.unknown, unknown);
+    assert!(found(&report, "plain.txt").is_some());
+    assert!(found(&report, "locked").is_some());
+    assert!(found(&report, "locked/inside.txt").is_none() || readable_anyway);
+}
+
+#[test]
+fn ignore_matcher_uses_entry_kind() {
+    let rules = IgnoreRules::new(&["build/".to_owned()]).unwrap();
+    let matcher = rules.matcher();
+    assert!(matcher.matches(&path("build"), Kind::Dir));
+    assert!(!matcher.matches(&path("build"), Kind::File));
+    assert!(matcher.matches(&path("build/out.o"), Kind::File));
+
+    let root = local_root();
+    write_local(root.path(), "src/build", b"a file named build", T1);
+    write_local(root.path(), "build/out.o", b"object", T1);
+    let folder = open_local(LocalFs::new(), root.path());
+    let report = scan(&folder, &ScanScope::Full, &ScanOptions::new(&rules)).unwrap();
+    let paths: Vec<&str> = report
+        .result
+        .found
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(paths, ["src", "src/build"]);
+}
+
+#[test]
+fn open_removes_day_old_temp_entries() {
+    let root = local_root();
+    let folder = open_local(LocalFs::new(), root.path());
+    let mut temp = folder.create_temp().unwrap();
+    temp.write_at(0, b"partial transfer").unwrap();
+    let tmp = root.path().join(".syncroh/tmp");
+    let names = || -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(folder.clean_temp(now_s()).unwrap(), 0);
+    assert_eq!(names().len(), 2, "{:?}", names());
+    assert_eq!(folder.clean_temp(now_s() + 2 * DAY_S).unwrap(), 1);
+    assert_eq!(names(), ["case-probe"]);
+}
+
+#[test]
+fn full_scan_drops_outboards_of_gone_content() {
+    let root = local_root();
+    write_local(root.path(), "kept.txt", b"kept", T1);
+    write_local(root.path(), "gone.txt", b"gone", T1);
+    let folder = open_local(LocalFs::new(), root.path());
+    scan_full(&folder);
+    let outboard = |bytes: &[u8]| folder.load_outboard(&hash(bytes)).unwrap().is_some();
+    assert!(outboard(b"kept") && outboard(b"gone"));
+
+    fs::remove_file(root.path().join("gone.txt")).unwrap();
+    let rules = IgnoreRules::new(&[]).unwrap();
+    let scope = ScanScope::Paths(vec![path("gone.txt")]);
+    scan(&folder, &scope, &ScanOptions::new(&rules)).unwrap();
+    assert!(outboard(b"gone"), "only a full scan knows all content");
+    scan_full(&folder);
+    assert!(outboard(b"kept"));
+    assert!(!outboard(b"gone"));
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn replace_refuses_tampered_prepared_content() {
+    let root = local_root();
+    let folder = open_local(LocalFs::new(), root.path());
+    let wanted = b"remote bytes";
+    let forged = root
+        .path()
+        .join(".syncroh/tmp")
+        .join(format!("content-{}", hex(&hash(wanted))));
+    fs::write(&forged, b"forged bytes").unwrap();
+    let result = folder.replace(&ReplacePlan {
+        record: file_record("x.txt", wanted, T1, false),
+        expected: DiskState::Absent,
+        old: OldFile::Trash,
+    });
+    assert!(
+        matches!(result, Err(StorageError::ContentMissing { .. })),
+        "{result:?}"
+    );
+    assert!(!root.path().join("x.txt").exists());
+}
+
+#[test]
+fn failed_replace_creates_no_parents() {
+    let root = local_root();
+    let folder = open_local(LocalFs::new(), root.path());
+    let result = folder.replace(&ReplacePlan {
+        record: file_record("new/deep/x.txt", b"never fetched", T1, false),
+        expected: DiskState::Absent,
+        old: OldFile::Trash,
+    });
+    assert!(
+        matches!(result, Err(StorageError::ContentMissing { .. })),
+        "{result:?}"
+    );
+    assert!(!root.path().join("new").exists());
+}
+
+/// A crash between staging and the exchange, or between the exchange and the final
+/// metadata, leaves unfinished trash entries; opening the folder settles them from what
+/// their `data` holds, never from what was expected.
+#[test]
+fn unfinished_trash_entries_are_settled_on_open() {
+    use std::os::unix::fs::MetadataExt;
+    let root = local_root();
+    open_local(LocalFs::new(), root.path());
+    let trash = root.path().join(".syncroh/trash");
+    let pending = |id: &str, data: &[u8], staged: bool| {
+        let dir = trash.join(id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("data"), data).unwrap();
+        let mut meta = format!(
+            "syncroh-trash 1\npath=a.txt\ntrashed_at_s=100\nreason=replaced\nkind=file\nsize=3\nmtime_ns=0\ncontent={}\nstate=pending\n",
+            hex(&hash(b"old"))
+        );
+        if staged {
+            let ino = fs::metadata(dir.join("data")).unwrap().ino();
+            meta.push_str(&format!("staged_ino={ino}\n"));
+        }
+        fs::write(dir.join("meta"), meta).unwrap();
+    };
+    pending("100-1-1-1", b"what was really there", false);
+    pending("100-1-1-2", b"the new content, never exchanged", true);
+    let folder = open_local(LocalFs::new(), root.path());
+
+    let entries = folder.list_trash().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].id.as_str(), "100-1-1-1");
+    assert_eq!(entries[0].content, Some(hash(b"what was really there")));
+    assert_eq!(entries[0].size, 21);
+    assert!(!trash.join("100-1-1-2").exists());
+}
+
+#[test]
+fn scoped_scan_of_a_twin_directory_is_unknown() {
+    let root = local_root();
+    write_local(
+        root.path(),
+        "cafe\u{301}/x.txt",
+        b"in the decomposed one",
+        T1,
+    );
+    write_local(
+        root.path(),
+        "caf\u{e9}/other.txt",
+        b"in the composed one",
+        T1,
+    );
+    let folder = open_local(LocalFs::new(), root.path());
+    let rules = IgnoreRules::new(&[]).unwrap();
+    let scope = ScanScope::Paths(vec![path("caf\u{e9}/x.txt")]);
+    let report = scan(&folder, &scope, &ScanOptions::new(&rules)).unwrap();
+    assert!(report.result.found.is_empty(), "{report:?}");
+    assert_eq!(report.result.unknown, [path("caf\u{e9}/x.txt")]);
+}
+
+#[test]
+fn purge_continues_past_an_entry_it_cannot_remove() {
+    let root = local_root();
+    write_local(root.path(), "a.txt", b"a", T1);
+    write_local(root.path(), "b.txt", b"b", T1);
+    let folder = open_local(LocalFs::new(), root.path());
+    let report = scan_full(&folder);
+    let mut ids = Vec::new();
+    for name in ["a.txt", "b.txt"] {
+        let outcome = folder
+            .trash(&TrashPlan {
+                path: path(name),
+                expected: expected(&report, name),
+                old: OldFile::Trash,
+            })
+            .unwrap();
+        ids.push(outcome.trashed.unwrap());
+    }
+    // The first entry's directory loses write permission, so its files cannot be removed.
+    let stuck = root.path().join(".syncroh/trash").join(ids[0].as_str());
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+    let outcome = folder.purge_trash(now_s() + 31 * DAY_S, 30).unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    if fs::metadata(&stuck).is_ok() && outcome.failed.is_empty() {
+        eprintln!("skipped: running with permissions that ignore the mode bits");
+        return;
+    }
+    assert_eq!(outcome.purged, 1);
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].0, ids[0]);
+}
+
+async fn next_scope(scopes: &mut tokio::sync::mpsc::UnboundedReceiver<ScanScope>) -> ScanScope {
+    tokio::time::timeout(Duration::from_secs(5), scopes.recv())
+        .await
+        .expect("a scan request")
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_ignores_symlinks_and_sees_marker_removal() {
+    use syncroh_node::scan::{FolderWatcher, WatchSettings};
+    let root = local_root();
+    let outside = TempDir::new().unwrap();
+    fs::create_dir(outside.path().join("deep")).unwrap();
+    symlink(outside.path(), root.path().join("link")).unwrap();
+    let settings = WatchSettings {
+        debounce: Duration::from_millis(200),
+        full_rescan_every: Duration::from_secs(3600),
+    };
+    let (_watcher, mut scopes) = FolderWatcher::start(root.path(), settings).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::write(outside.path().join("deep/f"), b"outside").unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    fs::write(root.path().join("inside.txt"), b"inside").unwrap();
+    assert_eq!(
+        next_scope(&mut scopes).await,
+        ScanScope::Paths(vec![path("inside.txt")])
+    );
+
+    fs::remove_dir_all(root.path().join(".syncroh")).unwrap();
+    assert_eq!(next_scope(&mut scopes).await, ScanScope::Full);
+}

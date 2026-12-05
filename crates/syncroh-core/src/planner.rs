@@ -387,7 +387,8 @@ impl Planner {
     fn ignore_changed(&mut self, matcher: IgnoreMatcher, out: &mut Vec<Command>) {
         let mut unignored = Vec::new();
         for (path, entry) in &mut self.index {
-            let state = reevaluate(path, entry.local, |path| matcher.matches(path));
+            let kind = entry.record.kind;
+            let state = reevaluate(path, entry.local, |path| matcher.matches(path, kind));
             if state == LocalState::NeedsScan && entry.local != LocalState::NeedsScan {
                 unignored.push(path.clone());
             }

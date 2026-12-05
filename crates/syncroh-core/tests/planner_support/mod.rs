@@ -146,6 +146,7 @@ pub fn full_scan(files: Vec<ScannedFile>) -> Event {
     Event::Scanned(ScanResult {
         scope: ScanScope::Full,
         found: files,
+        unknown: Vec::new(),
     })
 }
 
@@ -240,6 +241,7 @@ pub fn scan_of(paths: &[&str], files: Vec<ScannedFile>) -> Event {
     Event::Scanned(ScanResult {
         scope: ScanScope::Paths(paths.iter().map(|name| path(name)).collect()),
         found: files,
+        unknown: Vec::new(),
     })
 }
 
@@ -320,5 +322,6 @@ pub fn file_state(content: u8, mtime_s: i64) -> DiskState {
         content: Some(hash(content)),
         size: 10,
         mtime_ns: mtime_s * SECOND,
+        exec: false,
     }
 }

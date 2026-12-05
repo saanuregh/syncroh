@@ -1,0 +1,165 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Fixtures shared by the store test binaries; each binary uses only some of them.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+use syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
+use syncroh_core::index::{
+    DeviceShort, FileRecord, IndexEntry, Kind, LocalState, SignedBatch, VersionVector,
+};
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::{AuthorProgress, AuthorState, ClonedAuthor, PlannerState};
+
+/// Table definitions copied from the store, for tests that inspect or damage the file.
+pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub const FOLDER_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("folder_state");
+pub const FOLDER_ENTRIES: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("folder_entries");
+pub const FOLDER_KNOWN: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("folder_known");
+pub const BATCHES: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
+    TableDefinition::new("batches");
+pub const LOG_ENTRIES: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("log_entries");
+
+/// A `limit` for `batches_from` that returns everything.
+pub const ALL: usize = usize::MAX;
+
+pub fn key(seed: u8) -> SigningKey {
+    SigningKey::from_seed(&Seed::from_bytes(&[seed; 32]), "device").unwrap()
+}
+
+pub fn fp(key: &SigningKey) -> Fingerprint {
+    key.public().fingerprint()
+}
+
+pub fn nfc(path: &str) -> NfcPath {
+    NfcPath::parse(path).unwrap()
+}
+
+pub fn record(path: &str, sequence: u64, size: u64) -> FileRecord {
+    let mut version = VersionVector::new();
+    version.bump(DeviceShort(7), sequence).unwrap();
+    FileRecord {
+        path: nfc(path),
+        kind: Kind::File,
+        deleted: false,
+        size,
+        mtime_ns: 1_700_000_000_000_000_000,
+        exec: false,
+        symlink_target: None,
+        content: Some([size as u8; 32]),
+        version: version.clone(),
+        content_version: version,
+        mode_version: VersionVector::new(),
+        modified_by: DeviceShort(7),
+        sequence,
+    }
+}
+
+pub fn entry(path: &str, sequence: u64) -> IndexEntry {
+    IndexEntry {
+        record: record(path, sequence, sequence),
+        local: LocalState::Present,
+        disk_name: None,
+    }
+}
+
+pub fn progress(author: &SigningKey, epoch: u64, next_seq: u64) -> AuthorState {
+    AuthorState {
+        author: fp(author),
+        progress: AuthorProgress { epoch, next_seq },
+    }
+}
+
+/// Sorted the way `Planner::state` produces it.
+pub fn sample_state() -> PlannerState {
+    let (a, b) = (key(1), key(2));
+    let mut progress = vec![
+        progress(&a, 10, 4),
+        progress(&a, 11, 2),
+        progress(&b, 10, 9),
+    ];
+    progress.sort_by_key(|state| (state.author, state.progress.epoch));
+    PlannerState {
+        epoch: 42,
+        next_seq: 6,
+        progress,
+        entries: vec![entry("a.txt", 1), entry("dir/b.txt", 2), entry("z", 3)],
+        unsent: vec![record("secret", 0, 5)],
+        pending: vec![record("x", 4, 1), record("x", 5, 2), record("a.txt", 7, 3)],
+        resyncing: true,
+        issued: vec![record("a.txt", 4, 1), record("z", 5, 2)],
+        cloned_identity: false,
+        cloned_authors: vec![ClonedAuthor { author: fp(&b) }],
+    }
+}
+
+pub fn records(first_seq: u64, len: u64) -> Vec<FileRecord> {
+    (0..len)
+        .map(|i| record(&format!("f{}", first_seq + i), first_seq + i, i))
+        .collect()
+}
+
+/// Signed for real; ML-DSA signatures are randomized, so two calls differ in signature only.
+pub fn batch(
+    author: &SigningKey,
+    folder: &str,
+    epoch: u64,
+    first_seq: u64,
+    len: u64,
+) -> SignedBatch {
+    let root = fp(&key(99));
+    let records = records(first_seq, len);
+    SignedBatch::sign(author, &root, folder.to_owned(), epoch, first_seq, records).unwrap()
+}
+
+pub fn db_path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("index.redb")
+}
+
+pub fn raw_get(path: &Path, table: TableDefinition<&str, &[u8]>, key: &str) -> Option<Vec<u8>> {
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let table = txn.open_table(table).unwrap();
+    table.get(key).unwrap().map(|value| value.value().to_vec())
+}
+
+/// Deletes a table, as in a version 1 file written before the table existed.
+pub fn raw_delete_table(db_path: &Path, table: TableDefinition<(&str, &[u8]), &[u8]>) {
+    let db = Database::open(db_path).unwrap();
+    let txn = db.begin_write().unwrap();
+    assert!(txn.delete_table(table).unwrap());
+    txn.commit().unwrap();
+}
+
+pub fn raw_set_format_version(path: &Path, version: u32) {
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_table(META)
+        .unwrap()
+        .insert("format_version", version.to_be_bytes().as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+pub fn table_names(path: &Path) -> Vec<String> {
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let mut names: Vec<String> = txn
+        .list_tables()
+        .unwrap()
+        .map(|table| table.name().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

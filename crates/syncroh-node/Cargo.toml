@@ -15,10 +15,20 @@ iroh.workspace = true
 noq-proto.workspace = true
 rustls.workspace = true
 aws-lc-rs.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 tracing.workspace = true
 thiserror.workspace = true
+blake3.workspace = true
+bao-tree.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+notify.workspace = true
+notify-debouncer-full.workspace = true
+ignore.workspace = true
+redb.workspace = true
+postcard = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+tempfile.workspace = true

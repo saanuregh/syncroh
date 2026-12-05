@@ -52,6 +52,9 @@ impl Planner {
             reject(&batch, reason, out);
             return;
         }
+        if batch.author == self.me && batch.epoch > self.config.epoch && self.resyncing() {
+            self.adopt_epoch_above(batch.epoch, out);
+        }
         if batch.author == self.me && batch.epoch >= self.config.epoch {
             self.check_own_batch(&batch, out);
             return;
@@ -202,6 +205,21 @@ impl Planner {
         while self.issued.len() > ISSUED_LIMIT {
             self.issued.pop_first();
         }
+    }
+
+    /// During a resync, a valid batch of this device's own in a newer epoch is most likely
+    /// its own from before the index was lost, relayed back: a store recreated while the clock
+    /// was behind can pick an epoch below its old ones. The planner moves past that epoch
+    /// instead of stopping as a clone, and the batch is then merged like any older own batch.
+    /// Outside a resync the same batch still stops the folder.
+    fn adopt_epoch_above(&mut self, seen: u64, out: &mut Vec<Command>) {
+        let Some(epoch) = seen.checked_add(1) else {
+            return;
+        };
+        self.config.epoch = epoch;
+        self.next_seq = 1;
+        self.issued.clear();
+        out.push(Command::RaiseEpoch { seen, epoch });
     }
 
     /// A batch with this device's identity in its current epoch or a newer one. Peers relay

@@ -415,6 +415,8 @@ impl Sim {
                 }
                 Command::RequestBatches(request) => self.start_pull(node, request),
                 Command::PauseFolder(reason) => self.nodes[node].paused = Some(reason),
+                // The epoch is part of the planner state the sim saves.
+                Command::RaiseEpoch { .. } => {}
                 Command::Report(event) => self.nodes[node].reports.push(event),
             }
         }
@@ -449,7 +451,15 @@ impl Sim {
         if !busy.is_empty() {
             self.queue_scan(node, ScanScope::Paths(busy));
         }
-        self.handle(node, Event::Scanned(ScanResult { scope, found }));
+        let unknown = self.nodes[node].fs.unknown(&scope);
+        self.handle(
+            node,
+            Event::Scanned(ScanResult {
+                scope,
+                found,
+                unknown,
+            }),
+        );
     }
 
     /// The node's process dies and starts again from its saved state; work in flight is lost.

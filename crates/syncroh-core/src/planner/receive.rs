@@ -58,8 +58,10 @@ impl Planner {
                 self.waiting.entry(path).or_default().push(remote);
                 continue;
             }
-            let ignored = route_incoming(&remote, |path| self.config.is_ignored.matches(path))
-                == IncomingRoute::RecordOnly;
+            let kind = remote.kind;
+            let ignored =
+                route_incoming(&remote, |path| self.config.is_ignored.matches(path, kind))
+                    == IncomingRoute::RecordOnly;
             let Some(entry) = entry else {
                 if ignored {
                     self.store(remote, LocalState::Ignored, None);

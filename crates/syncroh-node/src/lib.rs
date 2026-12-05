@@ -6,4 +6,7 @@
 
 pub use syncroh_core;
 
+pub mod scan;
+pub mod storage;
+pub mod store;
 pub mod transport;

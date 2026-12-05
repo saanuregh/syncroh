@@ -187,6 +187,50 @@ fn sim_index_reset_does_not_resurrect() {
     }
 }
 
+/// A directory one device cannot list keeps its files on every device: the scan reports it as
+/// unknown, so its entries are neither deleted there nor anywhere else. Once readable again,
+/// the folder converges as before.
+#[test]
+fn sim_unreadable_subtree_does_not_propagate_deletes() {
+    let faults = Faults::DEFAULT;
+    for seed in 0..16 {
+        let mut sim = sim::Sim::new(seed, GuardSettings::default(), faults, ops::setups());
+        let local = sim.node("local");
+        write_and_scan(&mut sim, local, "photos/a.jpg", 1);
+        write_and_scan(&mut sim, local, "photos/b.jpg", 2);
+        write_and_scan(&mut sim, local, "top.txt", 3);
+        assert!(sim.drain(), "seed {seed}: setup never settled");
+
+        sim.nodes[local].fs.set_unreadable("photos", true);
+        sim.queue_scan(local, ScanScope::Full);
+        assert!(sim.drain(), "seed {seed}: never settled while unreadable");
+        for node in &sim.nodes {
+            for name in ["photos/a.jpg", "photos/b.jpg"] {
+                let entry = node.planner.entry(&path(name)).expect("still known");
+                assert!(
+                    !entry.record.deleted,
+                    "seed {seed}: {} deleted {name}",
+                    node.name
+                );
+                assert!(
+                    node.fs.file(name).is_some(),
+                    "seed {seed}: {name} gone on {}",
+                    node.name
+                );
+            }
+        }
+
+        sim.nodes[local].fs.set_unreadable("photos", false);
+        sim.queue_scan(local, ScanScope::Full);
+        assert!(
+            sim.drain(),
+            "seed {seed}: never settled after it became readable"
+        );
+        let broken = check::converged(&sim);
+        assert!(broken.is_empty(), "seed {seed}: {broken:#?}");
+    }
+}
+
 /// Decision 30: "two live devices with the same ID are detected and stopped". `desk` and
 /// `desk2` run with the same device key, so their sequence numbers collide. Detected means a
 /// device stops the folder or rejects the clone's batches for something other than a

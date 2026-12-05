@@ -59,6 +59,8 @@ pub struct FakeFs {
     pub ever_held: BTreeSet<[u8; 32]>,
     /// Steps the planner should never have issued, such as a replace before its blocks.
     pub anomalies: Vec<String>,
+    /// Lookup keys of directories a scan cannot list, as after a permission change.
+    unreadable: BTreeSet<String>,
 }
 
 const TWO_SECONDS: i64 = 2 * SECOND;
@@ -85,7 +87,43 @@ impl FakeFs {
             user_lost: Vec::new(),
             ever_held: BTreeSet::new(),
             anomalies: Vec::new(),
+            unreadable: BTreeSet::new(),
         }
+    }
+
+    /// Makes the directory at `path` unlistable for scans, or listable again.
+    pub fn set_unreadable(&mut self, path: &str, unreadable: bool) {
+        let key = self.key(path);
+        if unreadable {
+            self.unreadable.insert(key);
+        } else {
+            self.unreadable.remove(&key);
+        }
+    }
+
+    fn below_unreadable(&self, key: &str) -> bool {
+        self.unreadable
+            .iter()
+            .any(|dir| key.starts_with(&format!("{dir}/")))
+    }
+
+    /// The unreadable directories a scan of `scope` runs into, which it reports as unknown.
+    pub fn unknown(&self, scope: &ScanScope) -> Vec<NfcPath> {
+        let reaches = |dir: &str| match scope {
+            ScanScope::Full => true,
+            ScanScope::Paths(roots) => roots.iter().any(|root| {
+                let root = self.key(root.as_str());
+                root == dir
+                    || root.starts_with(&format!("{dir}/"))
+                    || dir.starts_with(&format!("{root}/"))
+            }),
+        };
+        self.unreadable
+            .iter()
+            .filter(|dir| reaches(dir))
+            .filter_map(|dir| self.entries.get(dir))
+            .map(|(spelling, _)| NfcPath::normalize(spelling).unwrap())
+            .collect()
     }
 
     pub fn target(&self) -> Target {
@@ -202,8 +240,8 @@ impl FakeFs {
             .contains_key(&NfcPath::normalize(path).unwrap())
     }
 
-    /// Whether the entry at `path` is what the planner expects. Content, kind and size must
-    /// match; mtimes within the folder's 2 s tolerance (decision 53).
+    /// Whether the entry at `path` is what the planner expects. Content, kind, size and exec
+    /// bit must match; mtimes within the folder's 2 s tolerance (decision 53).
     fn matches(&self, path: &str, expected: &DiskState) -> bool {
         match (self.get(path).map(|(_, node)| node), expected) {
             (None, DiskState::Absent) => true,
@@ -212,16 +250,18 @@ impl FakeFs {
                     content,
                     size,
                     mtime_ns,
-                    ..
+                    exec,
                 }),
                 DiskState::File {
                     content: want,
                     size: want_size,
                     mtime_ns: want_mtime,
+                    exec: want_exec,
                 },
             ) => {
                 Some(*content) == *want
                     && size == want_size
+                    && exec == want_exec
                     && mtime_ns.abs_diff(*want_mtime) <= TWO_SECONDS.unsigned_abs()
             }
             (Some(Node::Dir { .. }), DiskState::Dir) => !self.has_children(path),
@@ -376,7 +416,7 @@ impl FakeFs {
     pub fn scan(&self, scope: &ScanScope) -> Vec<ScannedFile> {
         let mut found = Vec::new();
         for (key, (spelling, node)) in &self.entries {
-            if !self.in_scope(key, scope) {
+            if !self.in_scope(key, scope) || self.below_unreadable(key) {
                 continue;
             }
             let path = NfcPath::normalize(spelling).unwrap();

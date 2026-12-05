@@ -11,7 +11,7 @@ use super::publish::Change;
 use super::receive::publishes;
 use super::{
     Command, DiskState, Held, MetadataPlan, Op, Phase, Planner, ScanResult, ScanScope, ScannedFile,
-    Step,
+    StatusEvent, Step,
 };
 use crate::conflict::{Resolution, Side, conflict_copy_name};
 use crate::guard::DeleteSource;
@@ -29,7 +29,7 @@ struct ScanPlan {
 }
 
 impl Planner {
-    pub(super) fn on_scan(&mut self, now: Duration, scan: ScanResult, out: &mut Vec<Command>) {
+    pub(super) fn on_scan(&mut self, now: Duration, mut scan: ScanResult, out: &mut Vec<Command>) {
         let resync = match self.phase {
             Phase::Pulling | Phase::Stopped => return,
             Phase::AwaitingScan { .. } if scan.scope != ScanScope::Full => return,
@@ -37,10 +37,15 @@ impl Planner {
             Phase::Running => false,
         };
         self.phase = Phase::Running;
+        for path in &scan.unknown {
+            out.push(Command::Report(StatusEvent::NotScanned {
+                path: path.clone(),
+            }));
+        }
         let parked = self.check_failed(&scan, out);
         let mut plan = ScanPlan::default();
         let mut seen = BTreeSet::new();
-        for file in scan.found {
+        for file in std::mem::take(&mut scan.found) {
             seen.insert(file.path.clone());
             let unhashed = file.kind == Kind::File && file.content.is_none();
             let needs_scan = self
@@ -58,7 +63,7 @@ impl Planner {
             }
             if unhashed
                 || parked.contains(&file.path)
-                || self.config.is_ignored.matches(&file.path)
+                || self.config.is_ignored.matches(&file.path, file.kind)
                 || self.ops.contains_key(&file.path)
             {
                 continue;
@@ -84,7 +89,7 @@ impl Planner {
                 entry.missing_on_disk() == MissingAction::Pull
                     && self.waiting.contains_key(*path)
                     && !seen.contains(*path)
-                    && scan.scope.covers(path)
+                    && scan.covers(path)
                     && !self.ops.contains_key(*path)
             })
             .map(|(path, _)| path.clone())
@@ -97,7 +102,7 @@ impl Planner {
         for (path, entry) in &self.index {
             let skip = seen.contains(path)
                 || parked.contains(path)
-                || !scan.scope.covers(path)
+                || !scan.covers(path)
                 || self.ops.contains_key(path)
                 || self.ancestor_busy(path);
             if skip {
@@ -110,7 +115,7 @@ impl Planner {
             }
         }
         self.resync_paths
-            .retain(|path| seen.contains(path) || !scan.scope.covers(path));
+            .retain(|path| seen.contains(path) || !scan.covers(path));
         // A refused version of a path the cluster no longer has is simply gone.
         let gone: Vec<NfcPath> = self
             .unsent
@@ -118,7 +123,7 @@ impl Planner {
             .filter(|(path, record)| {
                 !record.deleted
                     && !seen.contains(*path)
-                    && scan.scope.covers(path)
+                    && scan.covers(path)
                     && !deletes.contains(path)
                     && !self.ancestor_busy(path)
             })

@@ -170,3 +170,37 @@ fn removed_author_content_neither_wins_nor_is_republished() {
     });
     assert!(!republished, "{commands:?}");
 }
+
+/// A store lost while the clock was behind picks a new epoch below this device's old ones.
+/// While resyncing, its own older batches relayed back from a higher epoch raise the epoch
+/// instead of stopping the folder; outside a resync the same batch still stops it.
+#[test]
+fn own_higher_epoch_batch_during_resync_raises_the_epoch() {
+    let world = World::new();
+    let old_own = || {
+        batch_in(
+            &world,
+            &world.local,
+            9,
+            1,
+            vec![record(&world.local, "a.jpg", Some(1), 10)],
+        )
+    };
+
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(Vec::new()));
+    planner.handle(at(1), Event::IndexReset { epoch: 2 });
+    let commands = planner.handle(at(2), old_own());
+    assert!(
+        commands.contains(&Command::RaiseEpoch { seen: 9, epoch: 10 }),
+        "{commands:?}"
+    );
+    assert!(!paused(&commands), "{commands:?}");
+    assert_eq!(planner.state().epoch, 10);
+    assert!(planner.entry(&path("a.jpg")).is_some());
+
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(Vec::new()));
+    let commands = planner.handle(at(1), old_own());
+    assert!(paused(&commands), "{commands:?}");
+}

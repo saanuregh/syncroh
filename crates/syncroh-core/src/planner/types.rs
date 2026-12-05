@@ -16,22 +16,25 @@ use crate::index::{FileRecord, IndexEntry, Kind, SignedBatch};
 use crate::paths::{InvalidReason, NfcPath};
 use crate::spec::EffectiveSpec;
 
-/// Answers whether a path matches the folder's ignore patterns.
+/// Answers whether an entry of this kind at this path matches the folder's ignore patterns;
+/// the kind lets a directory-only pattern such as `build/` leave a file named `build` alone.
 #[derive(Clone)]
-pub struct IgnoreMatcher(Arc<dyn Fn(&NfcPath) -> bool + Send + Sync>);
+pub struct IgnoreMatcher(Arc<MatchFn>);
+
+type MatchFn = dyn Fn(&NfcPath, Kind) -> bool + Send + Sync;
 
 impl IgnoreMatcher {
-    pub fn new(matches: impl Fn(&NfcPath) -> bool + Send + Sync + 'static) -> IgnoreMatcher {
+    pub fn new(matches: impl Fn(&NfcPath, Kind) -> bool + Send + Sync + 'static) -> IgnoreMatcher {
         IgnoreMatcher(Arc::new(matches))
     }
 
     /// Ignores nothing.
     pub fn none() -> IgnoreMatcher {
-        IgnoreMatcher::new(|_| false)
+        IgnoreMatcher::new(|_, _| false)
     }
 
-    pub fn matches(&self, path: &NfcPath) -> bool {
-        (self.0)(path)
+    pub fn matches(&self, path: &NfcPath, kind: Kind) -> bool {
+        (self.0)(path, kind)
     }
 }
 
@@ -80,11 +83,23 @@ pub(super) fn is_under(path: &NfcPath, root: &NfcPath) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// What a scan found; an indexed path in scope that is not in `found` is missing on disk.
+/// What a scan found; an indexed path in scope that is not in `found` is missing on disk,
+/// unless it is at or below a path in `unknown`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanResult {
     pub scope: ScanScope,
     pub found: Vec<ScannedFile>,
+    /// Paths the scan could not see, with everything below them: a mount boundary, an
+    /// unreadable directory, a name that shares its NFC form with another. Index entries there
+    /// are kept as they are, never deleted or pulled.
+    pub unknown: Vec<NfcPath>,
+}
+
+impl ScanResult {
+    /// The scan saw `path`: it is in scope and not below an unknown path.
+    pub(super) fn covers(&self, path: &NfcPath) -> bool {
+        self.scope.covers(path) && !self.unknown.iter().any(|root| is_under(path, root))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +153,7 @@ pub enum DiskState {
         content: Option<[u8; 32]>,
         size: u64,
         mtime_ns: i64,
+        exec: bool,
     },
     Dir,
     Symlink {
@@ -155,6 +171,7 @@ impl DiskState {
             record.content,
             record.size,
             record.mtime_ns,
+            record.exec,
             &record.symlink_target,
         )
     }
@@ -165,6 +182,7 @@ impl DiskState {
             file.content,
             file.size,
             file.mtime_ns,
+            file.exec,
             &file.symlink_target,
         )
     }
@@ -174,6 +192,7 @@ impl DiskState {
         content: Option<[u8; 32]>,
         size: u64,
         mtime_ns: i64,
+        exec: bool,
         target: &Option<String>,
     ) -> DiskState {
         match kind {
@@ -181,6 +200,7 @@ impl DiskState {
                 content,
                 size,
                 mtime_ns,
+                exec,
             },
             Kind::Dir => DiskState::Dir,
             Kind::Symlink => DiskState::Symlink {
@@ -189,7 +209,7 @@ impl DiskState {
         }
     }
 
-    /// Whether `record`'s content is what this state holds; mtime is metadata.
+    /// Whether `record`'s content is what this state holds; mtime and exec are metadata.
     pub(super) fn holds_content_of(&self, record: &FileRecord) -> bool {
         match (self, record.deleted) {
             (DiskState::Absent, deleted) => deleted,
@@ -334,6 +354,10 @@ pub enum StatusEvent {
     SigningFailed {
         message: String,
     },
+    /// A scan could not see this path or what is below it; its entries are kept unchanged.
+    NotScanned {
+        path: NfcPath,
+    },
     PolicyUnavailable {
         message: String,
     },
@@ -357,6 +381,15 @@ pub enum Command {
     /// [`Planner::state`]: super::Planner::state
     SendBatch(SignedBatch),
     RequestBatches(BatchRequest),
+    /// While resyncing, a batch of this device's own arrived from a newer epoch `seen`, left
+    /// from before its index was lost; the planner now signs in `epoch`, above it. The driver
+    /// stores the new epoch with [`Planner::state`] before any later `SendBatch` (decision 30).
+    ///
+    /// [`Planner::state`]: super::Planner::state
+    RaiseEpoch {
+        seen: u64,
+        epoch: u64,
+    },
     PauseFolder(PauseReason),
     Report(StatusEvent),
 }
