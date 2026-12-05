@@ -51,6 +51,10 @@ impl VersionVector {
         self.0.get(&device).copied().unwrap_or(0)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (DeviceShort, u64)> + '_ {
+        self.0.iter().map(|(&device, &counter)| (device, counter))
+    }
+
     /// Decision 30: the counter becomes max(counter + 1, unix time), so a device that lost its
     /// index still counts past its old values. Refuses rather than saturating: a saturated
     /// counter would never again produce a newer vector.
