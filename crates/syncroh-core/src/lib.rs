@@ -3,3 +3,5 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Sans-IO core of syncroh: no async runtime, network, or filesystem access.
+
+pub mod crypto;

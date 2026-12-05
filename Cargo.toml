@@ -30,7 +30,7 @@ notify = "=9.0.0"
 notify-debouncer-full = "=0.8.0"
 unicode-normalization = "=0.1.26"
 zeroize = "=1.9.2"
-bip39 = "=3.0.0"
+bip39 = { version = "=3.0.0", default-features = false }
 clap = "=4.6.10"
 tokio = "=1.54.1"
 tracing = "=0.1.44"
