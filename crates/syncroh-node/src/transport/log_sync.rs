@@ -44,6 +44,7 @@ pub(super) async fn exchange(
     let heads = trust.heads.clone();
     link.answer(Message::LogHeads { heads }).await?;
     let peer_heads = read_heads(recv).await?;
+    shared.note_peer_heads(link.peer, &peer_heads);
     let lacking = peer_heads.iter().any(|head| !trust.hashes.contains(head));
     let have = lacking.then(|| trust.hashes.iter().copied().collect());
     link.answer(Message::LogRequest { have }).await?;

@@ -1,0 +1,181 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The command line: noun, then verb (decision 20).
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "syncroh",
+    version,
+    about = "Post-quantum peer-to-peer folder sync",
+    after_help = "Every command except `init`, `device keygen` and `config check` talks to the \
+                  running daemon (`syncroh run`) over its local socket; `device key` reads the \
+                  key itself when no daemon runs."
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub paths: PathOptions,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Args)]
+pub struct PathOptions {
+    /// syncroh.toml [default: <config dir>/syncroh/syncroh.toml; --system: /etc/syncroh/syncroh.toml]
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Index and device key [default: <local data dir>/syncroh; --system: /var/lib/syncroh]
+    #[arg(long, global = true, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Daemon API socket [default: $XDG_RUNTIME_DIR/syncroh/api.sock; --system: /run/syncroh/api.sock]
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    /// Use the system service's default paths
+    #[arg(long, global = true)]
+    pub system: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a new cluster with this device as its first admin; shows the recovery words once
+    Init {
+        /// Read the recovery words from this file instead of generating new ones (automation)
+        #[arg(long, value_name = "FILE")]
+        words_file: Option<PathBuf>,
+        /// This device's name, when no syncroh.toml exists yet [default: the host name]
+        #[arg(long)]
+        name: Option<String>,
+        /// The cluster's name, recorded in its first log entry
+        #[arg(long, default_value = "home")]
+        cluster_name: String,
+    },
+    /// Run the daemon: sync folders and serve the local API
+    Run,
+    /// Show this device, its peers and folders
+    Status,
+    #[command(subcommand)]
+    Device(DeviceCommand),
+    #[command(subcommand)]
+    Folder(FolderCommand),
+    #[command(subcommand)]
+    Cluster(ClusterCommand),
+    #[command(subcommand)]
+    Admin(AdminCommand),
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    #[command(subcommand)]
+    Conflict(ConflictCommand),
+    #[command(subcommand)]
+    Trash(TrashCommand),
+}
+
+/// Devices in the cluster
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Print this device's [[device]] entry for cluster.toml
+    Key,
+    /// Write a new device key file (for sops, agenix or systemd credentials)
+    Keygen {
+        file: PathBuf,
+        /// The name to print in the [[device]] entry
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List the devices in the cluster spec
+    List,
+    /// Remove a device from the cluster spec and apply it
+    Remove { name: String },
+}
+
+/// Folders on this device
+#[derive(Debug, Subcommand)]
+pub enum FolderCommand {
+    /// Add a folder to syncroh.toml and start it
+    Add {
+        id: String,
+        path: PathBuf,
+        /// A gitignore-style pattern to leave unsynced; repeat for more
+        #[arg(long, value_name = "PATTERN")]
+        ignore: Vec<String>,
+    },
+    /// List this device's folders
+    List,
+    /// Remove a folder from syncroh.toml; its files stay
+    Remove { id: String },
+    /// Share a folder with devices in the cluster spec and apply it
+    Share {
+        id: String,
+        #[arg(required = true)]
+        devices: Vec<String>,
+    },
+    /// Confirm the deletes a folder's delete guard holds
+    Resume { id: String },
+}
+
+/// The cluster spec and membership log
+#[derive(Debug, Subcommand)]
+pub enum ClusterCommand {
+    /// Show what applying a spec directory would change, and record the log head it is based on
+    Diff { dir: PathBuf },
+    /// Sign a spec directory and append it to the membership log
+    Apply {
+        dir: PathBuf,
+        /// Read the recovery words from this file when the spec adds an admin
+        #[arg(long, value_name = "FILE")]
+        words_file: Option<PathBuf>,
+    },
+    /// Write the current spec to a directory
+    Export {
+        dir: PathBuf,
+        /// Overwrite existing files
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the membership log head and the spec it holds
+    Status,
+}
+
+/// Admin roles; adding an admin needs the recovery words
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Make a device an admin; needs the recovery words, and the device must have connected to
+    /// this one at least once (or run this on that device)
+    Promote {
+        name: String,
+        #[arg(long, value_name = "FILE")]
+        words_file: Option<PathBuf>,
+    },
+    /// Take a device's admin role away
+    Demote { name: String },
+}
+
+/// Configuration files
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Check syncroh.toml and, if given, a spec directory, offline
+    Check {
+        /// A cluster spec directory (cluster.toml and *.cedar)
+        spec_dir: Option<PathBuf>,
+    },
+}
+
+/// Conflict copies
+#[derive(Debug, Subcommand)]
+pub enum ConflictCommand {
+    /// List the conflict copies in this device's shared folders, read from their index
+    List,
+}
+
+/// Replaced and deleted files kept in a folder's .syncroh/trash
+#[derive(Debug, Subcommand)]
+pub enum TrashCommand {
+    /// List a folder's trash
+    List { folder: String },
+    /// Put a trash entry back, by its id or its path (the newest entry for that path)
+    Restore { folder: String, entry: String },
+}

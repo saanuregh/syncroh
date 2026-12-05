@@ -9,30 +9,37 @@
 //! secret value.
 //!
 //! A config that is read-only, such as one generated into the Nix store, is managed
-//! declaratively: [`add_folder`] and [`remove_folder`] refuse to edit it
+//! declaratively: [`add_folder`], [`remove_folder`] and [`set_cluster_root`] refuse to edit it
 //! ([`ConfigError::Managed`]). Read-only means no write permission bit is set, or this process
 //! may not write the file (a read-only mount answers `EROFS` even to root). Edits to an
 //! unmanaged file go through `toml_edit`, so comments and layout survive, and replace the file
 //! atomically.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use iroh::RelayUrl;
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
 #[cfg(unix)]
 use rustix::fs::{Access, access};
 use serde::Deserialize;
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::guard::GuardSettings;
 use syncroh_core::spec::parse_fingerprint;
-use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
 
 use crate::transport::Relays;
+
+mod edit;
+
+pub use edit::{
+    PreparedEdit, add_folder, prepare_add_folder, prepare_cluster_root, prepare_new_config,
+    remove_folder, set_cluster_root,
+};
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
 pub const DEFAULT_MTIME_TOLERANCE_S: u64 = 2;
@@ -71,6 +78,8 @@ pub enum ConfigError {
     FolderExists { path: PathBuf, id: String },
     #[error("{path} lists no folder {id:?}")]
     FolderMissing { path: PathBuf, id: String },
+    #[error("{path} already pins cluster root sha384:{root}")]
+    RootExists { path: PathBuf, root: Fingerprint },
 }
 
 /// A parsed and validated `syncroh.toml`.
@@ -98,6 +107,9 @@ pub struct NetworkSettings {
     pub local_discovery: bool,
     /// 0 picks a free port.
     pub port: u16,
+    /// `[network.addresses]`: fixed direct addresses of other devices by EndpointId, for
+    /// networks without relays or mDNS.
+    pub addresses: Vec<EndpointAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +198,8 @@ struct RawNetwork {
     local_discovery: bool,
     #[serde(default)]
     port: u16,
+    #[serde(default)]
+    addresses: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for RawNetwork {
@@ -195,6 +209,7 @@ impl Default for RawNetwork {
             relay_token_file: None,
             local_discovery: true,
             port: 0,
+            addresses: BTreeMap::new(),
         }
     }
 }
@@ -283,9 +298,10 @@ impl RawConfig {
             .map_err(|error| invalid(format!("cluster.root: {error}")))?;
         let relays = match self.network.relays {
             RawRelays::Name(name) if name == "n0" => Relays::N0,
+            RawRelays::Name(name) if name == "none" => Relays::Disabled,
             RawRelays::Name(name) => {
                 return Err(invalid(format!(
-                    "network.relays: {name:?} is neither \"n0\" nor a list of relay URLs"
+                    "network.relays: {name:?} is neither \"n0\", \"none\" nor a list of relay URLs"
                 )));
             }
             RawRelays::Urls(urls) if urls.is_empty() => {
@@ -302,6 +318,12 @@ impl RawConfig {
                     .collect::<Result<_, _>>()?,
             ),
         };
+        let addresses = self
+            .network
+            .addresses
+            .iter()
+            .map(|(id, addrs)| parse_address(id, addrs).map_err(&invalid))
+            .collect::<Result<_, _>>()?;
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut folders = Vec::with_capacity(self.folders.len());
@@ -360,10 +382,29 @@ impl RawConfig {
                 relay_token_file: self.network.relay_token_file,
                 local_discovery: self.network.local_discovery,
                 port: self.network.port,
+                addresses,
             },
             folders,
         })
     }
+}
+
+/// One `[network.addresses]` entry: an EndpointId in hex and its `ip:port` addresses.
+fn parse_address(id: &str, addrs: &[String]) -> Result<EndpointAddr, String> {
+    let endpoint = (id.len() == 64)
+        .then(|| id.parse::<EndpointId>().ok())
+        .flatten()
+        .ok_or_else(|| format!("network.addresses: {id:?} is not an EndpointId (64 hex digits)"))?;
+    let addrs = addrs
+        .iter()
+        .map(|addr| {
+            addr.parse::<SocketAddr>()
+                .map_err(|_| format!("network.addresses.{id}: {addr:?} is not an ip:port address"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(addrs
+        .into_iter()
+        .fold(EndpointAddr::new(endpoint), EndpointAddr::with_ip_addr))
 }
 
 /// The cluster spec's rule for folder ids, so every id the spec can share is configurable.
@@ -386,210 +427,4 @@ pub fn is_managed(path: &Path) -> Result<bool, ConfigError> {
     #[cfg(not(unix))]
     let managed = meta.permissions().readonly();
     Ok(managed)
-}
-
-/// Appends a `[[folder]]` table. Settings at their defaults are left out.
-pub fn add_folder(path: &Path, folder: &FolderConfig) -> Result<(), ConfigError> {
-    prepare_add_folder(path, folder)?.commit()
-}
-
-/// Checks that `folder` can be added (the config is not managed, the id and path are free and
-/// valid) and returns the edited file, written only by [`PreparedEdit::commit`].
-pub fn prepare_add_folder(path: &Path, folder: &FolderConfig) -> Result<PreparedEdit, ConfigError> {
-    let Some(folder_path) = folder.path.to_str() else {
-        return Err(ConfigError::Invalid {
-            path: path.to_owned(),
-            message: format!(
-                "folder {:?}: path {} is not valid UTF-8, which syncroh.toml cannot hold",
-                folder.id,
-                folder.path.display()
-            ),
-        });
-    };
-    prepare(path, |doc| {
-        let folders = doc
-            .entry("folder")
-            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
-        let Some(folders) = folders.as_array_of_tables_mut() else {
-            return Err(EditRefusal::NotFolderList);
-        };
-        if folders
-            .iter()
-            .any(|table| table_id(table) == Some(&folder.id))
-        {
-            return Err(EditRefusal::Exists(folder.id.clone()));
-        }
-        folders.push(folder_table(folder, folder_path));
-        Ok(())
-    })
-}
-
-/// Removes the `[[folder]]` table with this id.
-pub fn remove_folder(path: &Path, id: &str) -> Result<(), ConfigError> {
-    prepare(path, |doc| {
-        let Some(folders) = doc.get_mut("folder").and_then(Item::as_array_of_tables_mut) else {
-            return Err(EditRefusal::Missing(id.to_owned()));
-        };
-        let before = folders.len();
-        folders.retain(|table| table_id(table).map(String::as_str) != Some(id));
-        if folders.len() == before {
-            return Err(EditRefusal::Missing(id.to_owned()));
-        }
-        if folders.is_empty() {
-            doc.remove("folder");
-        }
-        Ok(())
-    })?
-    .commit()
-}
-
-enum EditRefusal {
-    NotFolderList,
-    Exists(String),
-    Missing(String),
-}
-
-fn table_id(table: &Table) -> Option<&String> {
-    match table.get("id")?.as_value()? {
-        toml_edit::Value::String(id) => Some(id.value()),
-        _ => None,
-    }
-}
-
-fn folder_table(folder: &FolderConfig, path: &str) -> Table {
-    let mut table = Table::new();
-    table["id"] = value(folder.id.as_str());
-    table["path"] = value(path);
-    if !folder.ignore.is_empty() {
-        let patterns: toml_edit::Array = folder.ignore.iter().map(String::as_str).collect();
-        table["ignore"] = value(patterns);
-    }
-    if folder.trash_days != DEFAULT_TRASH_DAYS {
-        table["trash_days"] = value(i64::from(folder.trash_days));
-    }
-    if folder.mtime_tolerance_s != DEFAULT_MTIME_TOLERANCE_S {
-        table["mtime_tolerance_s"] = value(clamp_i64(folder.mtime_tolerance_s));
-    }
-    if folder.delete_guard != GuardSettings::default() {
-        let guard = folder.delete_guard;
-        let mut inline = InlineTable::new();
-        inline.insert("percent", i64::from(guard.percent).into());
-        inline.insert("min_files", clamp_i64(guard.min_files).into());
-        inline.insert("window_s", clamp_i64(guard.window.as_secs()).into());
-        table["delete_guard"] = value(inline);
-    }
-    table
-}
-
-fn clamp_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// An edited `syncroh.toml` that validated, not yet written.
-#[derive(Debug)]
-pub struct PreparedEdit {
-    path: PathBuf,
-    text: String,
-}
-
-impl PreparedEdit {
-    /// Replaces the file atomically, refusing if it became managed meanwhile.
-    pub fn commit(self) -> Result<(), ConfigError> {
-        if is_managed(&self.path)? {
-            return Err(ConfigError::Managed { path: self.path });
-        }
-        replace_file(&self.path, self.text.as_bytes())
-    }
-}
-
-/// Reads, edits and validates the result as a [`Config`].
-fn prepare(
-    path: &Path,
-    change: impl FnOnce(&mut DocumentMut) -> Result<(), EditRefusal>,
-) -> Result<PreparedEdit, ConfigError> {
-    if is_managed(path)? {
-        return Err(ConfigError::Managed {
-            path: path.to_owned(),
-        });
-    }
-    let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| ConfigError::Edit {
-        path: path.to_owned(),
-        source: Box::new(source),
-    })?;
-    change(&mut doc).map_err(|refusal| match refusal {
-        EditRefusal::NotFolderList => ConfigError::Invalid {
-            path: path.to_owned(),
-            message: "`folder` is not a list of [[folder]] tables".to_owned(),
-        },
-        EditRefusal::Exists(id) => ConfigError::FolderExists {
-            path: path.to_owned(),
-            id,
-        },
-        EditRefusal::Missing(id) => ConfigError::FolderMissing {
-            path: path.to_owned(),
-            id,
-        },
-    })?;
-    let edited = doc.to_string();
-    Config::parse(&edited, path)?;
-    Ok(PreparedEdit {
-        path: path.to_owned(),
-        text: edited,
-    })
-}
-
-/// Writes beside the real file (following a symlink, so the link stays) with its mode, owner
-/// and group, syncs, and renames over it.
-fn replace_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
-    let write_error = |path: &Path| {
-        let path = path.to_owned();
-        move |source| ConfigError::Write { path, source }
-    };
-    let target = fs::canonicalize(path).map_err(write_error(path))?;
-    let original = fs::metadata(&target).map_err(write_error(&target))?;
-    let temp = temp_path(&target);
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(contents)?;
-        keep_owner(&file, &original)?;
-        file.set_permissions(original.permissions())?;
-        file.sync_all()?;
-        fs::rename(&temp, &target)?;
-        crate::files::sync_parent(&target)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written.map_err(write_error(&target))
-}
-
-/// Gives the new file the original's owner and group; fails rather than change them.
-#[cfg(unix)]
-fn keep_owner(file: &fs::File, original: &fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let created = file.metadata()?;
-    if (created.uid(), created.gid()) == (original.uid(), original.gid()) {
-        return Ok(());
-    }
-    std::os::unix::fs::fchown(file, Some(original.uid()), Some(original.gid()))
-}
-
-#[cfg(not(unix))]
-fn keep_owner(_: &fs::File, _: &fs::Metadata) -> io::Result<()> {
-    Ok(())
-}
-
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    target.with_file_name(format!(".{name}.edit-{}", crate::storage::unique_suffix()))
 }

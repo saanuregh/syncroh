@@ -61,7 +61,7 @@ pub(super) async fn accept(
         },
         root: shared.root,
     };
-    verify_hello(&theirs, &transcript, Role::Dialer)?;
+    let dialer_key = verify_hello(&theirs, &transcript, Role::Dialer)?;
     let hello =
         sign_hello(&shared.identity, &transcript, Role::Acceptor).map_err(SessionError::Sign)?;
     write_frame(&mut send, &Message::Hello(hello)).await?;
@@ -106,6 +106,8 @@ pub(super) async fn accept(
     let worker = shared.clone();
     let update = blocking(move || worker.enroll(log, &entries)).await?;
     shared.log_updated(update, true).await;
+    shared.note_peer_heads(dialer.device, &heads);
+    shared.remember_key(dialer_key).await;
     let link = start_link(shared, conn, dialer.device, Role::Acceptor, send);
     go_live(shared, link, recv).await
 }

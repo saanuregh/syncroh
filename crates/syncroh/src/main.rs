@@ -2,8 +2,76 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use syncroh_node as _;
+//! The `syncroh` command: the daemon and the CLI that talks to it.
 
-fn main() {
-    println!("syncroh {}", env!("CARGO_PKG_VERSION"));
+/// `println!` that ends the process quietly when stdout is a closed pipe, as with
+/// `syncroh trash list docs | head`, instead of panicking.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::print_line(format_args!($($arg)*))
+    };
+}
+
+mod cli;
+mod client;
+mod cluster;
+mod commands;
+mod daemon;
+mod init;
+mod paths;
+mod spec_dir;
+mod words;
+
+use std::io::Write;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use cli::{Cli, Command};
+use paths::Paths;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let paths = Paths::resolve(&cli.paths)?;
+    match cli.command {
+        Command::Init {
+            words_file,
+            name,
+            cluster_name,
+        } => init::init(
+            &paths,
+            words_file.as_deref(),
+            name.as_deref(),
+            &cluster_name,
+        ),
+        Command::Run => daemon::run(&paths),
+        Command::Status => commands::status(&paths),
+        Command::Device(command) => commands::device(&paths, command),
+        Command::Folder(command) => commands::folder(&paths, command),
+        Command::Cluster(command) => cluster::cluster(&paths, command),
+        Command::Admin(command) => commands::admin(&paths, command),
+        Command::Config(command) => cluster::config(&paths, command),
+        Command::Conflict(command) => commands::conflict(&paths, command),
+        Command::Trash(command) => commands::trash(&paths, command),
+    }
+}
+
+fn print_line(line: std::fmt::Arguments<'_>) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "{line}") {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("writing to stdout: {error}");
+    }
 }

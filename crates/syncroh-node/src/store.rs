@@ -4,7 +4,7 @@
 
 //! The index store: one redb file per device holding each folder's planner state, the signed
 //! batches this device serves, the membership log, the device epoch, the scanner's hash
-//! cache and the node's device record.
+//! cache, the node's device record and the public keys of devices it has met.
 //!
 //! The store is synchronous; the node calls it from `spawn_blocking`. Every commit except the
 //! hash cache's is [`Durability::Immediate`], so such a method that returns `Ok` has reached
@@ -24,6 +24,7 @@ mod known;
 mod log;
 mod meta;
 mod migrate;
+mod peer_keys;
 
 pub use batches::BatchOutcome;
 pub use migrate::{MIGRATIONS, Migration};
@@ -34,7 +35,7 @@ use std::path::Path;
 use redb::{Database, Durability, ReadOnlyDatabase, ReadableDatabase, WriteTransaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use syncroh_core::crypto::Fingerprint;
+use syncroh_core::crypto::{Fingerprint, PublicKey};
 use syncroh_core::index::SignedBatch;
 use syncroh_core::log::{Entry, LogError, LogHash};
 use syncroh_core::paths::NfcPath;
@@ -343,6 +344,17 @@ impl Store {
         })
     }
 
+    /// Remembers a device's public key once its hello verified. Durable when it returns; a
+    /// caller that only wants new keys reads [`Store::peer_key`] first, to skip the commit.
+    pub fn put_peer_key(&self, key: &PublicKey) -> Result<(), StoreError> {
+        self.write(Durability::Immediate, |txn| peer_keys::put(txn, key))
+    }
+
+    /// The public key of a device this one has met, if any.
+    pub fn peer_key(&self, fingerprint: &Fingerprint) -> Result<Option<PublicKey>, StoreError> {
+        peer_keys::get(&self.db.begin_read()?, fingerprint)
+    }
+
     /// Every stored log entry in arrival order, which puts parents before children.
     pub fn log_entries(&self) -> Result<Vec<Entry>, StoreError> {
         log::entries(&self.db.begin_read()?)
@@ -390,6 +402,7 @@ fn create_tables(txn: &WriteTransaction) -> Result<(), StoreError> {
     txn.open_table(batches::BATCHES)?;
     txn.open_table(log::LOG_ENTRIES)?;
     txn.open_table(log::LOG_ORDER)?;
+    txn.open_table(peer_keys::PEER_KEYS)?;
     folder::create_tables(txn)?;
     txn.open_table(folder::row_table(known::KNOWN))?;
     Ok(())

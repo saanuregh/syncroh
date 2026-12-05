@@ -1,0 +1,311 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Fixtures for the CLI tests: devices with their config, state and socket in a tempdir, the
+//! real `syncroh` binary run against them, and daemons on localhost with relays and mDNS off
+//! that find each other through `[network.addresses]`.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::net::UdpSocket;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use syncroh_node::syncroh_core::crypto::{Seed, seed_to_words};
+pub use tempfile::TempDir;
+
+pub const WAIT: Duration = Duration::from_secs(60);
+
+pub fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_syncroh")
+}
+
+/// Writes the recovery words of the root seed `[seed; 32]`, readable by the owner only.
+pub fn write_words(path: &Path, seed: u8) {
+    let words = seed_to_words(&Seed::from_bytes(&[seed; 32])).join(" ");
+    fs::write(path, words + "\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A UDP port that was free a moment ago.
+pub fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Polls `check` until it returns true or [`WAIT`] passes.
+pub fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// One device's files: `syncroh.toml`, `state/`, `run/api.sock` and its folders.
+pub struct Device {
+    pub name: String,
+    pub dir: TempDir,
+    pub port: u16,
+}
+
+impl Device {
+    pub fn new(name: &str) -> Device {
+        Device {
+            name: name.to_owned(),
+            dir: TempDir::new().unwrap(),
+            port: free_port(),
+        }
+    }
+
+    pub fn path(&self, relative: &str) -> PathBuf {
+        self.dir.path().join(relative)
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.path("syncroh.toml")
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.path("run/api.sock")
+    }
+
+    /// `syncroh.toml` without `[cluster]`, for `init` to complete. `key_file` and the peers'
+    /// (EndpointId, port) pairs are optional.
+    pub fn write_config(&self, key_file: Option<&Path>, peers: &[(&str, u16)], root: Option<&str>) {
+        let mut text = format!("# test device\n[device]\nname = {:?}\n", self.name);
+        if let Some(key_file) = key_file {
+            text += &format!("key_file = {:?}\n", key_file.to_str().unwrap());
+        }
+        if let Some(root) = root {
+            text += &format!("\n[cluster]\nroot = {root:?}\n");
+        }
+        text += &format!(
+            "\n[network]\nrelays = \"none\"\nlocal_discovery = false\nport = {}\n",
+            self.port
+        );
+        if !peers.is_empty() {
+            text += "\n[network.addresses]\n";
+            for (endpoint_id, port) in peers {
+                text += &format!("{endpoint_id:?} = [\"127.0.0.1:{port}\"]\n");
+            }
+        }
+        fs::write(self.config_path(), text).unwrap();
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(binary());
+        command
+            .arg("--config")
+            .arg(self.config_path())
+            .arg("--state-dir")
+            .arg(self.path("state"))
+            .arg("--socket")
+            .arg(self.socket())
+            .args(args)
+            .env_remove("JOURNAL_STREAM")
+            .env_remove("NOTIFY_SOCKET")
+            .stdin(Stdio::null());
+        command
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Runs a command that must succeed; returns its stdout.
+    pub fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "{} {args:?} failed:\n{}{}",
+            self.name,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Runs a command that must fail; returns its stderr.
+    pub fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            !output.status.success(),
+            "{} {args:?} succeeded:\n{}",
+            self.name,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    /// `init` with the words of root seed `[seed; 32]`; returns the pinned root fingerprint.
+    pub fn init(&self, seed: u8) -> String {
+        let words = self.path("words.txt");
+        write_words(&words, seed);
+        let out = self.ok(&["init", "--words-file", words.to_str().unwrap()]);
+        field(&out, "root ").to_owned()
+    }
+
+    /// (fingerprint, EndpointId) from `device key`.
+    pub fn key(&self) -> (String, String) {
+        let out = self.ok(&["device", "key"]);
+        (quoted(&out, "fingerprint"), quoted(&out, "endpoint_id"))
+    }
+
+    /// Starts `syncroh run` and waits until its API answers.
+    pub fn start(&self) -> Daemon {
+        let log = fs::File::create(self.path("daemon.log")).unwrap();
+        let child = self
+            .command(&["run"])
+            .env("SYNCROH_LOG", "debug")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut daemon = Daemon {
+            child,
+            log: self.path("daemon.log"),
+        };
+        wait_until(&format!("{}'s daemon answers", self.name), || {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!(
+                    "{}'s daemon exited ({status}):\n{}",
+                    self.name,
+                    daemon.log()
+                );
+            }
+            self.run(&["status"]).status.success()
+        });
+        daemon
+    }
+
+    pub fn folder(&self, id: &str) -> PathBuf {
+        self.path(id)
+    }
+}
+
+/// A running `syncroh run`; stopped with SIGTERM when dropped.
+pub struct Daemon {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Daemon {
+    pub fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Stops the daemon with SIGTERM and waits for it; panics unless it exits cleanly.
+    pub fn stop(mut self) {
+        let status = self.terminate();
+        assert!(
+            status.success(),
+            "daemon exited with {status}:\n{}",
+            self.log()
+        );
+    }
+
+    fn terminate(&mut self) -> std::process::ExitStatus {
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                return self.child.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.terminate();
+        }
+    }
+}
+
+/// The rest of the first line starting with `prefix`.
+pub fn field<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("no line starting with {prefix:?} in:\n{text}"))
+}
+
+/// The quoted value of `key = "value"`.
+pub fn quoted(text: &str, key: &str) -> String {
+    let value = field(text, &format!("{key} = "));
+    value.trim_matches('"').to_owned()
+}
+
+/// Two daemons on localhost: `a` created the cluster (root seed 7) and is its admin; `b` uses
+/// a key file and was added to the spec by `a`, which enrolled it. Both run folder `docs`,
+/// shared between them.
+pub struct Pair {
+    pub a: Device,
+    pub b: Device,
+    pub daemon_a: Daemon,
+    pub daemon_b: Daemon,
+}
+
+impl Pair {
+    pub fn start() -> Pair {
+        let (a, b) = (Device::new("a"), Device::new("b"));
+        let key_file = b.path("b.key");
+        let keygen = a.ok(&[
+            "device",
+            "keygen",
+            key_file.to_str().unwrap(),
+            "--name",
+            "b",
+        ]);
+        let (b_fp, b_endpoint) = (
+            quoted(&keygen, "fingerprint"),
+            quoted(&keygen, "endpoint_id"),
+        );
+
+        a.write_config(None, &[(&b_endpoint, b.port)], None);
+        let root = a.init(7);
+        let (_, a_endpoint) = a.key();
+        b.write_config(Some(&key_file), &[(&a_endpoint, a.port)], Some(&root));
+
+        let daemon_a = a.start();
+        let daemon_b = b.start();
+        assert!(b.ok(&["status"]).contains("waiting for enrollment"));
+
+        a.ok(&["folder", "add", "docs", a.folder("docs").to_str().unwrap()]);
+        let spec = a.path("spec");
+        a.ok(&["cluster", "export", spec.to_str().unwrap()]);
+        let mut text = fs::read_to_string(spec.join("cluster.toml")).unwrap();
+        text += &format!(
+            "\n[[device]]\nname = \"b\"\nfingerprint = {b_fp:?}\nendpoint_id = \
+             {b_endpoint:?}\n\n[[folder]]\nid = \"docs\"\ndevices = [\"a\", \"b\"]\n"
+        );
+        fs::write(spec.join("cluster.toml"), text).unwrap();
+        a.ok(&["cluster", "apply", spec.to_str().unwrap()]);
+
+        wait_until("b is enrolled", || {
+            !b.ok(&["status"]).contains("waiting for enrollment")
+        });
+        b.ok(&["folder", "add", "docs", b.folder("docs").to_str().unwrap()]);
+        Pair {
+            a,
+            b,
+            daemon_a,
+            daemon_b,
+        }
+    }
+}

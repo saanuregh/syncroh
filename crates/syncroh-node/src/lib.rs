@@ -6,14 +6,17 @@
 
 pub use syncroh_core;
 
+pub mod api;
 pub mod config;
 mod files;
 pub mod keys;
 pub mod node;
 pub mod protocol;
 pub mod scan;
+pub mod spec_rules;
 pub mod storage;
 pub mod store;
+pub mod text;
 pub mod transfer;
 pub mod transport;
 

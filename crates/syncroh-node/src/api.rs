@@ -1,0 +1,459 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The local API (decision 40): how the CLI, and later a web UI or app, talk to the running
+//! daemon.
+//!
+//! - Transport: a Unix socket, by default `$XDG_RUNTIME_DIR/syncroh/api.sock`, and
+//!   `/run/syncroh/api.sock` for the system service. The socket is mode 0600 inside a
+//!   directory of mode 0700 that belongs to the daemon's user.
+//! - Every connection's peer credentials must name the daemon's own user id; any other user is
+//!   sent one refusal and disconnected before a request is read. Root gets no exception.
+//! - Framing as in `syncroh/1`: a u32 big-endian length, then a postcard body of at most
+//!   [`MAX_API_FRAME`] bytes. The client sends a [`Request`] carrying [`API_VERSION`]; the
+//!   daemon answers each with one [`Response`]. A connection may carry several requests.
+//! - One daemon per state directory: it holds an exclusive lock on `daemon.lock` there while
+//!   it runs ([`server::lock_state_dir`]), so a socket file found at start is stale and is
+//!   replaced, unless a live daemon still answers on it.
+//!
+//! The recovery words and the root key never cross the socket: for a change that needs the
+//! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan), signs its entries in its own
+//! short-lived process, and sends only the signed entries ([`Command::ClusterApply`]).
+
+#[cfg(unix)]
+pub mod server;
+
+#[cfg(unix)]
+mod handlers;
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use syncroh_core::crypto::Fingerprint;
+use syncroh_core::log::{Entry, EntryBody, LogHash};
+use syncroh_core::spec::ClusterSpec;
+
+#[cfg(unix)]
+pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
+
+/// The request format version; a daemon refuses any other.
+pub const API_VERSION: u32 = 1;
+/// The largest request or response body.
+pub const MAX_API_FRAME: usize = 1024 * 1024;
+/// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
+pub const PAGE_BYTES: usize = 256 * 1024;
+/// The socket's file name inside its directory.
+pub const SOCKET_FILE_NAME: &str = "api.sock";
+/// The lock file in the state directory that one daemon holds while it runs.
+pub const LOCK_FILE_NAME: &str = "daemon.lock";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub api: u32,
+    pub command: Command,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Command {
+    Status,
+    /// This device's fingerprint and EndpointId.
+    DeviceKey,
+    DeviceList,
+    /// Removes a device from the cluster spec and applies it.
+    DeviceRemove {
+        name: String,
+    },
+    /// Adds a folder to `syncroh.toml`; `path` must be absolute.
+    FolderAdd {
+        id: String,
+        path: PathBuf,
+        ignore: Vec<String>,
+    },
+    FolderList,
+    FolderRemove {
+        id: String,
+    },
+    /// Shares a folder in the cluster spec with these devices and applies it.
+    FolderShare {
+        id: String,
+        devices: Vec<String>,
+    },
+    FolderResume {
+        id: String,
+    },
+    /// The head's spec with `base` set to the head (`cluster export`, and `diff`'s left side).
+    ClusterExport,
+    /// What the root must sign before `spec`, which adds admins, can be applied.
+    PrepareAdminApply {
+        spec: ClusterSpec,
+    },
+    /// Appends `root_signed` (the signed entries of an [`Reply::AdminPlan`], or none), then
+    /// `spec`: signed here with this device's admin key unless the last root-signed entry is
+    /// already the spec update.
+    ClusterApply {
+        spec: ClusterSpec,
+        root_signed: Vec<Entry>,
+    },
+    ClusterStatus,
+    AdminDemote {
+        name: String,
+    },
+    /// One page of conflict copies, from row `start`; [`Reply::Conflicts`] names the next.
+    ConflictList {
+        start: usize,
+    },
+    /// One page of a folder's trash, from row `start`; [`Reply::Trash`] names the next.
+    TrashList {
+        folder: String,
+        start: usize,
+    },
+    TrashRestore {
+        folder: String,
+        id: String,
+    },
+    /// Re-reads `syncroh.toml`, as SIGHUP does.
+    Reload,
+}
+
+pub type Response = Result<Reply, ApiError>;
+
+/// A refused or failed request, with the error's whole cause chain as text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub message: String,
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl ApiError {
+    pub fn new(message: impl Into<String>) -> ApiError {
+        ApiError {
+            message: message.into(),
+        }
+    }
+
+    /// The error and each of its sources, joined by ": ".
+    pub fn from_error(error: &(dyn std::error::Error + 'static)) -> ApiError {
+        ApiError {
+            message: crate::text::error_chain(error),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Status(StatusReply),
+    DeviceKey(DeviceKey),
+    Devices(Vec<DeviceRow>),
+    Folders(Vec<FolderRow>),
+    Spec(ClusterSpec),
+    AdminPlan {
+        /// The parent of the first entry to sign, and the spec's required base.
+        head: LogHash,
+        /// The pinned root fingerprint (`sha384:...`); the CLI checks its key against it.
+        root: String,
+        /// Admin certificate bodies to sign in order, each on top of the previous one.
+        certificates: Vec<EntryBody>,
+        /// The spec update must be root-signed too, on top of the certificates.
+        sign_spec_as_root: bool,
+    },
+    /// Log entries appended, and the new head.
+    Applied {
+        entries: usize,
+        head: String,
+    },
+    ClusterStatus(ClusterStatusReply),
+    Conflicts {
+        rows: Vec<ConflictRow>,
+        /// The `start` of the next page, if any.
+        next: Option<usize>,
+    },
+    Trash {
+        rows: Vec<TrashRow>,
+        next: Option<usize>,
+    },
+    Restored {
+        path: String,
+    },
+    Reloaded(ReloadSummary),
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceKey {
+    pub name: String,
+    /// `sha384:` and 96 hex digits, as `cluster.toml` writes it.
+    pub fingerprint: String,
+    /// 64 hex digits, as `cluster.toml` writes it.
+    pub endpoint_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusReply {
+    pub device: DeviceKey,
+    pub enrolled: bool,
+    pub key_backend: String,
+    /// Connected peers by spec name.
+    pub peers: Vec<String>,
+    pub folders: Vec<FolderRow>,
+    /// The spec's admins; `status` warns while there is only one (decision 29).
+    pub admins: Vec<String>,
+    pub cluster_changes_conflict: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeviceRow {
+    pub name: String,
+    pub fingerprint: String,
+    pub endpoint_id: String,
+    pub groups: Vec<String>,
+    pub admin: bool,
+    pub this_device: bool,
+    pub connected: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FolderRow {
+    pub id: String,
+    pub path: PathBuf,
+    /// `running`, `paused: <reason>` or `failed: <reason>`.
+    pub state: String,
+    pub busy: bool,
+    pub pending_fetches: usize,
+    pub conflicts: usize,
+    pub not_scanned: usize,
+    /// Other devices the spec shares the folder with.
+    pub shared_with: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClusterStatusReply {
+    pub cluster_name: String,
+    pub head: String,
+    pub entries: usize,
+    /// The other branch heads while cluster changes conflict (decision 28).
+    pub other_heads: Vec<String>,
+    pub admins: Vec<String>,
+    pub folders: usize,
+    /// One row per device in the head's spec.
+    pub devices: Vec<DeviceHeadRow>,
+}
+
+/// Which spec version a device runs: the log heads it last announced to this device.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeviceHeadRow {
+    pub name: String,
+    pub this_device: bool,
+    pub connected: bool,
+    /// Empty when the device never exchanged logs with this one.
+    pub heads: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConflictRow {
+    pub folder: String,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TrashRow {
+    pub id: String,
+    pub path: String,
+    /// `replaced` or `deleted`.
+    pub reason: String,
+    /// `file`, `dir` or `symlink`.
+    pub kind: String,
+    pub size: u64,
+    pub trashed_at_s: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ReloadSummary {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub restarted: Vec<String>,
+    pub ignore_changed: Vec<String>,
+    pub needs_restart: Vec<String>,
+}
+
+/// `sha384:` and the hex digits, as `cluster.toml` writes a fingerprint.
+pub fn fingerprint_text(fingerprint: &Fingerprint) -> String {
+    format!("sha384:{fingerprint}")
+}
+
+/// Encodes one frame.
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let body = postcard::to_allocvec(value).map_err(io::Error::other)?;
+    let len = frame_len(body.len())?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&body);
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
+/// Decodes one frame of at most [`MAX_API_FRAME`] bytes.
+pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> io::Result<T> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len)?;
+    let len = check_len(u32::from_be_bytes(len))?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    decode(&body)
+}
+
+fn frame_len(len: usize) -> io::Result<u32> {
+    if len > MAX_API_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a {len}-byte API message exceeds the {MAX_API_FRAME}-byte limit"),
+        ));
+    }
+    Ok(len as u32)
+}
+
+fn check_len(len: u32) -> io::Result<usize> {
+    let len = len as usize;
+    frame_len(len)?;
+    Ok(len)
+}
+
+fn decode<T: for<'de> Deserialize<'de>>(body: &[u8]) -> io::Result<T> {
+    let (value, rest) = postcard::take_from_bytes(body)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !rest.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "API message has trailing bytes",
+        ));
+    }
+    Ok(value)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("no syncroh daemon answers at {path}; start it with `syncroh run`")]
+    NotRunning {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("talking to the daemon at {path}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("refusing the socket at {path}: it is served by user {server}, not this user ({own})")]
+    WrongServer {
+        path: PathBuf,
+        server: u32,
+        own: u32,
+    },
+    #[error("{0}")]
+    Daemon(ApiError),
+}
+
+/// Sends one command to the daemon at `socket` and waits for its answer.
+#[cfg(unix)]
+pub fn call(socket: &Path, command: Command) -> Result<Reply, ClientError> {
+    use std::os::unix::net::UnixStream;
+    let io_error = |source| ClientError::Io {
+        path: socket.to_owned(),
+        source,
+    };
+    let mut stream = UnixStream::connect(socket).map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ClientError::NotRunning {
+            path: socket.to_owned(),
+            source,
+        },
+        _ => io_error(source),
+    })?;
+    check_server_uid(&stream, socket)?;
+    let request = Request {
+        api: API_VERSION,
+        command,
+    };
+    let written = write_frame(&mut stream, &request);
+    drop(request);
+    // A daemon that refuses the connection answers before reading the request and closes it,
+    // so a failed write may still leave its refusal to read.
+    let response: Response = match (written, read_frame(&mut stream)) {
+        (_, Ok(response)) => response,
+        (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(io_error(error)),
+    };
+    response.map_err(ClientError::Daemon)
+}
+
+/// Refuses a socket served by another user, so a planted socket never receives a request.
+/// Linux reports the server's credentials; elsewhere the owner-only socket directory is the
+/// only guard.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn check_server_uid(
+    stream: &std::os::unix::net::UnixStream,
+    socket: &Path,
+) -> Result<(), ClientError> {
+    let credentials =
+        rustix::net::sockopt::socket_peercred(stream).map_err(|errno| ClientError::Io {
+            path: socket.to_owned(),
+            source: errno.into(),
+        })?;
+    let (server, own) = (credentials.uid.as_raw(), crate::files::effective_uid());
+    if server != own {
+        return Err(ClientError::WrongServer {
+            path: socket.to_owned(),
+            server,
+            own,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn check_server_uid(_: &std::os::unix::net::UnixStream, _: &Path) -> Result<(), ClientError> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn call(socket: &Path, _: Command) -> Result<Reply, ClientError> {
+    Err(ClientError::NotRunning {
+        path: socket.to_owned(),
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the local API needs Unix sockets; named pipes come later",
+        ),
+    })
+}
+
+/// Reads a whole frame from an async stream (the daemon's side).
+#[cfg(unix)]
+pub(crate) async fn read_frame_async<T: for<'de> Deserialize<'de>>(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> io::Result<T> {
+    use tokio::io::AsyncReadExt;
+    let len = check_len(reader.read_u32().await?)?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    decode(&body)
+}
+
+#[cfg(unix)]
+pub(crate) async fn write_frame_async<T: Serialize>(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    value: &T,
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut frame = Vec::new();
+    write_frame(&mut frame, value)?;
+    writer.write_all(&frame).await?;
+    writer.flush().await
+}

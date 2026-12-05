@@ -16,12 +16,12 @@ iroh-mdns-address-lookup.workspace = true
 noq-proto.workspace = true
 rustls.workspace = true
 aws-lc-rs.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tracing.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bao-tree.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "net"] }
 notify.workspace = true
 notify-debouncer-full.workspace = true
 ignore.workspace = true

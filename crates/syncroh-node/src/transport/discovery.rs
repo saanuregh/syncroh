@@ -4,12 +4,14 @@
 
 //! The production endpoint: n0 discovery (pkarr publishing and DNS lookup), mDNS on the local
 //! network, and relays from `[network]` in `syncroh.toml` (decision 8, design.md
-//! Configuration). Tests build their own endpoints without discovery or relays.
+//! Configuration). `relays = "none"` turns off relays and n0 discovery, leaving mDNS and the
+//! fixed `[network.addresses]`, for closed networks and for tests of the real binary.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
+use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{BindError, Endpoint, InvalidSocketAddr, presets};
-use iroh::{RelayMode, RelayUrl, SecretKey};
+use iroh::{EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 
 use super::{crypto_provider, quic_transport_config};
@@ -19,11 +21,13 @@ use crate::protocol::ALPN;
 /// iroh application's.
 const MDNS_SERVICE: &str = "syncroh";
 
-/// `network.relays`: n0's public relays, or a list of relay URLs.
+/// `network.relays`: n0's public relays, a list of relay URLs, or none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relays {
     N0,
     Urls(Vec<RelayUrl>),
+    /// No relays and no n0 discovery: devices are found by mDNS or `[network.addresses]`.
+    Disabled,
 }
 
 /// The `[network]` settings the endpoint needs.
@@ -36,6 +40,8 @@ pub struct NetworkConfig {
     pub local_discovery: bool,
     /// `network.port`; 0 picks a free port.
     pub port: u16,
+    /// `[network.addresses]`: fixed direct addresses of other devices.
+    pub addresses: Vec<EndpointAddr>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,15 +57,21 @@ pub enum BindEndpointError {
 }
 
 /// Binds the endpoint a device runs with: the syncroh TLS provider and QUIC limits, ALPN
-/// `syncroh/1`, n0 discovery, mDNS when enabled, and the configured relays.
+/// `syncroh/1`, n0 discovery unless relays are off, mDNS when enabled, the fixed addresses, and
+/// the configured relays.
 pub async fn bind_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpointError> {
-    let mut builder = Endpoint::builder(presets::N0)
+    let builder = match config.relays {
+        Relays::Disabled => Endpoint::builder(presets::Empty).relay_mode(RelayMode::Disabled),
+        Relays::N0 => Endpoint::builder(presets::N0),
+        Relays::Urls(urls) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls)),
+    };
+    let mut builder = builder
         .crypto_provider(crypto_provider())
         .transport_config(quic_transport_config())
         .secret_key(config.secret_key)
         .alpns(vec![ALPN.to_vec()]);
-    if let Relays::Urls(urls) = config.relays {
-        builder = builder.relay_mode(RelayMode::custom(urls));
+    if !config.addresses.is_empty() {
+        builder = builder.address_lookup(MemoryLookup::from_endpoint_info(config.addresses));
     }
     if config.local_discovery {
         builder = builder.address_lookup(MdnsAddressLookup::builder().service_name(MDNS_SERVICE));

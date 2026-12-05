@@ -10,18 +10,19 @@
 //! never hold up a runtime worker. Everything that only reads trust takes the [`Trust`]
 //! snapshot, swapped under a brief lock after each change.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use iroh::EndpointId;
 use iroh::endpoint::{Endpoint, VarInt};
-use syncroh_core::crypto::{Fingerprint, SigningKey};
+use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
 use syncroh_core::log::{Accepted, Entry, Log, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
 use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use super::session::Link;
 use super::{ContentLocator, SessionError, SessionEvent, close_code};
@@ -77,6 +78,9 @@ pub(crate) struct Shared {
     pub(crate) transfers: Transfers,
     pub(crate) outboards: OutboardCache,
     sessions: Mutex<HashMap<Fingerprint, Arc<Link>>>,
+    /// The log heads each peer last announced, kept after it disconnects (decision 26:
+    /// `cluster status` shows which spec version each device runs).
+    peer_heads: Mutex<BTreeMap<Fingerprint, Vec<LogHash>>>,
     next_link: AtomicU64,
     events: mpsc::Sender<SessionEvent>,
 }
@@ -122,6 +126,7 @@ impl Shared {
             transfers: Transfers::default(),
             outboards: OutboardCache::default(),
             sessions: Mutex::default(),
+            peer_heads: Mutex::default(),
             next_link: AtomicU64::new(0),
             events,
         })
@@ -171,6 +176,31 @@ impl Shared {
     pub(crate) fn locate(&self, id: &str, content: &[u8; 32]) -> Option<(FolderHandle, NfcPath)> {
         let folder = self.folder(id)?;
         Some((folder, (self.content)(id, content)?))
+    }
+
+    /// Records the heads `peer` announced in a log exchange or a later push.
+    pub(crate) fn note_peer_heads(&self, peer: Fingerprint, heads: &[LogHash]) {
+        lock(&self.peer_heads).insert(peer, heads.to_vec());
+    }
+
+    pub(crate) fn peer_heads(&self) -> BTreeMap<Fingerprint, Vec<LogHash>> {
+        lock(&self.peer_heads).clone()
+    }
+
+    /// Stores the public key of a device whose hello verified, so an admin can later certify
+    /// it. A failure only costs that ability, so it is logged rather than ending the session.
+    pub(crate) async fn remember_key(self: &Arc<Self>, key: PublicKey) {
+        let store = self.store.clone();
+        let stored = super::blocking(move || -> Result<(), crate::store::StoreError> {
+            if store.peer_key(&key.fingerprint())?.is_none() {
+                store.put_peer_key(&key)?;
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = stored {
+            warn!(error = %crate::text::error_chain(&error), "storing a peer's public key");
+        }
     }
 
     pub(crate) fn next_link_id(&self) -> u64 {

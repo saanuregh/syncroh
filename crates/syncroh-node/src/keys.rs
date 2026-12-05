@@ -170,10 +170,7 @@ pub fn load(
     key_file: Option<&Path>,
     store: &Store,
 ) -> Result<DeviceKeys, KeyError> {
-    let (backend, path) = match key_file {
-        Some(path) => (KeyBackend::KeyFile, path.to_owned()),
-        None => (KeyBackend::File, state_dir.join(KEY_FILE_NAME)),
-    };
+    let (backend, path) = key_location(state_dir, key_file);
     let recorded: Option<DeviceRecord> = store.device_record()?;
     let Some(recorded) = recorded else {
         let seed = match (backend, read_key_file(&path)) {
@@ -223,6 +220,15 @@ pub fn load(
         });
     }
     Ok(keys)
+}
+
+/// The backend and file the device key lives in: `key_file` when set, else `device.key` in
+/// the state directory.
+pub fn key_location(state_dir: &Path, key_file: Option<&Path>) -> (KeyBackend, PathBuf) {
+    match key_file {
+        Some(path) => (KeyBackend::KeyFile, path.to_owned()),
+        None => (KeyBackend::File, state_dir.join(KEY_FILE_NAME)),
+    }
 }
 
 /// Writes a new key file readable by its owner only (`syncroh device keygen`); fails if the

@@ -13,15 +13,15 @@
 //! 4. Log: heads, then missing entries, verified and stored before anything else
 //!    (`log_sync.rs`); then the session is registered, which checks membership again against
 //!    the updated spec and replaces an older session with the same device.
-//! 5. Ready: index and log messages on the control stream, block requests on their own
-//!    streams. New log heads may come at any time; the spec they lead to can end the session.
+//! 5. Ready (`live.rs`): index and log messages on the control stream, block requests on their
+//!    own streams. New log heads may come at any time; the spec they lead to can end the
+//!    session.
 //!
 //! 0-RTT: no protocol step acts on early data because neither side reads before the handshake
 //! completes. Dialing awaits the full handshake and never uses `into_0rtt`; accepting awaits
 //! `Accepting`, then setup runs. The `is_0rtt` checks on accepted streams are a backstop that a
 //! connection set up this way should never trip.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,12 +30,11 @@ use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::index::SignedBatch;
 use syncroh_core::planner::{BatchRequest, BlockRequest};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-use tracing::warn;
 
-use super::log_sync::{self, Intake, MAX_HEADS};
-use super::{MAX_BLOCK_STREAMS, SessionError, SessionEvent, Shared, blocking, close_code};
+use super::log_sync;
+use super::{SessionError, SessionEvent, Shared, close_code};
 use crate::protocol::{
     EXPORTER_LABEL, FrameError, Hello, Message, Party, Role, Transcript, read_frame, sign_hello,
     verify_hello, write_frame,
@@ -47,8 +46,6 @@ use crate::transfer::{self, Fetched, TransferError};
 const CONTROL_CAPACITY: usize = 256;
 /// Answers this side streams (batches, log entries); their tasks wait for room.
 const BULK_CAPACITY: usize = 16;
-/// Batches read from the store per page while answering a request.
-const BATCH_PAGE: usize = 64;
 
 pub(crate) enum Outgoing {
     Message(Message),
@@ -66,9 +63,9 @@ pub(crate) struct Link {
     control: mpsc::Sender<Message>,
     pub(crate) bulk: mpsc::Sender<Outgoing>,
     /// This side sent a batch request and awaits its `BatchesDone`.
-    batches_requested: AtomicBool,
+    pub(crate) batches_requested: AtomicBool,
     /// This side is answering the peer's batch request.
-    serving_batches: AtomicBool,
+    pub(crate) serving_batches: AtomicBool,
     /// This side is answering the peer's log request.
     pub(crate) serving_log: AtomicBool,
 }
@@ -252,10 +249,11 @@ async fn setup(
         write_frame(&mut send, &Message::Hello(hello.clone())).await?;
     }
     let theirs = read_hello(&mut recv).await?;
-    verify_hello(&theirs, &transcript, role.other())?;
+    let peer_key = verify_hello(&theirs, &transcript, role.other())?;
     if role == Role::Acceptor {
         write_frame(&mut send, &Message::Hello(hello)).await?;
     }
+    shared.remember_key(peer_key).await;
 
     let link = start_link(shared, conn, peer, role, send);
     log_sync::exchange(shared, &link, &mut recv).await?;
@@ -321,8 +319,11 @@ pub(super) async fn go_live(
     shared.register(&link)?;
     let peer = link.peer;
     shared.emit(SessionEvent::PeerConnected { peer }).await;
-    tokio::spawn(read_loop(shared.clone(), link.clone(), recv));
-    tokio::spawn(accept_block_streams(shared.clone(), link.clone()));
+    tokio::spawn(super::live::read_loop(shared.clone(), link.clone(), recv));
+    tokio::spawn(super::live::accept_block_streams(
+        shared.clone(),
+        link.clone(),
+    ));
     Ok(Session {
         shared: shared.clone(),
         link,
@@ -373,226 +374,4 @@ fn spawn_writer(
         let _ = send.finish();
     });
     (control, bulk)
-}
-
-async fn read_loop(shared: Arc<Shared>, link: Arc<Link>, mut recv: RecvStream) {
-    let mut log_intake: Option<Intake> = None;
-    let error = loop {
-        match read_frame(&mut recv).await {
-            Ok(Some(message)) => {
-                if let Err(error) = handle(&shared, &link, &mut log_intake, message).await {
-                    break error;
-                }
-            }
-            Ok(None) => break SessionError::Closed,
-            Err(error) => break SessionError::Frame(error),
-        }
-    };
-    close_with(&link.conn, &error);
-    if shared.unregister(&link) {
-        let reason = match &error {
-            SessionError::Closed => "the peer finished the control stream".to_owned(),
-            other => other.to_string(),
-        };
-        shared
-            .emit(SessionEvent::PeerDisconnected {
-                peer: link.peer,
-                reason,
-            })
-            .await;
-    }
-}
-
-async fn handle(
-    shared: &Arc<Shared>,
-    link: &Arc<Link>,
-    log_intake: &mut Option<Intake>,
-    message: Message,
-) -> Result<(), SessionError> {
-    match message {
-        Message::LogHeads { heads } => {
-            if heads.len() > MAX_HEADS {
-                return Err(SessionError::Unexpected("too many log heads"));
-            }
-            let trust = shared.trust();
-            if log_intake.is_none() && heads.iter().any(|head| !trust.hashes.contains(head)) {
-                let have = trust.hashes.iter().copied().collect();
-                link.push(Message::LogRequest { have: Some(have) })?;
-                *log_intake = Some(Intake::default());
-            }
-            Ok(())
-        }
-        Message::LogRequest { have: Some(have) } => {
-            log_sync::start_answer(shared, link, have).map(drop)
-        }
-        Message::LogRequest { have: None } => Ok(()),
-        Message::LogEntries { entries } => {
-            let intake = log_intake.as_mut().ok_or(SessionError::Unexpected(
-                "log entries that were not requested",
-            ))?;
-            intake.apply(shared, entries).await
-        }
-        Message::LogEnd => match log_intake.take() {
-            Some(_) => Ok(()),
-            None => Err(SessionError::Unexpected("log end without a request")),
-        },
-        Message::RequestBatches(request) => {
-            if link.serving_batches.swap(true, Ordering::AcqRel) {
-                return Err(SessionError::Unexpected(
-                    "a second batch request while one is answered",
-                ));
-            }
-            let (shared, link) = (shared.clone(), link.clone());
-            tokio::spawn(async move {
-                let result = serve_batches(&shared, &link, request).await;
-                link.serving_batches.store(false, Ordering::Release);
-                if let Err(error) = result {
-                    close_with(&link.conn, &error);
-                }
-            });
-            Ok(())
-        }
-        Message::Batch(batch) => receive_batch(shared, link.peer, batch).await,
-        Message::BatchesDone { folder, denied } => {
-            if !link.batches_requested.swap(false, Ordering::AcqRel) {
-                return Err(SessionError::Unexpected("batches done without a request"));
-            }
-            shared
-                .emit(SessionEvent::BatchesDone {
-                    peer: link.peer,
-                    folder,
-                    denied,
-                })
-                .await;
-            Ok(())
-        }
-        Message::Hello(_) | Message::GetBlocks { .. } => Err(SessionError::Unexpected(
-            "hello or block request on the control stream after setup",
-        )),
-        Message::Blocks { .. } | Message::BlocksEnd | Message::BlocksRefused(_) => {
-            Err(SessionError::Unexpected("block data on the control stream"))
-        }
-    }
-}
-
-/// Answers from the store: every (author, epoch) it holds for the folder, from the requester's
-/// progress or from the start for one it did not name, in pages of [`BATCH_PAGE`] batches,
-/// one batch per frame. Read access is checked again before every page.
-async fn serve_batches(
-    shared: &Arc<Shared>,
-    link: &Link,
-    request: BatchRequest,
-) -> Result<(), SessionError> {
-    let folder = request.folder;
-    let denied = Message::BatchesDone {
-        folder: folder.clone(),
-        denied: true,
-    };
-    if !shared.may_read(&link.peer, &folder) {
-        return link.answer(denied).await;
-    }
-    let seen: BTreeMap<Fingerprint, BTreeMap<u64, u64>> = request
-        .seen
-        .into_iter()
-        .map(|(author, epochs)| {
-            let epochs = epochs.into_iter().map(|p| (p.epoch, p.next_seq)).collect();
-            (author, epochs)
-        })
-        .collect();
-    let epochs = {
-        let (store, folder) = (shared.store.clone(), folder.clone());
-        blocking(move || store.batch_epochs(&folder)).await?
-    };
-    for (author, epoch) in epochs {
-        let mut seq = seen
-            .get(&author)
-            .and_then(|epochs| epochs.get(&epoch))
-            .copied()
-            .unwrap_or(0);
-        loop {
-            if !shared.may_read(&link.peer, &folder) {
-                return link.answer(denied).await;
-            }
-            let page = {
-                let (store, folder) = (shared.store.clone(), folder.clone());
-                blocking(move || store.batches_from(&folder, &author, epoch, seq, BATCH_PAGE))
-                    .await?
-            };
-            let full = page.len() == BATCH_PAGE;
-            // `max` steps past an empty batch, which would otherwise repeat forever.
-            let next = page.last().map(|batch| {
-                let len = u64::try_from(batch.records.len()).unwrap_or(u64::MAX);
-                batch
-                    .first_seq
-                    .saturating_add(len)
-                    .max(seq.saturating_add(1))
-            });
-            for batch in page {
-                link.answer(Message::Batch(batch)).await?;
-            }
-            match next {
-                Some(next) if full => seq = next,
-                _ => break,
-            }
-        }
-    }
-    link.answer(Message::BatchesDone {
-        folder,
-        denied: false,
-    })
-    .await
-}
-
-/// Accepts a batch from a peer that may read its folder, whose signature verifies, by an author
-/// in the spec; stores it to relay later and reports it. A batch for a folder the peer may not
-/// read, or by an unknown author, is dropped; a forged one ends the connection.
-async fn receive_batch(
-    shared: &Arc<Shared>,
-    peer: Fingerprint,
-    batch: SignedBatch,
-) -> Result<(), SessionError> {
-    if !shared.may_read(&peer, &batch.folder) {
-        warn!(%peer, folder = batch.folder, "dropped a batch for a folder the peer may not read");
-        return Ok(());
-    }
-    batch.verify(&shared.root).map_err(SessionError::BadBatch)?;
-    if !shared.trust().spec.devices.contains_key(&batch.author) {
-        warn!(%peer, author = %batch.author, "dropped a batch by an author not in the spec");
-        return Ok(());
-    }
-    let stored = {
-        let (store, batch) = (shared.store.clone(), batch.clone());
-        blocking(move || store.put_batch(&batch)).await?
-    };
-    shared
-        .emit(SessionEvent::RemoteBatch {
-            peer,
-            batch,
-            stored,
-        })
-        .await;
-    Ok(())
-}
-
-/// Serves at most [`MAX_BLOCK_STREAMS`] block streams at once; the next stream is accepted
-/// only when one finishes.
-async fn accept_block_streams(shared: Arc<Shared>, link: Arc<Link>) {
-    let permits = Arc::new(Semaphore::new(MAX_BLOCK_STREAMS));
-    loop {
-        let Ok(permit) = permits.clone().acquire_owned().await else {
-            return;
-        };
-        let Ok((send, recv)) = link.conn.accept_bi().await else {
-            return;
-        };
-        if recv.is_0rtt() {
-            close_with(&link.conn, &SessionError::ZeroRtt);
-            return;
-        }
-        let (shared, peer) = (shared.clone(), link.peer);
-        tokio::spawn(async move {
-            transfer::serve(shared, peer, send, recv).await;
-            drop(permit);
-        });
-    }
 }

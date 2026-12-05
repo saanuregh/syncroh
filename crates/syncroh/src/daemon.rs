@@ -1,0 +1,215 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `syncroh run`: the daemon. It takes the state directory's lock, binds the API socket,
+//! starts the node, then tells systemd it is ready (`Type=notify`). SIGTERM or SIGINT stops it
+//! gracefully; SIGHUP, or a change to `syncroh.toml` seen by a debounced file watcher,
+//! re-reads it (decision 19). Logs go to journald when systemd connected
+//! stderr to the journal (`JOURNAL_STREAM` names stderr's device and inode; a child that
+//! inherited the variable but redirected stderr logs to stderr), otherwise to stderr;
+//! `SYNCROH_LOG` sets the level (error, warn, info, debug or trace; info by default).
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tracing::level_filters::LevelFilter;
+use tracing::{info, warn};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::paths::Paths;
+
+pub fn run(paths: &Paths) -> Result<()> {
+    init_logging();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(daemon(paths))
+}
+
+fn init_logging() {
+    let level = std::env::var("SYNCROH_LOG")
+        .ok()
+        .and_then(|level| level.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::INFO);
+    let journald = stderr_is_journal()
+        .then(|| tracing_journald::layer().ok())
+        .flatten()
+        .map(|layer| layer.with_filter(level));
+    let stderr = journald.is_none().then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_filter(level)
+    });
+    tracing_subscriber::registry()
+        .with(journald)
+        .with(stderr)
+        .init();
+}
+
+/// Whether `JOURNAL_STREAM` (`<device>:<inode>`) is stderr, as systemd's documentation asks
+/// services to check.
+#[cfg(unix)]
+fn stderr_is_journal() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let Some(stream) = std::env::var("JOURNAL_STREAM").ok() else {
+        return false;
+    };
+    let Some((device, inode)) = stream.split_once(':') else {
+        return false;
+    };
+    let stderr = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata());
+    stderr.is_ok_and(|meta| device.parse() == Ok(meta.dev()) && inode.parse() == Ok(meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn stderr_is_journal() -> bool {
+    false
+}
+
+#[cfg(unix)]
+async fn daemon(paths: &Paths) -> Result<()> {
+    use syncroh_node::api::{ApiListener, lock_state_dir, serve};
+    use syncroh_node::node::create_state_dir;
+    use syncroh_node::{Node, NodeOptions};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    create_state_dir(&paths.state_dir)?;
+    let lock = lock_state_dir(&paths.state_dir)?;
+    let listener = ApiListener::bind(&paths.socket, &lock).await?;
+    let node = Node::start(NodeOptions::new(&paths.config, &paths.state_dir))
+        .await
+        .context("starting the node")?;
+    let node = Arc::new(node);
+    info!(
+        device = %node.device(),
+        endpoint = %node.endpoint_id(),
+        socket = %listener.path().display(),
+        "syncroh is running"
+    );
+    notify(&[sd_notify::NotifyState::Ready]);
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let (_watcher, mut config_changed) = watch_config(&paths.config);
+    let signals = async {
+        loop {
+            tokio::select! {
+                _ = terminate.recv() => break,
+                _ = interrupt.recv() => break,
+                _ = hangup.recv() => reload(&node).await,
+                Some(()) = config_changed.recv() => reload(&node).await,
+            }
+        }
+    };
+    serve(&listener, node.clone(), paths.config.clone(), signals).await;
+
+    info!("stopping");
+    notify(&[sd_notify::NotifyState::Stopping]);
+    drop(listener);
+    match Arc::try_unwrap(node) {
+        Ok(node) => node.stop().await.context("stopping the node")?,
+        Err(_) => warn!("the node was still in use at shutdown; stopped without a final save"),
+    }
+    drop(lock);
+    Ok(())
+}
+
+/// How long the config must stay unchanged before it is reloaded, so an editor's several
+/// writes cause one reload.
+const CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Watches the directories holding the config file and, when it is a symlink, its target, and
+/// sends one message per settled change to the file. Editors and Nix replace the file or the
+/// link rather than writing in place, so the directory is watched, not the file. Without a
+/// watcher (it failed to start) the daemon still reloads on SIGHUP.
+#[cfg(unix)]
+fn watch_config(
+    config: &std::path::Path,
+) -> (
+    Option<
+        notify_debouncer_full::Debouncer<
+            notify_debouncer_full::notify::RecommendedWatcher,
+            notify_debouncer_full::RecommendedCache,
+        >,
+    >,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    use notify_debouncer_full::notify::RecursiveMode;
+    use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+
+    let (changed, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut names = vec![config.to_owned()];
+    if let Ok(target) = std::fs::canonicalize(config)
+        && target != config
+    {
+        names.push(target);
+    }
+    let watched: Vec<_> = names.clone();
+    let handler = move |result: DebounceEventResult| {
+        let Ok(events) = result else { return };
+        let touches_config = events.iter().any(|event| {
+            event.paths.iter().any(|path| {
+                watched
+                    .iter()
+                    .any(|name| path.file_name() == name.file_name())
+            })
+        });
+        if touches_config {
+            let _ = changed.send(());
+        }
+    };
+    let mut debouncer = match new_debouncer(CONFIG_SETTLE, None, handler) {
+        Ok(debouncer) => debouncer,
+        Err(error) => {
+            warn!(%error, "not watching syncroh.toml for changes; reload with SIGHUP");
+            return (None, receiver);
+        }
+    };
+    for name in &names {
+        let dir = match name.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        };
+        if let Err(error) = debouncer.watch(dir, RecursiveMode::NonRecursive) {
+            warn!(%error, dir = %dir.display(), "not watching for config changes");
+        }
+    }
+    (Some(debouncer), receiver)
+}
+
+#[cfg(not(unix))]
+async fn daemon(_: &Paths) -> Result<()> {
+    anyhow::bail!("the daemon needs Unix sockets for its API; Windows support comes later")
+}
+
+#[cfg(unix)]
+async fn reload(node: &syncroh_node::Node) {
+    let mut reloading = vec![sd_notify::NotifyState::Reloading];
+    if let Ok(now) = sd_notify::NotifyState::monotonic_usec_now() {
+        reloading.push(now);
+    }
+    notify(&reloading);
+    match node.reload().await {
+        Ok(outcome) => info!(?outcome, "reloaded syncroh.toml"),
+        Err(error) => {
+            warn!(error = %syncroh_node::text::error_chain(&error), "reloading syncroh.toml")
+        }
+    }
+    notify(&[sd_notify::NotifyState::Ready]);
+}
+
+fn notify(states: &[sd_notify::NotifyState]) {
+    if let Err(error) = sd_notify::notify(states) {
+        warn!(%error, "notifying systemd");
+    }
+}

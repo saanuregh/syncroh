@@ -31,6 +31,7 @@ pub(super) enum Control {
     Resume(String, oneshot::Sender<Result<(), NodeError>>),
     ListTrash(String, oneshot::Sender<Result<Vec<TrashEntry>, NodeError>>),
     RestoreTrash(String, TrashId, oneshot::Sender<Result<NfcPath, NodeError>>),
+    Conflicts(oneshot::Sender<Vec<(String, NfcPath)>>),
     Stop(oneshot::Sender<()>),
 }
 
@@ -77,6 +78,20 @@ impl Engine {
                 }
             },
             Control::RestoreTrash(folder, id, reply) => self.restore_trash(folder, id, reply),
+            Control::Conflicts(reply) => {
+                let copies = self
+                    .folders
+                    .iter()
+                    .filter_map(|(id, runtime)| Some((id, runtime.planner.as_ref()?)))
+                    .flat_map(|(id, planner)| {
+                        planner
+                            .content_paths()
+                            .filter(|(_, path)| is_conflict_copy(path))
+                            .map(|(_, path)| (id.clone(), path.clone()))
+                    })
+                    .collect();
+                let _ = reply.send(copies);
+            }
             Control::Stop(reply) => self.begin_stop(Some(reply), accept),
         }
     }
@@ -142,6 +157,7 @@ impl Engine {
             key_backend: self.backend,
             peers,
             folders,
+            log_heads: self.transport.peer_heads(),
         }
     }
 
@@ -231,6 +247,69 @@ impl Engine {
                     Err(error) => warn!(folder = id, %error, "trash purge failed"),
                 }
             });
+        }
+    }
+}
+
+/// Whether a file name has the conflict-copy infix that `syncroh_core::conflict::
+/// conflict_copy_name` writes (decision 58): `.syncroh-conflict-YYYYMMDD-HHMMSS-` then 8 hex
+/// digits of the device, `-`, and 8 hex digits of the content. Core has no parser for that
+/// name, so this matcher must change with it.
+pub(super) fn is_conflict_copy(path: &NfcPath) -> bool {
+    const INFIX: &str = ".syncroh-conflict-";
+    let name = path.file_name();
+    name.match_indices(INFIX).any(|(at, _)| {
+        let rest = &name.as_bytes()[at + INFIX.len()..];
+        let shape = b"dddddddd-dddddd-xxxxxxxx-xxxxxxxx";
+        rest.len() >= shape.len()
+            && shape.iter().zip(rest).all(|(want, got)| match want {
+                b'd' => got.is_ascii_digit(),
+                b'x' => got.is_ascii_hexdigit() && !got.is_ascii_uppercase(),
+                other => other == got,
+            })
+            && (rest.len() == shape.len() || rest[shape.len()] == b'.')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_copy_names_match_core() {
+        use syncroh_core::conflict::conflict_copy_name;
+        use syncroh_core::index::{DeviceShort, FileRecord, Kind, VersionVector};
+        let record = FileRecord {
+            path: NfcPath::parse("docs/report.final.txt").unwrap(),
+            kind: Kind::File,
+            deleted: false,
+            size: 3,
+            mtime_ns: 1_700_000_000_000_000_000,
+            exec: false,
+            symlink_target: None,
+            content: Some([7; 32]),
+            version: VersionVector::default(),
+            content_version: VersionVector::default(),
+            mode_version: VersionVector::default(),
+            modified_by: DeviceShort(0xdead_beef_0000_0001),
+            sequence: 1,
+        };
+        assert!(is_conflict_copy(&conflict_copy_name(&record)));
+        let no_extension = FileRecord {
+            path: NfcPath::parse("Makefile").unwrap(),
+            ..record.clone()
+        };
+        assert!(is_conflict_copy(&conflict_copy_name(&no_extension)));
+        for plain in [
+            "docs/report.txt",
+            "a.syncroh-conflict-2024.txt",
+            "a.syncroh-conflict-20240101-000000-DEADBEEF-07070707.txt",
+            "a.syncroh-conflict-20240101-000000-deadbeef-07070707x",
+        ] {
+            assert!(
+                !is_conflict_copy(&NfcPath::parse(plain).unwrap()),
+                "{plain}"
+            );
         }
     }
 }

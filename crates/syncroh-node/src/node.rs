@@ -12,6 +12,7 @@
 //! network. It waits only on index store commits, which are short and must finish before a
 //! batch goes out (the write-ahead rule of `Command::SendBatch`).
 
+mod admin;
 mod commands;
 mod control;
 mod folder;
@@ -20,6 +21,7 @@ mod run;
 mod scans;
 mod sync;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -29,7 +31,7 @@ use iroh::endpoint::Endpoint;
 use iroh::{EndpointId, SecretKey};
 use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
-use syncroh_core::log::{Entry, Log, LogError};
+use syncroh_core::log::{Entry, Log, LogError, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{PauseReason, StatusEvent};
 use syncroh_core::spec::ClusterSpec;
@@ -45,6 +47,7 @@ use crate::transport::{
     BindEndpointError, NetworkConfig, SessionError, Transport, bind_endpoint, blocking,
 };
 
+pub use admin::AdminPlan;
 use control::Control;
 use run::Engine;
 
@@ -113,6 +116,16 @@ pub enum NodeError {
     Storage(#[from] StorageError),
     #[error("the node has stopped")]
     Stopped,
+    #[error(
+        "admin {0:?} needs a root-signed certificate, which needs its full public key, and this \
+         device has not met it: let that device connect to this one once, or run the \
+         promotion on that device"
+    )]
+    AdminKeyUnknown(String),
+    #[error("the root-signed entries are not acceptable: {0}")]
+    BadRootEntries(&'static str),
+    #[error("refusing to apply the spec: {0}")]
+    SpecRefused(String),
 }
 
 /// A running node. Dropping it without [`Node::stop`] aborts the event loop without a final
@@ -143,6 +156,9 @@ pub struct NodeStatus {
     pub key_backend: KeyBackend,
     pub peers: Vec<PeerStatus>,
     pub folders: Vec<FolderStatus>,
+    /// The membership log heads each device last announced to this one, connected or not:
+    /// which spec version it runs (decision 26).
+    pub log_heads: BTreeMap<Fingerprint, Vec<LogHash>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,6 +376,12 @@ impl Node {
             .await?
     }
 
+    /// Present files whose names have the conflict-copy pattern, by folder, read from each
+    /// running folder's index, so copies made before a restart or by other devices count.
+    pub async fn conflict_copies(&self) -> Result<Vec<(String, NfcPath)>, NodeError> {
+        self.call(Control::Conflicts).await
+    }
+
     /// The membership log as stored, verified from the pinned root.
     pub async fn log(&self) -> Result<Log, NodeError> {
         let (store, root) = (self.store.clone(), self.root);
@@ -368,8 +390,10 @@ impl Node {
 
     /// `cluster apply`: signs `spec` with this device's key (an admin's, for the log to accept
     /// it), appends it to the log, stores it, and hands it to the transport and every
-    /// planner. The spec's `base` must be the current head (decision 50).
+    /// planner. The spec's `base` must be the current head (decision 50), and it must pass
+    /// [`crate::spec_rules::check`].
     pub async fn apply_spec(&self, spec: ClusterSpec) -> Result<Entry, NodeError> {
+        crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
         let entry = blocking(move || -> Result<Entry, NodeError> {
@@ -426,7 +450,9 @@ fn open_state(
     Ok((config, store, keys))
 }
 
-fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
+/// Creates the state directory with mode 0700, or checks an existing one (see
+/// `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it before a node runs.
+pub fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
     let error = |source| NodeError::StateDir {
         path: path.to_owned(),
         source,
@@ -476,5 +502,6 @@ fn network_config(config: &Config, secret_key: SecretKey) -> NetworkConfig {
         relays: config.network.relays.clone(),
         local_discovery: config.network.local_discovery,
         port: config.network.port,
+        addresses: config.network.addresses.clone(),
     }
 }

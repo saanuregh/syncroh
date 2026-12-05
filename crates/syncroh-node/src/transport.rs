@@ -25,6 +25,7 @@
 
 mod discovery;
 mod enroll;
+mod live;
 mod log_sync;
 mod session;
 mod shared;
@@ -41,7 +42,7 @@ use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use syncroh_core::crypto::{CryptoError, Fingerprint, SigningKey};
 use syncroh_core::index::{BatchError, SignedBatch};
-use syncroh_core::log::LogError;
+use syncroh_core::log::{LogError, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::PolicyError;
 use syncroh_core::spec::EffectiveSpec;
@@ -340,6 +341,11 @@ impl Transport {
     /// The effective spec sessions currently enforce.
     pub fn spec(&self) -> EffectiveSpec {
         self.shared.trust().spec.clone()
+    }
+
+    /// The log heads each device last announced to this one, connected or not.
+    pub fn peer_heads(&self) -> std::collections::BTreeMap<Fingerprint, Vec<LogHash>> {
+        self.shared.peer_heads()
     }
 
     /// Makes `folder` servable and fetchable under `id`, replacing an earlier handle.

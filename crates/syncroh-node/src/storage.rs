@@ -244,9 +244,7 @@ pub(crate) fn io_error(op: &'static str, path: &str, source: io::Error) -> Stora
     }
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub(crate) use crate::text::hex;
 
 pub(crate) fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
