@@ -66,7 +66,7 @@ pub enum ScanScope {
 }
 
 impl ScanScope {
-    pub(super) fn covers(&self, path: &NfcPath) -> bool {
+    pub fn covers(&self, path: &NfcPath) -> bool {
         match self {
             ScanScope::Full => true,
             ScanScope::Paths(paths) => paths.iter().any(|root| is_under(path, root)),
@@ -75,7 +75,7 @@ impl ScanScope {
 }
 
 /// True for `root` itself and every path below it.
-pub(super) fn is_under(path: &NfcPath, root: &NfcPath) -> bool {
+pub fn is_under(path: &NfcPath, root: &NfcPath) -> bool {
     let (path, root) = (path.as_str(), root.as_str());
     path == root
         || path
@@ -97,7 +97,7 @@ pub struct ScanResult {
 
 impl ScanResult {
     /// The scan saw `path`: it is in scope and not below an unknown path.
-    pub(super) fn covers(&self, path: &NfcPath) -> bool {
+    pub fn covers(&self, path: &NfcPath) -> bool {
         self.scope.covers(path) && !self.unknown.iter().any(|root| is_under(path, root))
     }
 }

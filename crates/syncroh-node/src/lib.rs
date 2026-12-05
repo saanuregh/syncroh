@@ -6,9 +6,15 @@
 
 pub use syncroh_core;
 
+pub mod config;
+mod files;
+pub mod keys;
+pub mod node;
 pub mod protocol;
 pub mod scan;
 pub mod storage;
 pub mod store;
 pub mod transfer;
 pub mod transport;
+
+pub use node::{Node, NodeError, NodeOptions};

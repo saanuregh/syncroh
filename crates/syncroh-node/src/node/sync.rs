@@ -1,0 +1,222 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `sync_once`: a caller waits for the work its call started, not for the node to go quiet.
+//!
+//! A call is armed once no dial is in flight. Arming queues a full scan and starts a pull
+//! round in every folder, and records their numbers. The call is answered when, in each
+//! folder still running under the same generation:
+//!
+//! - a scan covering its full scan finished, and so did every scan the planner asked for
+//!   since (watcher and timer scans are not waited for);
+//! - files that scan found changing while hashed got one retry, and those still changing then
+//!   are reported in [`SyncReport::still_changing`] instead of waited for;
+//! - its pull round, and any round in progress, finished;
+//! - no disk step is in flight and no fetch is busy (a fetch counts only while it runs or can
+//!   be retried with a connected peer).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::ScanScope;
+use tokio::sync::oneshot;
+
+use super::SyncReport;
+use super::folder::FolderRuntime;
+use super::run::Engine;
+use super::scans::ScanOrigin;
+
+pub(super) struct SyncWaiter {
+    reply: oneshot::Sender<SyncReport>,
+    /// Empty until armed.
+    folders: Option<BTreeMap<String, FolderWait>>,
+    still_changing: Vec<(String, NfcPath)>,
+}
+
+#[derive(Clone)]
+struct FolderWait {
+    generation: u64,
+    scan: u64,
+    round: u64,
+    retry: Retry,
+}
+
+#[derive(Clone)]
+enum Retry {
+    /// The full scan has not finished.
+    Pending,
+    /// It found these files changing; their retry is not queued yet.
+    Waiting(BTreeSet<NfcPath>),
+    /// Their retry is request `seq`.
+    Scanning {
+        seq: u64,
+        paths: BTreeSet<NfcPath>,
+    },
+    Done,
+}
+
+impl Engine {
+    pub(super) fn add_sync_waiter(&mut self, reply: oneshot::Sender<SyncReport>) {
+        if self.stopping.is_some() {
+            return;
+        }
+        self.sync_waiters.push(SyncWaiter {
+            reply,
+            folders: None,
+            still_changing: Vec::new(),
+        });
+        self.dial_missing();
+    }
+
+    /// Arms new callers once no dial is in flight and answers the ones whose work is done.
+    pub(super) async fn check_sync_waiters(&mut self) {
+        if self.sync_waiters.is_empty() || self.stopping.is_some() {
+            return;
+        }
+        let unarmed = self.sync_waiters.iter().any(|w| w.folders.is_none());
+        if unarmed && self.peers.dialing.is_empty() {
+            let waits = self.arm();
+            for waiter in &mut self.sync_waiters {
+                waiter.folders.get_or_insert_with(|| waits.clone());
+            }
+            self.drain_pending().await;
+        }
+        if !self.pending.is_empty() {
+            return;
+        }
+        let mut answered = Vec::new();
+        for (index, waiter) in self.sync_waiters.iter().enumerate() {
+            let Some(folders) = &waiter.folders else {
+                continue;
+            };
+            if folders.iter().all(|(id, wait)| self.folder_done(id, wait)) {
+                answered.push(index);
+            }
+        }
+        if answered.is_empty() {
+            return;
+        }
+        self.save_dirty().await;
+        for index in answered.into_iter().rev() {
+            let waiter = self.sync_waiters.remove(index);
+            let _ = waiter.reply.send(SyncReport {
+                still_changing: waiter.still_changing,
+            });
+        }
+    }
+
+    fn arm(&mut self) -> BTreeMap<String, FolderWait> {
+        let ids: Vec<String> = self.folders.keys().cloned().collect();
+        let mut waits = BTreeMap::new();
+        for id in ids {
+            let scan = self.queue_scan(&id, ScanScope::Full, ScanOrigin::Required);
+            self.start_pull(&id, None);
+            let Some(runtime) = self.folders.get(&id) else {
+                continue;
+            };
+            waits.insert(
+                id,
+                FolderWait {
+                    generation: runtime.generation,
+                    scan: scan.unwrap_or(0),
+                    round: runtime.rounds_started,
+                    retry: if scan.is_some() {
+                        Retry::Pending
+                    } else {
+                        Retry::Done
+                    },
+                },
+            );
+        }
+        waits
+    }
+
+    fn folder_done(&self, id: &str, wait: &FolderWait) -> bool {
+        let Some(runtime) = self.folders.get(id) else {
+            return true;
+        };
+        if runtime.generation != wait.generation || !runtime.takes_work() {
+            return true;
+        }
+        let reachable = !self
+            .peers
+            .connected_members(&self.spec, id, &self.me)
+            .is_empty();
+        matches!(wait.retry, Retry::Done)
+            && runtime.scan_done >= wait.scan.max(runtime.scan_required)
+            && runtime.round.is_none()
+            && runtime.rounds_finished >= wait.round
+            && runtime.steps.is_empty()
+            && !runtime
+                .fetches
+                .values()
+                .any(|fetch| FolderRuntime::fetch_busy(fetch, reachable))
+    }
+
+    /// A scan of `folder` covering requests up to `upto` finished, with these files changing
+    /// while hashed.
+    pub(super) fn sync_scan_finished(
+        &mut self,
+        folder: &str,
+        generation: u64,
+        upto: u64,
+        unhashed: &[NfcPath],
+    ) {
+        for waiter in &mut self.sync_waiters {
+            let Some(wait) = waiter
+                .folders
+                .as_mut()
+                .and_then(|folders| folders.get_mut(folder))
+                .filter(|wait| wait.generation == generation)
+            else {
+                continue;
+            };
+            match &wait.retry {
+                Retry::Pending if upto >= wait.scan => {
+                    wait.retry = if unhashed.is_empty() {
+                        Retry::Done
+                    } else {
+                        Retry::Waiting(unhashed.iter().cloned().collect())
+                    };
+                }
+                Retry::Scanning { seq, paths } if upto >= *seq => {
+                    let still = paths.iter().filter(|path| unhashed.contains(path));
+                    waiter
+                        .still_changing
+                        .extend(still.map(|path| (folder.to_owned(), path.clone())));
+                    wait.retry = Retry::Done;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The retry of files that changed while hashed was queued as request `seq`.
+    pub(super) fn sync_retry_queued(
+        &mut self,
+        folder: &str,
+        generation: u64,
+        seq: u64,
+        paths: &[NfcPath],
+    ) {
+        for waiter in &mut self.sync_waiters {
+            let Some(wait) = waiter
+                .folders
+                .as_mut()
+                .and_then(|folders| folders.get_mut(folder))
+                .filter(|wait| wait.generation == generation)
+            else {
+                continue;
+            };
+            if let Retry::Waiting(waiting) = &wait.retry
+                && paths.iter().any(|path| waiting.contains(path))
+            {
+                wait.retry = Retry::Scanning {
+                    seq,
+                    paths: waiting.clone(),
+                };
+            }
+        }
+    }
+}

@@ -13,7 +13,8 @@
 //! Membership is enforced for the life of a session, not only at setup: whenever the log gains
 //! entries (from any peer or [`Transport::reload_log`]), every session gets the new heads, and
 //! sessions with peers the spec no longer lists are closed (decision 50). There is at most one
-//! session per device; a new one replaces the old.
+//! session per device; a new one replaces the old. A device without a log yet accepts only an
+//! enrollment connection from a member (`enroll.rs`).
 //!
 //! # Driver contract
 //!
@@ -23,6 +24,7 @@
 //! closed with [`close_code::BACKLOGGED`]. The event loop may therefore call them directly.
 
 mod discovery;
+mod enroll;
 mod log_sync;
 mod session;
 mod shared;
@@ -188,6 +190,8 @@ pub enum SessionError {
     },
     #[error("endpoint {0} belongs to no device in the cluster spec")]
     NotEnrolled(EndpointId),
+    #[error("enrollment refused: {0}")]
+    EnrollmentRefused(&'static str),
     #[error(transparent)]
     KxGroup(#[from] KxGroupError),
     #[error("the peer opened a stream with 0-RTT data")]
@@ -239,6 +243,7 @@ impl SessionError {
             | SessionError::InvalidEndpointId { .. }
             | SessionError::WrongEndpoint { .. }
             | SessionError::NotEnrolled(_)
+            | SessionError::EnrollmentRefused(_)
             | SessionError::KxGroup(_) => NOT_ENROLLED,
             SessionError::Hello(_) => HELLO_REJECTED,
             SessionError::Frame(FrameError::TooLarge { .. }) => FRAME_TOO_LARGE,
@@ -281,8 +286,40 @@ impl Transport {
         store: Arc<Store>,
         content: ContentLocator,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
+        Transport::build(endpoint, identity, cluster_root, store, content, false)
+    }
+
+    /// As [`Transport::new`], for a device whose store may hold no membership log yet: it
+    /// then accepts the one enrollment connection `enroll.rs` describes, and nothing else,
+    /// until it holds a log. With a log it is the same as [`Transport::new`].
+    pub fn awaiting_enrollment(
+        endpoint: Endpoint,
+        identity: SigningKey,
+        cluster_root: Fingerprint,
+        store: Arc<Store>,
+        content: ContentLocator,
+    ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
+        Transport::build(endpoint, identity, cluster_root, store, content, true)
+    }
+
+    fn build(
+        endpoint: Endpoint,
+        identity: SigningKey,
+        cluster_root: Fingerprint,
+        store: Arc<Store>,
+        content: ContentLocator,
+        allow_unenrolled: bool,
+    ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
-        let shared = Shared::new(endpoint, identity, cluster_root, store, content, events)?;
+        let shared = Shared::new(
+            endpoint,
+            identity,
+            cluster_root,
+            store,
+            content,
+            events,
+            allow_unenrolled,
+        )?;
         Ok((
             Transport {
                 shared: Arc::new(shared),
@@ -293,6 +330,11 @@ impl Transport {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.shared.endpoint
+    }
+
+    /// Whether the device holds a membership log.
+    pub fn is_enrolled(&self) -> bool {
+        self.shared.enrolled()
     }
 
     /// The effective spec sessions currently enforce.

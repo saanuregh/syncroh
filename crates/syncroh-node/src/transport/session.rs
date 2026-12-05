@@ -37,7 +37,7 @@ use tracing::warn;
 use super::log_sync::{self, Intake, MAX_HEADS};
 use super::{MAX_BLOCK_STREAMS, SessionError, SessionEvent, Shared, blocking, close_code};
 use crate::protocol::{
-    EXPORTER_LABEL, FrameError, Message, Party, Role, Transcript, read_frame, sign_hello,
+    EXPORTER_LABEL, FrameError, Hello, Message, Party, Role, Transcript, read_frame, sign_hello,
     verify_hello, write_frame,
 };
 use crate::transfer::{self, Fetched, TransferError};
@@ -206,6 +206,9 @@ async fn setup(
     expected: Option<Fingerprint>,
 ) -> Result<Session, SessionError> {
     super::require_device_kx_group(conn)?;
+    if role == Role::Acceptor && !shared.enrolled() {
+        return super::enroll::accept(shared, conn).await;
+    }
     let peer_id = conn.remote_id();
     let peer = shared
         .trust()
@@ -220,9 +223,7 @@ async fn setup(
         });
     }
 
-    let mut exporter = [0u8; 32];
-    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
-        .map_err(SessionError::Exporter)?;
+    let exporter = exporter(conn)?;
     let me = Party {
         endpoint_id: *shared.endpoint.id().as_bytes(),
         device: shared.device,
@@ -245,42 +246,80 @@ async fn setup(
 
     let (mut send, mut recv) = match role {
         Role::Dialer => conn.open_bi().await?,
-        Role::Acceptor => {
-            let (send, recv) = conn.accept_bi().await?;
-            if recv.is_0rtt() {
-                return Err(SessionError::ZeroRtt);
-            }
-            (send, recv)
-        }
+        Role::Acceptor => accept_stream(conn).await?,
     };
     if role == Role::Dialer {
         write_frame(&mut send, &Message::Hello(hello.clone())).await?;
     }
-    let Some(Message::Hello(theirs)) = read_frame(&mut recv).await? else {
-        return Err(SessionError::Unexpected("expected a hello"));
-    };
+    let theirs = read_hello(&mut recv).await?;
     verify_hello(&theirs, &transcript, role.other())?;
     if role == Role::Acceptor {
         write_frame(&mut send, &Message::Hello(hello)).await?;
     }
 
+    let link = start_link(shared, conn, peer, role, send);
+    log_sync::exchange(shared, &link, &mut recv).await?;
+    go_live(shared, link, recv).await
+}
+
+/// The TLS exporter secret every hello transcript binds.
+pub(super) fn exporter(conn: &Connection) -> Result<[u8; 32], SessionError> {
+    let mut exporter = [0u8; 32];
+    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+        .map_err(SessionError::Exporter)?;
+    Ok(exporter)
+}
+
+/// The dialer's setup stream, refused if it carried 0-RTT data.
+pub(super) async fn accept_stream(
+    conn: &Connection,
+) -> Result<(SendStream, RecvStream), SessionError> {
+    let (send, recv) = conn.accept_bi().await?;
+    if recv.is_0rtt() {
+        return Err(SessionError::ZeroRtt);
+    }
+    Ok((send, recv))
+}
+
+pub(super) async fn read_hello(recv: &mut RecvStream) -> Result<Hello, SessionError> {
+    let Some(Message::Hello(theirs)) = read_frame(recv).await? else {
+        return Err(SessionError::Unexpected("expected a hello"));
+    };
+    Ok(theirs)
+}
+
+/// The link for a connection whose hellos verified, with its writer running.
+pub(super) fn start_link(
+    shared: &Arc<Shared>,
+    conn: &Connection,
+    peer: Fingerprint,
+    role: Role,
+    send: SendStream,
+) -> Arc<Link> {
     let (control, bulk) = spawn_writer(conn.clone(), send);
-    let link = Arc::new(Link {
+    Arc::new(Link {
         id: shared.next_link_id(),
         conn: conn.clone(),
         peer,
-        endpoint_id: peer_id,
+        endpoint_id: conn.remote_id(),
         role,
         control,
         bulk,
         batches_requested: AtomicBool::new(false),
         serving_batches: AtomicBool::new(false),
         serving_log: AtomicBool::new(false),
-    });
-    log_sync::exchange(shared, &link, &mut recv).await?;
+    })
+}
+
+/// Step 5, once the logs are exchanged: registers the session and starts reading.
+pub(super) async fn go_live(
+    shared: &Arc<Shared>,
+    link: Arc<Link>,
+    recv: RecvStream,
+) -> Result<Session, SessionError> {
     link.flush().await?;
     shared.register(&link)?;
-
+    let peer = link.peer;
     shared.emit(SessionEvent::PeerConnected { peer }).await;
     tokio::spawn(read_loop(shared.clone(), link.clone(), recv));
     tokio::spawn(accept_block_streams(shared.clone(), link.clone()));

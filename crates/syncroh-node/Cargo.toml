@@ -21,13 +21,16 @@ tracing.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bao-tree.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 notify.workspace = true
 notify-debouncer-full.workspace = true
 ignore.workspace = true
 redb.workspace = true
 postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+toml_edit.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

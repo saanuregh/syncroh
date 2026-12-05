@@ -1,0 +1,456 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The event loop: one task that owns every planner.
+//!
+//! Each turn takes one message (a [`Control`] call, a session event, or an [`Internal`]
+//! result from a blocking or network task), feeds the planners, and drains the planner events
+//! that handling queued. Between messages it checks whether `sync_once` callers can be
+//! answered and whether a stop can finish. Dirty folder states are saved once a second, before
+//! every `SendBatch` (with the batches), and when the loop stops.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use syncroh_core::crypto::{Fingerprint, SigningKey};
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::{Event, ScanScope};
+use syncroh_core::spec::EffectiveSpec;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, info, warn};
+
+use super::control::Control;
+use super::folder::FolderRuntime;
+use super::peers::Peers;
+use super::scans::{ScanOrigin, ScanOutput};
+use super::sync::SyncWaiter;
+use crate::config::Config;
+use crate::keys::KeyBackend;
+use crate::scan::WatchSettings;
+use crate::storage::{StepOutcome, StorageError};
+use crate::store::Store;
+use crate::transport::{ContentLocator, Session, SessionError, SessionEvent, Transport};
+
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+const PURGE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Results from tasks the loop started. `generation` tells a folder's current run from one
+/// that was stopped or restarted since; results for an old run are dropped.
+pub(super) enum Internal {
+    Scanned {
+        folder: String,
+        generation: u64,
+        scope: ScanScope,
+        outcome: Result<ScanOutput, StorageError>,
+    },
+    Stepped {
+        folder: String,
+        generation: u64,
+        path: NfcPath,
+        planned_copy: bool,
+        outcome: Result<StepOutcome, StorageError>,
+    },
+    FetchFailed {
+        folder: String,
+        generation: u64,
+        content: [u8; 32],
+        peer: Fingerprint,
+        error: String,
+    },
+    /// A scan request made outside the planner.
+    Rescan {
+        folder: String,
+        generation: u64,
+        scope: ScanScope,
+        kind: RescanKind,
+    },
+    RetryFetches,
+    Dialed {
+        peer: Fingerprint,
+        outcome: Result<Session, SessionError>,
+    },
+    Accepted(Session),
+    LinkClosed {
+        peer: Fingerprint,
+        link: u64,
+    },
+    Redial(Fingerprint),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RescanKind {
+    /// The watcher or a timer.
+    Background,
+    /// Files that changed while hashed, after a pause.
+    UnhashedRetry,
+    /// A failed scan, after a pause.
+    FailedRetry,
+    /// A restored trash entry.
+    Restored,
+}
+
+/// Content paths by folder for the transport's [`ContentLocator`], rebuilt from the planner
+/// whenever a folder's state is saved.
+#[derive(Clone, Default)]
+pub(super) struct Locator(Arc<RwLock<ContentPaths>>);
+
+/// Per folder, the path of each content hash.
+type ContentPaths = HashMap<String, HashMap<[u8; 32], NfcPath>>;
+
+impl Locator {
+    pub(super) fn lookup(&self) -> ContentLocator {
+        let map = self.0.clone();
+        Arc::new(move |folder, content| {
+            map.read()
+                .ok()?
+                .get(folder)
+                .and_then(|paths| paths.get(content))
+                .cloned()
+        })
+    }
+
+    /// Replaces the folder's paths with `Planner::content_paths`.
+    pub(super) fn set<'a>(
+        &self,
+        folder: &str,
+        paths: impl Iterator<Item = ([u8; 32], &'a NfcPath)>,
+    ) {
+        let paths = paths
+            .map(|(content, path)| (content, path.clone()))
+            .collect();
+        if let Ok(mut map) = self.0.write() {
+            map.insert(folder.to_owned(), paths);
+        }
+    }
+
+    pub(super) fn remove(&self, folder: &str) {
+        if let Ok(mut map) = self.0.write() {
+            map.remove(folder);
+        }
+    }
+}
+
+pub(super) struct EngineParts {
+    pub(super) store: Arc<Store>,
+    pub(super) transport: Transport,
+    pub(super) key: Arc<SigningKey>,
+    pub(super) backend: KeyBackend,
+    pub(super) config: Config,
+    pub(super) watch: WatchSettings,
+    pub(super) locator: Locator,
+}
+
+pub(super) struct Engine {
+    pub(super) store: Arc<Store>,
+    pub(super) transport: Transport,
+    pub(super) key: Arc<SigningKey>,
+    pub(super) me: Fingerprint,
+    pub(super) backend: KeyBackend,
+    pub(super) spec: EffectiveSpec,
+    pub(super) config: Config,
+    pub(super) watch: WatchSettings,
+    pub(super) folders: BTreeMap<String, FolderRuntime>,
+    pub(super) peers: Peers,
+    pub(super) locator: Locator,
+    pub(super) internal: mpsc::UnboundedSender<Internal>,
+    internal_rx: Option<mpsc::UnboundedReceiver<Internal>>,
+    /// Planner events queued while handling a message, fed before the next message.
+    pub(super) pending: VecDeque<(String, Event)>,
+    next_generation: u64,
+    pub(super) sync_waiters: Vec<SyncWaiter>,
+    /// False until the device holds a membership log; no folder runs before.
+    pub(super) enrolled: bool,
+    pub(super) stopping: Option<oneshot::Sender<()>>,
+    pub(super) fetch_retry_scheduled: bool,
+}
+
+/// The planners' clock: Unix time.
+pub(super) fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+impl Engine {
+    pub(super) async fn new(parts: EngineParts) -> Engine {
+        let (internal, internal_rx) = mpsc::unbounded_channel();
+        let spec = parts.transport.spec();
+        let me = parts.key.public().fingerprint();
+        let mut engine = Engine {
+            store: parts.store,
+            transport: parts.transport,
+            key: parts.key,
+            me,
+            backend: parts.backend,
+            spec,
+            config: parts.config.clone(),
+            watch: parts.watch,
+            folders: BTreeMap::new(),
+            peers: Peers::default(),
+            locator: parts.locator,
+            internal,
+            internal_rx: Some(internal_rx),
+            pending: VecDeque::new(),
+            next_generation: 0,
+            sync_waiters: Vec::new(),
+            enrolled: false,
+            stopping: None,
+            fetch_retry_scheduled: false,
+        };
+        engine.enrolled = engine.transport.is_enrolled();
+        if !engine.enrolled {
+            info!(device = %me, "no membership log yet; waiting for a member to enroll this device");
+            return engine;
+        }
+        match engine.spec.devices.get(&me) {
+            None => warn!(
+                device = %me,
+                "this device is not in the cluster spec yet; no peer will accept it"
+            ),
+            Some(entry) if entry.endpoint_id != *engine.transport.endpoint().id().as_bytes() => {
+                warn!(
+                    device = %me,
+                    "the cluster spec lists another endpoint id for this device; peers will refuse it"
+                );
+            }
+            Some(_) => {}
+        }
+        for folder in parts.config.folders {
+            engine.start_folder(folder).await;
+        }
+        engine
+    }
+
+    pub(super) fn next_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+
+    pub(super) async fn run(
+        mut self,
+        mut control: mpsc::UnboundedReceiver<Control>,
+        mut events: mpsc::Receiver<SessionEvent>,
+    ) {
+        let Some(mut internal) = self.internal_rx.take() else {
+            return;
+        };
+        let accept = self.spawn_accept();
+        self.dial_missing();
+        let mut save = tokio::time::interval(SAVE_EVERY);
+        save.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut purge = tokio::time::interval(PURGE_EVERY);
+        purge.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut control_open = true;
+        loop {
+            self.drain_pending().await;
+            self.finish_retiring().await;
+            self.check_sync_waiters().await;
+            if self.try_finish_stop().await {
+                break;
+            }
+            tokio::select! {
+                message = control.recv(), if control_open => match message {
+                    Some(message) => self.on_control(message, &accept).await,
+                    None => {
+                        control_open = false;
+                        self.begin_stop(None, &accept);
+                    }
+                },
+                Some(event) = events.recv() => self.on_session_event(event).await,
+                Some(message) = internal.recv() => self.on_internal(message).await,
+                _ = save.tick() => self.save_dirty().await,
+                _ = purge.tick() => self.purge_trash(),
+            }
+        }
+        accept.abort();
+    }
+
+    fn spawn_accept(&self) -> JoinHandle<()> {
+        let (transport, internal) = (self.transport.clone(), self.internal.clone());
+        tokio::spawn(async move {
+            while let Some(incoming) = transport.accept().await {
+                let internal = internal.clone();
+                tokio::spawn(async move {
+                    match incoming.establish().await {
+                        Ok(session) => {
+                            let _ = internal.send(Internal::Accepted(session));
+                        }
+                        Err(error) => debug!(%error, "incoming connection refused"),
+                    }
+                });
+            }
+        })
+    }
+
+    pub(super) async fn drain_pending(&mut self) {
+        while let Some((folder, event)) = self.pending.pop_front() {
+            self.feed(&folder, event).await;
+        }
+    }
+
+    /// Hands one event to the folder's planner and executes what it returns.
+    pub(super) async fn feed(&mut self, folder: &str, event: Event) {
+        let Some(runtime) = self.folders.get_mut(folder) else {
+            return;
+        };
+        let Some(planner) = runtime.planner.as_mut() else {
+            return;
+        };
+        let commands = planner.handle(now(), event);
+        runtime.dirty = true;
+        self.execute(folder, commands).await;
+    }
+
+    async fn on_session_event(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::PeerConnected { peer } => debug!(%peer, "peer connected"),
+            SessionEvent::PeerDisconnected { peer, reason } => {
+                debug!(%peer, reason, "peer disconnected");
+            }
+            SessionEvent::LogChanged { spec } => self.spec_changed(spec).await,
+            SessionEvent::RemoteBatch { batch, .. } => {
+                let folder = batch.folder.clone();
+                self.feed(&folder, Event::RemoteBatch(batch)).await;
+            }
+            SessionEvent::BatchesDone {
+                peer,
+                folder,
+                denied,
+            } => self.on_batches_done(peer, &folder, denied),
+            SessionEvent::BlocksReady { folder, content } => {
+                if let Some(runtime) = self.folders.get_mut(&folder) {
+                    runtime.fetches.remove(&content);
+                }
+                self.feed(&folder, Event::BlocksReady { content }).await;
+            }
+        }
+    }
+
+    async fn on_internal(&mut self, message: Internal) {
+        match message {
+            Internal::Scanned {
+                folder,
+                generation,
+                scope,
+                outcome,
+            } => self.on_scanned(&folder, generation, scope, outcome).await,
+            Internal::Stepped {
+                folder,
+                generation,
+                path,
+                planned_copy,
+                outcome,
+            } => {
+                self.on_stepped(&folder, generation, path, planned_copy, outcome)
+                    .await;
+            }
+            Internal::FetchFailed {
+                folder,
+                generation,
+                content,
+                peer,
+                error,
+            } => self.on_fetch_failed(&folder, generation, content, peer, &error),
+            Internal::Rescan {
+                folder,
+                generation,
+                scope,
+                kind,
+            } => self.on_rescan(&folder, generation, scope, kind),
+            Internal::RetryFetches => {
+                self.fetch_retry_scheduled = false;
+                let folders: Vec<String> = self.folders.keys().cloned().collect();
+                for folder in folders {
+                    self.pump_fetches(&folder);
+                }
+            }
+            Internal::Dialed { peer, outcome } => self.on_dialed(peer, outcome),
+            Internal::Accepted(session) => self.on_session(session),
+            Internal::LinkClosed { peer, link } => self.on_link_closed(peer, link),
+            Internal::Redial(peer) => self.redial(peer),
+        }
+    }
+
+    fn on_rescan(&mut self, folder: &str, generation: u64, scope: ScanScope, kind: RescanKind) {
+        let Some(runtime) = self.folders.get_mut(folder) else {
+            return;
+        };
+        if runtime.generation != generation {
+            return;
+        }
+        if kind == RescanKind::UnhashedRetry {
+            runtime.delayed_rescans = runtime.delayed_rescans.saturating_sub(1);
+        }
+        let origin = match kind {
+            RescanKind::Restored => ScanOrigin::Required,
+            _ => ScanOrigin::Background,
+        };
+        let paths = match &scope {
+            ScanScope::Paths(paths) if kind == RescanKind::UnhashedRetry => paths.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(seq) = self.queue_scan(folder, scope, origin)
+            && !paths.is_empty()
+        {
+            self.sync_retry_queued(folder, generation, seq, &paths);
+        }
+    }
+
+    /// A new effective spec, from a peer's log entries or this device's own apply. The first
+    /// one an unenrolled device gets is its enrollment: its folders start then.
+    pub(super) async fn spec_changed(&mut self, spec: EffectiveSpec) {
+        self.spec = spec.clone();
+        if !self.enrolled {
+            self.enrolled = true;
+            info!(device = %self.me, "enrolled in the cluster; starting folders");
+            for folder in self.config.folders.clone() {
+                self.start_folder(folder).await;
+            }
+        } else {
+            for folder in self.folders.keys() {
+                self.pending
+                    .push_back((folder.clone(), Event::SpecChanged(spec.clone())));
+            }
+        }
+        self.dial_missing();
+    }
+
+    pub(super) fn begin_stop(
+        &mut self,
+        reply: Option<oneshot::Sender<()>>,
+        accept: &JoinHandle<()>,
+    ) {
+        accept.abort();
+        self.sync_waiters.clear();
+        for runtime in self.folders.values_mut() {
+            runtime.stop_watching();
+        }
+        // A dropped handle (no reply) still stops the loop.
+        self.stopping = Some(reply.unwrap_or_else(|| oneshot::channel().0));
+    }
+
+    /// Once no step is in flight, saves every folder and reports the stop as done.
+    async fn try_finish_stop(&mut self) -> bool {
+        if self.stopping.is_none()
+            || !self.pending.is_empty()
+            || self
+                .folders
+                .values()
+                .any(|runtime| !runtime.steps.is_empty())
+        {
+            return false;
+        }
+        for runtime in self.folders.values_mut() {
+            runtime.dirty = true;
+        }
+        self.save_dirty().await;
+        if let Some(reply) = self.stopping.take() {
+            let _ = reply.send(());
+        }
+        true
+    }
+}

@@ -1,0 +1,500 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! One folder's run: its planner, storage handle, ignore rules, watcher, hash cache, saved
+//! state, and the work in flight that decides whether it is idle.
+//!
+//! Starting a folder restores its planner from the index store. A folder state from another
+//! store epoch (after a store roll-back) is an index reset: the planner starts empty and gets
+//! [`Event::IndexReset`] with the store epoch. The store has one epoch for the whole device,
+//! so every folder with a saved state is stale at once, and a `RaiseEpoch` in one folder
+//! resets the others (`commands.rs`), which keeps every saved state on the store epoch. A
+//! reset keeps a persisted clone stop: the folder stays paused (decision 30).
+//!
+//! Stopping a folder (removed from the config, or restarted with new settings) first lets its
+//! disk steps in flight finish, as a node stop does, then saves its state and unregisters it.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::{
+    BlockRequest, Command, Event, PauseReason, Planner, PlannerConfig, PlannerState, ScanScope,
+    StatusEvent,
+};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use super::run::{Engine, Internal, RescanKind};
+use super::scans::{CachedHash, KnownMap};
+use super::{FolderState, FolderStatus};
+use crate::config::FolderConfig;
+use crate::scan::{FolderWatcher, IgnoreRules, KnownFile};
+use crate::storage::{FolderHandle, FolderSettings, LocalFs, Storage, StorageError};
+use crate::transport::blocking;
+
+const MAX_REPORTS: usize = 100;
+
+/// Content requested with `Command::RequestBlocks`.
+pub(super) struct Fetch {
+    pub(super) request: BlockRequest,
+    pub(super) running: bool,
+    pub(super) failures: u32,
+    pub(super) tried: BTreeSet<syncroh_core::crypto::Fingerprint>,
+}
+
+/// After this many failed attempts a fetch waits for a peer to connect again.
+pub(super) const MAX_FETCH_ATTEMPTS: u32 = 5;
+
+/// Batch requests to peers since the planner asked; answered with `Event::PullDone`.
+pub(super) struct PullRound {
+    /// Numbered per folder, so `sync_once` can tell which rounds finished.
+    pub(super) id: u64,
+    pub(super) waiting: BTreeSet<syncroh_core::crypto::Fingerprint>,
+    /// Peers whose request was asked for again while it was being answered; each gets one
+    /// more request after its `BatchesDone`, and the round waits for that answer.
+    pub(super) again: BTreeSet<syncroh_core::crypto::Fingerprint>,
+    pub(super) answered: usize,
+}
+
+/// A task aborted when dropped, such as the hourly rescan of a folder without a watcher.
+pub(super) struct TimerTask(JoinHandle<()>);
+
+impl Drop for TimerTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) struct FolderRuntime {
+    pub(super) config: FolderConfig,
+    pub(super) generation: u64,
+    pub(super) handle: Option<FolderHandle>,
+    pub(super) planner: Option<Planner>,
+    pub(super) rules: Option<IgnoreRules>,
+    pub(super) known: KnownMap,
+    watcher: Option<FolderWatcher>,
+    /// Hourly full scans when the watcher could not start.
+    rescan_timer: Option<TimerTask>,
+    pub(super) scan_running: bool,
+    pub(super) scan_queue: Vec<ScanScope>,
+    /// Scan requests are numbered: the last one made, the last one the running scan covers,
+    /// the last one a finished scan covered, and the last one the planner or `sync_once`
+    /// made (watcher and retry requests are not required for `sync_once`).
+    pub(super) scan_requested: u64,
+    pub(super) scan_running_upto: u64,
+    pub(super) scan_done: u64,
+    pub(super) scan_required: u64,
+    /// The last pull round started and finished, by id.
+    pub(super) rounds_started: u64,
+    pub(super) rounds_finished: u64,
+    /// Set while the folder stops: it takes no new work and goes once its steps finish, then
+    /// starts again with the inner config if there is one.
+    pub(super) retiring: Option<Option<FolderConfig>>,
+    /// Rescans of unhashed files that are waiting to run.
+    pub(super) delayed_rescans: usize,
+    /// Disk steps in flight, by path.
+    pub(super) steps: BTreeSet<NfcPath>,
+    pub(super) fetches: BTreeMap<[u8; 32], Fetch>,
+    pub(super) round: Option<PullRound>,
+    pub(super) dirty: bool,
+    pub(super) pause: Option<PauseReason>,
+    pub(super) error: Option<String>,
+    pub(super) conflicts: Vec<NfcPath>,
+    pub(super) not_scanned: BTreeSet<NfcPath>,
+    /// `not_scanned` before the full scan being handled, so only new paths are reported.
+    pub(super) not_scanned_before: BTreeSet<NfcPath>,
+    pub(super) reports: VecDeque<StatusEvent>,
+}
+
+impl FolderRuntime {
+    fn new(config: FolderConfig, generation: u64) -> FolderRuntime {
+        FolderRuntime {
+            config,
+            generation,
+            handle: None,
+            planner: None,
+            rules: None,
+            known: KnownMap::default(),
+            watcher: None,
+            rescan_timer: None,
+            scan_running: false,
+            scan_queue: Vec::new(),
+            scan_requested: 0,
+            scan_running_upto: 0,
+            scan_done: 0,
+            scan_required: 0,
+            rounds_started: 0,
+            rounds_finished: 0,
+            retiring: None,
+            delayed_rescans: 0,
+            steps: BTreeSet::new(),
+            fetches: BTreeMap::new(),
+            round: None,
+            dirty: false,
+            pause: None,
+            error: None,
+            conflicts: Vec::new(),
+            not_scanned: BTreeSet::new(),
+            not_scanned_before: BTreeSet::new(),
+            reports: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn state(&self) -> FolderState {
+        if let Some(error) = &self.error {
+            return FolderState::Failed(error.clone());
+        }
+        match self.pause {
+            Some(reason) => FolderState::Paused(reason),
+            None => FolderState::Running,
+        }
+    }
+
+    pub(super) fn root(&self) -> PathBuf {
+        self.config.path.clone()
+    }
+
+    pub(super) fn stop_watching(&mut self) {
+        self.watcher = None;
+        self.rescan_timer = None;
+    }
+
+    /// Whether new scans, steps, fetches and pulls may start.
+    pub(super) fn takes_work(&self) -> bool {
+        self.planner.is_some() && self.retiring.is_none()
+    }
+
+    pub(super) fn clear_guard_pause(&mut self) {
+        if matches!(self.pause, Some(PauseReason::DeleteGuard(_))) {
+            self.pause = None;
+        }
+    }
+
+    pub(super) fn record(&mut self, event: StatusEvent) {
+        if self.reports.len() == MAX_REPORTS {
+            self.reports.pop_front();
+        }
+        self.reports.push_back(event);
+    }
+
+    /// A fetch holds the folder busy while it runs, or while it can be retried and some peer
+    /// that shares the folder is connected.
+    pub(super) fn fetch_busy(fetch: &Fetch, reachable: bool) -> bool {
+        fetch.running || (reachable && fetch.failures < MAX_FETCH_ATTEMPTS)
+    }
+
+    pub(super) fn is_idle(&self, reachable: bool) -> bool {
+        !self.scan_running
+            && self.scan_queue.is_empty()
+            && self.delayed_rescans == 0
+            && self.steps.is_empty()
+            && self.round.is_none()
+            && !self
+                .fetches
+                .values()
+                .any(|fetch| Self::fetch_busy(fetch, reachable))
+    }
+
+    pub(super) fn status(&self, reachable: bool) -> FolderStatus {
+        FolderStatus {
+            id: self.config.id.clone(),
+            path: self.root(),
+            state: self.state(),
+            busy: !self.is_idle(reachable),
+            pending_fetches: self.fetches.len(),
+            conflicts: self.conflicts.clone(),
+            not_scanned: self.not_scanned.iter().cloned().collect(),
+            reports: self.reports.iter().cloned().collect(),
+        }
+    }
+}
+
+impl Engine {
+    /// Opens the folder, restores its planner and starts its watcher. A folder that cannot
+    /// start is kept with its error or pause in the status.
+    pub(super) async fn start_folder(&mut self, config: FolderConfig) {
+        let id = config.id.clone();
+        let generation = self.next_generation();
+        let mut runtime = FolderRuntime::new(config.clone(), generation);
+        let commands = match self.open_folder(&config, &mut runtime).await {
+            Ok(commands) => commands,
+            Err(Opened::Paused(reason)) => {
+                warn!(folder = id, ?reason, "folder paused");
+                runtime.pause = Some(reason);
+                Vec::new()
+            }
+            Err(Opened::Failed(message)) => {
+                warn!(folder = id, message, "folder failed to start");
+                runtime.error = Some(message);
+                Vec::new()
+            }
+        };
+        if let Some(handle) = &runtime.handle {
+            self.transport.add_folder(&id, handle.clone());
+            match FolderWatcher::start(handle.root(), self.watch) {
+                Ok((watcher, mut scopes)) => {
+                    runtime.watcher = Some(watcher);
+                    let (internal, folder) = (self.internal.clone(), id.clone());
+                    tokio::spawn(async move {
+                        while let Some(scope) = scopes.recv().await {
+                            let rescan = Internal::Rescan {
+                                folder: folder.clone(),
+                                generation,
+                                scope,
+                                kind: RescanKind::Background,
+                            };
+                            if internal.send(rescan).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(error) => {
+                    warn!(folder = id, %error, "watching failed; changes are seen by hourly scans");
+                    runtime.rescan_timer = Some(self.hourly_rescans(&id, generation));
+                }
+            }
+        }
+        if let Some(planner) = &runtime.planner {
+            self.locator.set(&id, planner.content_paths());
+        }
+        self.folders.insert(id.clone(), runtime);
+        self.execute(&id, commands).await;
+        self.start_pull(&id, None);
+    }
+
+    /// Full scans every [`crate::scan::WatchSettings::full_rescan_every`], for a folder whose
+    /// watcher, which normally sends them, could not start.
+    fn hourly_rescans(&self, folder: &str, generation: u64) -> TimerTask {
+        let (internal, folder, every) = (
+            self.internal.clone(),
+            folder.to_owned(),
+            self.watch.full_rescan_every,
+        );
+        TimerTask(tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + every;
+            let mut interval = tokio::time::interval_at(start, every);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let rescan = Internal::Rescan {
+                    folder: folder.clone(),
+                    generation,
+                    scope: ScanScope::Full,
+                    kind: RescanKind::Background,
+                };
+                if internal.send(rescan).is_err() {
+                    break;
+                }
+            }
+        }))
+    }
+
+    async fn open_folder(
+        &mut self,
+        config: &FolderConfig,
+        runtime: &mut FolderRuntime,
+    ) -> Result<Vec<Command>, Opened> {
+        let rules = IgnoreRules::new(&config.ignore).map_err(|error| Opened::failed(&error))?;
+        let root = config.path.clone();
+        let settings = FolderSettings {
+            mtime_tolerance_ns: config.mtime_tolerance_ns(),
+        };
+        let handle = blocking(move || LocalFs::new().open_folder(&root, settings))
+            .await
+            .map_err(|error| match error {
+                StorageError::MarkerMissing { .. } => Opened::Paused(PauseReason::MarkerMissing),
+                other => Opened::failed(&other),
+            })?;
+        let (store, id) = (self.store.clone(), config.id.clone());
+        let saved = blocking(move || {
+            let known = store.load_known::<CachedHash>(&id)?;
+            let stale = store.folder_state_is_stale(&id)?;
+            let state = store.load_folder_state(&id)?;
+            Ok::<_, crate::store::StoreError>((known, stale, state, store.epoch()?))
+        })
+        .await
+        .map_err(|error| Opened::failed(&error))?;
+        let (known, stale, state, epoch) = saved;
+        let planner_config = PlannerConfig {
+            folder: config.id.clone(),
+            cluster_root: self.config.cluster_root,
+            epoch,
+            target: handle.target(),
+            guard: config.delete_guard,
+            mtime_tolerance_ns: config.mtime_tolerance_ns(),
+            is_ignored: rules.matcher(),
+        };
+        let key = self.key.clone();
+        let (planner, commands) = match state {
+            Some(saved) if stale => {
+                info!(
+                    folder = config.id,
+                    "saved state is from another epoch; resetting the index"
+                );
+                // An empty index that keeps the clone stop and the cloned authors: a stopped
+                // folder stays stopped (the reset is then ignored), and refused authors stay
+                // refused until the spec changes, as across any restart.
+                let kept = PlannerState {
+                    epoch,
+                    next_seq: 1,
+                    progress: Vec::new(),
+                    entries: Vec::new(),
+                    unsent: Vec::new(),
+                    pending: Vec::new(),
+                    resyncing: false,
+                    issued: Vec::new(),
+                    cloned_identity: saved.cloned_identity,
+                    cloned_authors: saved.cloned_authors,
+                };
+                let (planner, restored) = Planner::restore(planner_config, key, &self.spec, kept)
+                    .map_err(|error| Opened::failed(&error))?;
+                let paused: Vec<Command> = restored
+                    .into_iter()
+                    .filter(|command| matches!(command, Command::PauseFolder(_)))
+                    .collect();
+                if paused.is_empty() {
+                    self.pending
+                        .push_back((config.id.clone(), Event::IndexReset { epoch }));
+                }
+                (planner, paused)
+            }
+            Some(state) => Planner::restore(planner_config, key, &self.spec, state)
+                .map_err(|error| Opened::failed(&error))?,
+            None => {
+                let planner = Planner::new(planner_config, key, &self.spec)
+                    .map_err(|error| Opened::failed(&error))?;
+                (planner, vec![Command::Rescan(ScanScope::Full)])
+            }
+        };
+        runtime.known = Arc::new(
+            known
+                .into_iter()
+                .map(|(path, cached)| (path, KnownFile::from(cached)))
+                .collect(),
+        );
+        runtime.handle = Some(handle);
+        runtime.rules = Some(rules);
+        runtime.planner = Some(planner);
+        Ok(commands)
+    }
+
+    /// Stops the folder once its disk steps in flight finish, then starts it again with
+    /// `restart` if given. Its files, saved state and batches stay.
+    pub(super) async fn retire_folder(&mut self, id: &str, restart: Option<FolderConfig>) {
+        let Some(runtime) = self.folders.get_mut(id) else {
+            if let Some(config) = restart {
+                self.start_folder(config).await;
+            }
+            return;
+        };
+        runtime.retiring = Some(restart);
+        runtime.stop_watching();
+        runtime.scan_queue.clear();
+        runtime.fetches.clear();
+        self.finish_retiring().await;
+    }
+
+    /// Removes every retiring folder whose steps have finished, saving its state first, and
+    /// starts the ones being restarted.
+    pub(super) async fn finish_retiring(&mut self) {
+        let done: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|(_, runtime)| runtime.retiring.is_some() && runtime.steps.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in done {
+            if let Some(runtime) = self.folders.get_mut(&id) {
+                runtime.dirty = true;
+            }
+            self.save_folder(&id).await;
+            self.transport.remove_folder(&id);
+            self.locator.remove(&id);
+            self.peers.forget_folder(&id);
+            let restart = self
+                .folders
+                .remove(&id)
+                .and_then(|runtime| runtime.retiring.flatten());
+            if let Some(config) = restart {
+                self.start_folder(config).await;
+            }
+        }
+    }
+
+    /// New ignore patterns or trash days for a running folder; false when it must restart.
+    pub(super) fn update_in_place(&mut self, config: FolderConfig) -> bool {
+        let Some(runtime) = self.folders.get_mut(&config.id) else {
+            return false;
+        };
+        if !runtime.takes_work() {
+            return false;
+        }
+        let Ok(rules) = IgnoreRules::new(&config.ignore) else {
+            return false;
+        };
+        let ignore_changed = runtime.config.ignore != config.ignore;
+        runtime.config = config.clone();
+        if ignore_changed {
+            let matcher = rules.matcher();
+            runtime.rules = Some(rules);
+            self.pending
+                .push_back((config.id, Event::IgnoreChanged(matcher)));
+        }
+        true
+    }
+
+    /// Saves every folder changed since its last save.
+    pub(super) async fn save_dirty(&mut self) {
+        let dirty: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|(_, runtime)| runtime.dirty)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in dirty {
+            self.save_folder(&id).await;
+        }
+    }
+
+    /// Saves the folder's planner state and refreshes its content locator.
+    pub(super) async fn save_folder(&mut self, id: &str) {
+        let Some(runtime) = self.folders.get_mut(id) else {
+            return;
+        };
+        runtime.dirty = false;
+        let Some(planner) = &runtime.planner else {
+            return;
+        };
+        let state = planner.state();
+        self.locator.set(id, planner.content_paths());
+        let (store, folder) = (self.store.clone(), id.to_owned());
+        if let Err(error) = blocking(move || store.save_folder_state(&folder, &state)).await {
+            warn!(folder = id, %error, "saving the folder state failed");
+            if let Some(runtime) = self.folders.get_mut(id) {
+                runtime.dirty = true;
+            }
+        }
+    }
+}
+
+enum Opened {
+    Paused(PauseReason),
+    Failed(String),
+}
+
+impl Opened {
+    fn failed(error: &dyn std::error::Error) -> Opened {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        Opened::Failed(message)
+    }
+}

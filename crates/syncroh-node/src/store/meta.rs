@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `meta` table: format version, device epoch and store id.
+//! The `meta` table: format version, device epoch, store id and the device record.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,8 @@ pub(super) const META: TableDefinition<&str, &[u8]> = TableDefinition::new(META_
 const FORMAT_VERSION_KEY: &str = "format_version";
 const EPOCH_KEY: &str = "epoch";
 pub(super) const STORE_ID_KEY: &str = "store_id";
+/// What the node records at the device's first start (decision 37); its type is the caller's.
+pub(super) const DEVICE_RECORD_KEY: &str = "device_record";
 
 /// The version in an open meta table.
 pub(super) fn version_in(
@@ -60,6 +62,27 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
         .get(key)?
         .ok_or(StoreError::Corrupt("meta is missing a key"))?;
     decode(META_NAME, value.value())
+}
+
+/// `None` when the key is not set.
+pub(super) fn read_optional<T: serde::de::DeserializeOwned>(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<Option<T>, StoreError> {
+    match meta.get(key)? {
+        Some(value) => decode(META_NAME, value.value()).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn write<T: serde::Serialize>(
+    txn: &WriteTransaction,
+    key: &str,
+    value: &T,
+) -> Result<(), StoreError> {
+    let mut meta = txn.open_table(META)?;
+    meta.insert(key, encode(value)?.as_slice())?;
+    Ok(())
 }
 
 pub(super) fn epoch(

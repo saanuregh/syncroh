@@ -43,12 +43,7 @@ pub(super) async fn exchange(
     let trust = shared.trust();
     let heads = trust.heads.clone();
     link.answer(Message::LogHeads { heads }).await?;
-    let Some(Message::LogHeads { heads: peer_heads }) = read_frame(recv).await? else {
-        return Err(SessionError::Unexpected("expected log heads"));
-    };
-    if peer_heads.len() > MAX_HEADS {
-        return Err(SessionError::Unexpected("too many log heads"));
-    }
+    let peer_heads = read_heads(recv).await?;
     let lacking = peer_heads.iter().any(|head| !trust.hashes.contains(head));
     let have = lacking.then(|| trust.hashes.iter().copied().collect());
     link.answer(Message::LogRequest { have }).await?;
@@ -76,6 +71,17 @@ pub(super) async fn exchange(
         std::panic::resume_unwind(error.into_panic());
     }
     Ok(())
+}
+
+/// The peer's [`Message::LogHeads`], within [`MAX_HEADS`].
+pub(super) async fn read_heads(recv: &mut RecvStream) -> Result<Vec<LogHash>, SessionError> {
+    let Some(Message::LogHeads { heads }) = read_frame(recv).await? else {
+        return Err(SessionError::Unexpected("expected log heads"));
+    };
+    if heads.len() > MAX_HEADS {
+        return Err(SessionError::Unexpected("too many log heads"));
+    }
+    Ok(heads)
 }
 
 /// Starts answering a log request on its own task: every entry not in `have`, parents first,
@@ -109,7 +115,10 @@ async fn answer(shared: &Arc<Shared>, link: &Link, have: Vec<LogHash>) -> Result
     let worker = shared.clone();
     let frames = blocking(move || {
         let log = worker.log.blocking_lock();
-        missing_entries(log.entries(), have)
+        match log.as_ref() {
+            Some(log) => missing_entries(log.entries(), have),
+            None => Ok(Vec::new()),
+        }
     })
     .await?;
     for entries in frames {
@@ -160,6 +169,15 @@ impl Intake {
         shared: &Arc<Shared>,
         raw: Vec<Vec<u8>>,
     ) -> Result<(), SessionError> {
+        let entries = self.admit(&raw)?;
+        let worker = shared.clone();
+        let (update, result) = blocking(move || worker.apply_entries(entries)).await;
+        shared.log_updated(update, true).await;
+        result
+    }
+
+    /// Counts one frame against the exchange limits and decodes it; nothing is verified yet.
+    pub(crate) fn admit(&mut self, raw: &[Vec<u8>]) -> Result<Vec<Entry>, SessionError> {
         self.entries += raw.len();
         self.bytes += raw.iter().map(Vec::len).sum::<usize>();
         if self.entries > MAX_ENTRIES || self.bytes > MAX_LOG_EXCHANGE_BYTES {
@@ -170,13 +188,9 @@ impl Intake {
         if raw.iter().any(|bytes| bytes.len() > MAX_LOG_ENTRY_BYTES) {
             return Err(SessionError::Unexpected("log entry over the size limit"));
         }
-        let entries = raw
+        Ok(raw
             .iter()
             .map(|bytes| Entry::from_bytes(bytes))
-            .collect::<Result<Vec<_>, _>>()?;
-        let worker = shared.clone();
-        let (update, result) = blocking(move || worker.apply_entries(entries)).await;
-        shared.log_updated(update, true).await;
-        result
+            .collect::<Result<Vec<_>, _>>()?)
     }
 }

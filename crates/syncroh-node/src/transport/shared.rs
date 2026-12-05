@@ -69,7 +69,8 @@ pub(crate) struct Shared {
     pub(crate) device: Fingerprint,
     pub(crate) root: Fingerprint,
     pub(crate) store: Arc<Store>,
-    pub(crate) log: tokio::sync::Mutex<Log>,
+    /// `None` until the device is enrolled (`super::enroll`).
+    pub(crate) log: tokio::sync::Mutex<Option<Log>>,
     trust: Mutex<Arc<Trust>>,
     content: ContentLocator,
     folders: Mutex<HashMap<String, FolderHandle>>,
@@ -92,14 +93,21 @@ impl Shared {
         store: Arc<Store>,
         content: ContentLocator,
         events: mpsc::Sender<SessionEvent>,
+        allow_unenrolled: bool,
     ) -> Result<Shared, SessionError> {
-        let log = Log::verify_from_root(&root, &store.log_entries()?)?;
-        let spec = log.current_spec();
-        let trust = Trust {
-            authorizer: Authorizer::new(&spec)?,
-            spec,
-            heads: log.heads(),
-            hashes: Arc::new(entry_hashes(&log)?),
+        let entries = store.log_entries()?;
+        let (log, trust) = if entries.is_empty() && allow_unenrolled {
+            (None, unenrolled_trust()?)
+        } else {
+            let log = Log::verify_from_root(&root, &entries)?;
+            let spec = log.current_spec();
+            let trust = Trust {
+                authorizer: Authorizer::new(&spec)?,
+                spec,
+                heads: log.heads(),
+                hashes: Arc::new(entry_hashes(&log)?),
+            };
+            (Some(log), trust)
         };
         Ok(Shared {
             endpoint,
@@ -117,6 +125,26 @@ impl Shared {
             next_link: AtomicU64::new(0),
             events,
         })
+    }
+
+    /// Whether the device holds a membership log.
+    pub(crate) fn enrolled(&self) -> bool {
+        !self.trust().heads.is_empty()
+    }
+
+    /// Blocking. Takes in the first log, verified by `super::enroll`, storing its entries
+    /// before it is used. Refused once a log exists.
+    pub(crate) fn enroll(&self, log: Log, entries: &[Entry]) -> Result<LogUpdate, SessionError> {
+        let mut current = self.log.blocking_lock();
+        if current.is_some() {
+            return Err(SessionError::Unexpected(
+                "the device was enrolled meanwhile",
+            ));
+        }
+        self.store.put_log_entries(entries)?;
+        let (update, refreshed) = self.refresh(&log);
+        *current = Some(log);
+        refreshed.map(|()| update)
     }
 
     pub(crate) fn trust(&self) -> Arc<Trust> {
@@ -161,7 +189,11 @@ impl Shared {
         &self,
         entries: Vec<Entry>,
     ) -> (LogUpdate, Result<(), SessionError>) {
-        let mut log = self.log.blocking_lock();
+        let mut guard = self.log.blocking_lock();
+        let Some(log) = guard.as_mut() else {
+            let error = SessionError::Unexpected("log entries before enrollment");
+            return (LogUpdate::default(), Err(error));
+        };
         let mut added = Vec::new();
         let mut result = Ok(());
         for entry in entries {
@@ -189,18 +221,26 @@ impl Shared {
                 Err(error) => return (LogUpdate::default(), Err(error)),
             }
         }
-        let (update, refreshed) = self.refresh(&log);
+        let (update, refreshed) = self.refresh(log);
         (update, result.and(refreshed))
     }
 
     /// Blocking. Feeds every stored entry through the log, under the log lock, so an entry a
     /// session accepted meanwhile is never dropped.
     pub(crate) fn reload_log(&self) -> Result<LogUpdate, SessionError> {
-        let mut log = self.log.blocking_lock();
-        for entry in self.store.log_entries()? {
-            log.accept(entry)?;
-        }
-        let (update, refreshed) = self.refresh(&log);
+        let mut guard = self.log.blocking_lock();
+        let stored = self.store.log_entries()?;
+        let log = match guard.as_mut() {
+            Some(log) => {
+                for entry in stored {
+                    log.accept(entry)?;
+                }
+                log
+            }
+            None if stored.is_empty() => return Ok(LogUpdate::default()),
+            None => guard.insert(Log::verify_from_root(&self.root, &stored)?),
+        };
+        let (update, refreshed) = self.refresh(log);
         refreshed.map(|()| update)
     }
 
@@ -308,13 +348,27 @@ fn entry_hashes(log: &Log) -> Result<BTreeSet<LogHash>, SessionError> {
     Ok(log.entries().map(Entry::hash).collect::<Result<_, _>>()?)
 }
 
-/// Rules that allow nothing, for when the spec's own rules fail to load.
-fn deny_all() -> Result<Authorizer, PolicyError> {
-    Authorizer::new(&EffectiveSpec {
+/// What an unenrolled device grants: nothing, to nobody.
+fn unenrolled_trust() -> Result<Trust, SessionError> {
+    Ok(Trust {
+        spec: empty_spec(),
+        authorizer: deny_all()?,
+        heads: Vec::new(),
+        hashes: Arc::default(),
+    })
+}
+
+fn empty_spec() -> EffectiveSpec {
+    EffectiveSpec {
         devices: Default::default(),
         admins: Default::default(),
         folders: Default::default(),
         approvals: 1,
         policy_sets: vec![Vec::new()],
-    })
+    }
+}
+
+/// Rules that allow nothing, for when the spec's own rules fail to load.
+fn deny_all() -> Result<Authorizer, PolicyError> {
+    Authorizer::new(&empty_spec())
 }

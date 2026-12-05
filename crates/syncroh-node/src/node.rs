@@ -1,0 +1,480 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! [`Node`]: one device's running engine. It wires each configured folder's planner to its
+//! storage, scanner, watcher and saved state, and every folder to the transport.
+//!
+//! One task, the event loop (`run.rs`), owns every planner. It takes scan results, step
+//! results, session events and calls from the [`Node`] handle, feeds them to the planners and
+//! executes the commands they return (`commands.rs`). Disk work runs on blocking threads and
+//! network work on its own tasks; both report back to the loop, which never waits on the
+//! network. It waits only on index store commits, which are short and must finish before a
+//! batch goes out (the write-ahead rule of `Command::SendBatch`).
+
+mod commands;
+mod control;
+mod folder;
+mod peers;
+mod run;
+mod scans;
+mod sync;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use iroh::endpoint::Endpoint;
+use iroh::{EndpointId, SecretKey};
+use syncroh_core::crypto::{Fingerprint, SigningKey};
+use syncroh_core::index::IndexEntry;
+use syncroh_core::log::{Entry, Log, LogError};
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::{PauseReason, StatusEvent};
+use syncroh_core::spec::ClusterSpec;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::config::{self, Config, ConfigError, FolderConfig};
+use crate::keys::{self, KeyBackend, KeyError};
+use crate::scan::WatchSettings;
+use crate::storage::{StorageError, TrashEntry, TrashId};
+use crate::store::{Store, StoreError};
+use crate::transport::{
+    BindEndpointError, NetworkConfig, SessionError, Transport, bind_endpoint, blocking,
+};
+
+use control::Control;
+use run::Engine;
+
+pub const STORE_FILE_NAME: &str = "index.redb";
+
+pub type BindFuture = Pin<Box<dyn Future<Output = Result<Endpoint, BindEndpointError>> + Send>>;
+/// Binds an endpoint with the routing key it is given.
+pub type EndpointBinder = Box<dyn FnOnce(SecretKey) -> BindFuture + Send>;
+
+/// Where a node keeps its files, and what tests and embedders replace.
+pub struct NodeOptions {
+    /// `syncroh.toml`.
+    pub config_path: PathBuf,
+    /// The index store and, with the file backend, the device key. Created with mode 0700.
+    pub state_dir: PathBuf,
+    /// Binds the endpoint instead of `[network]`, for tests and embedders. It gets the
+    /// device's routing key and must use the syncroh provider, QUIC limits and ALPN (see
+    /// `transport::bind_endpoint`).
+    pub bind: Option<EndpointBinder>,
+    pub watch: WatchSettings,
+}
+
+impl NodeOptions {
+    pub fn new(config_path: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> NodeOptions {
+        NodeOptions {
+            config_path: config_path.into(),
+            state_dir: state_dir.into(),
+            bind: None,
+            watch: WatchSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NodeError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Keys(#[from] KeyError),
+    #[error("index store")]
+    Store(#[from] StoreError),
+    #[error("creating the state directory {path}")]
+    StateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the state directory {path} belongs to user {uid}, not to this user")]
+    StateDirOwner { path: PathBuf, uid: u32 },
+    #[error("network.relay_token_file is not supported yet; remove it from syncroh.toml")]
+    RelayTokenUnsupported,
+    #[error("the endpoint's id {found} is not this device's routing key {expected}")]
+    WrongEndpoint {
+        expected: EndpointId,
+        found: EndpointId,
+    },
+    #[error(transparent)]
+    Bind(#[from] BindEndpointError),
+    #[error("transport")]
+    Transport(#[from] SessionError),
+    #[error("membership log")]
+    Log(#[from] LogError),
+    #[error("folder {0:?} is not running")]
+    NoFolder(String),
+    #[error("folder storage")]
+    Storage(#[from] StorageError),
+    #[error("the node has stopped")]
+    Stopped,
+}
+
+/// A running node. Dropping it without [`Node::stop`] aborts the event loop without a final
+/// save; the saved state is then the last one written while running.
+pub struct Node {
+    control: mpsc::UnboundedSender<Control>,
+    task: JoinHandle<()>,
+    config_path: PathBuf,
+    store: Arc<Store>,
+    transport: Transport,
+    key: Arc<SigningKey>,
+    device: Fingerprint,
+    root: Fingerprint,
+    /// Serializes cluster applies, each of which extends the stored log.
+    applying: Mutex<()>,
+    /// Serializes config edits with the reload that follows, so no edit is lost.
+    editing: Mutex<()>,
+}
+
+/// What [`Node::status`] reports.
+#[derive(Clone, Debug)]
+pub struct NodeStatus {
+    pub device: Fingerprint,
+    /// False while the device waits for a member to bring it the membership log (headless
+    /// enrollment); no folder runs until then.
+    pub enrolled: bool,
+    pub endpoint_id: EndpointId,
+    pub key_backend: KeyBackend,
+    pub peers: Vec<PeerStatus>,
+    pub folders: Vec<FolderStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub device: Fingerprint,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderStatus {
+    pub id: String,
+    pub path: PathBuf,
+    pub state: FolderState,
+    /// Scans, steps, fetches or pulls are in progress.
+    pub busy: bool,
+    /// Content waiting for a peer to fetch it from.
+    pub pending_fetches: usize,
+    /// Conflict copies this node made since it started.
+    pub conflicts: Vec<NfcPath>,
+    /// Paths the last scans could not see (mount boundaries, unreadable, NFC twins).
+    pub not_scanned: Vec<NfcPath>,
+    /// The latest planner reports, oldest first.
+    pub reports: Vec<StatusEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderState {
+    Running,
+    Paused(PauseReason),
+    /// The folder could not start or hit an error it cannot continue past.
+    Failed(String),
+}
+
+/// What [`Node::sync_once`] left unfinished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Files that were still changing: they changed while hashed, and again on the one retry
+    /// `sync_once` waits for. They are synced once they settle.
+    pub still_changing: Vec<(String, NfcPath)>,
+}
+
+/// What [`Node::reload`] changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// Folders restarted with new settings (path, guard, mtime tolerance).
+    pub restarted: Vec<String>,
+    /// Folders whose ignore patterns changed in place.
+    pub ignore_changed: Vec<String>,
+    /// Settings that take effect only after a restart.
+    pub needs_restart: Vec<&'static str>,
+}
+
+impl Node {
+    /// Loads the config, opens the index store, loads the device keys, verifies the
+    /// membership log from the pinned root, binds the endpoint and starts every folder. A
+    /// store without a log starts unenrolled: no folder runs until a member dials this device
+    /// with a log from the pinned root that lists it (headless enrollment, decision 26).
+    pub async fn start(options: NodeOptions) -> Result<Node, NodeError> {
+        let NodeOptions {
+            config_path,
+            state_dir,
+            bind,
+            watch,
+        } = options;
+        let (config, store, keys) = {
+            let config_path = config_path.clone();
+            blocking(move || open_state(&config_path, &state_dir)).await?
+        };
+        if config.network.relay_token_file.is_some() {
+            return Err(NodeError::RelayTokenUnsupported);
+        }
+        let secret = keys.endpoint_secret()?;
+        let endpoint = match bind {
+            Some(bind) => bind(secret.clone()).await?,
+            None => bind_endpoint(network_config(&config, secret.clone())).await?,
+        };
+        if endpoint.id() != secret.public() {
+            endpoint.close().await;
+            return Err(NodeError::WrongEndpoint {
+                expected: secret.public(),
+                found: endpoint.id(),
+            });
+        }
+        let key = Arc::new(keys.signing_key()?);
+        let device = key.public().fingerprint();
+        let root = config.cluster_root;
+        let locator = run::Locator::default();
+        let (transport, events) = {
+            let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
+            let endpoint = endpoint.clone();
+            blocking(move || {
+                Transport::awaiting_enrollment(endpoint, identity, root, store, content)
+            })
+            .await?
+        };
+        let (control, control_rx) = mpsc::unbounded_channel();
+        let engine = Engine::new(run::EngineParts {
+            store: store.clone(),
+            transport: transport.clone(),
+            key: key.clone(),
+            backend: keys.backend(),
+            config,
+            watch,
+            locator,
+        })
+        .await;
+        let task = tokio::spawn(engine.run(control_rx, events));
+        Ok(Node {
+            control,
+            task,
+            config_path,
+            store,
+            transport,
+            key,
+            device,
+            root,
+            applying: Mutex::new(()),
+            editing: Mutex::new(()),
+        })
+    }
+
+    pub fn device(&self) -> Fingerprint {
+        self.device
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.transport.endpoint().id()
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        self.transport.endpoint()
+    }
+
+    /// Scans every folder, asks every reachable peer for what it has, and returns once that
+    /// work is done: the scans and pulls it started, the steps and fetches they led to, and
+    /// one retry of each file that changed while hashed. Later changes (the watcher's) do not
+    /// hold it up, nor does content waiting for a peer that is not connected
+    /// ([`FolderStatus::pending_fetches`] shows it).
+    pub async fn sync_once(&self) -> Result<SyncReport, NodeError> {
+        self.call(Control::SyncOnce).await
+    }
+
+    pub async fn status(&self) -> Result<NodeStatus, NodeError> {
+        self.call(Control::Status).await
+    }
+
+    /// The index entry at `path`, if the folder runs and has one.
+    pub async fn index_entry(
+        &self,
+        folder: &str,
+        path: &NfcPath,
+    ) -> Result<Option<IndexEntry>, NodeError> {
+        let (folder, path) = (folder.to_owned(), path.clone());
+        self.call(|reply| Control::Entry(folder, path, reply)).await
+    }
+
+    /// Re-reads `syncroh.toml` and applies the difference.
+    pub async fn reload(&self) -> Result<ReloadOutcome, NodeError> {
+        let _editing = self.editing.lock().await;
+        self.reload_locked().await
+    }
+
+    async fn reload_locked(&self) -> Result<ReloadOutcome, NodeError> {
+        let path = self.config_path.clone();
+        let config = blocking(move || Config::load(&path)).await?;
+        self.call(|reply| Control::Reload(Box::new(config), reply))
+            .await
+    }
+
+    /// Adds a folder to `syncroh.toml` (keeping its comments), creates the folder and its
+    /// `.syncroh` marker when missing, and starts it. Refused for a managed config.
+    pub async fn add_folder(&self, folder: FolderConfig) -> Result<ReloadOutcome, NodeError> {
+        let _editing = self.editing.lock().await;
+        let path = self.config_path.clone();
+        blocking(move || -> Result<(), NodeError> {
+            // Validate the whole edit before anything is created on disk.
+            let edit = config::prepare_add_folder(&path, &folder)?;
+            let marker = folder.path.join(".syncroh");
+            std::fs::create_dir_all(&marker).map_err(|source| ConfigError::Write {
+                path: marker,
+                source,
+            })?;
+            edit.commit()?;
+            Ok(())
+        })
+        .await?;
+        self.reload_locked().await
+    }
+
+    /// Removes a folder from `syncroh.toml` and stops it; its files and saved state stay.
+    pub async fn remove_folder(&self, id: &str) -> Result<ReloadOutcome, NodeError> {
+        let _editing = self.editing.lock().await;
+        let (path, id) = (self.config_path.clone(), id.to_owned());
+        blocking(move || config::remove_folder(&path, &id)).await?;
+        self.reload_locked().await
+    }
+
+    /// Confirms the deletes a folder's delete guard holds (`syncroh folder resume`).
+    pub async fn resume_folder(&self, folder: &str) -> Result<(), NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::Resume(folder, reply)).await?
+    }
+
+    pub async fn list_trash(&self, folder: &str) -> Result<Vec<TrashEntry>, NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::ListTrash(folder, reply)).await?
+    }
+
+    /// Puts a trash entry back at its path and scans it; returns the path.
+    pub async fn restore_trash(&self, folder: &str, id: TrashId) -> Result<NfcPath, NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::RestoreTrash(folder, id, reply))
+            .await?
+    }
+
+    /// The membership log as stored, verified from the pinned root.
+    pub async fn log(&self) -> Result<Log, NodeError> {
+        let (store, root) = (self.store.clone(), self.root);
+        blocking(move || Ok(Log::verify_from_root(&root, &store.log_entries()?)?)).await
+    }
+
+    /// `cluster apply`: signs `spec` with this device's key (an admin's, for the log to accept
+    /// it), appends it to the log, stores it, and hands it to the transport and every
+    /// planner. The spec's `base` must be the current head (decision 50).
+    pub async fn apply_spec(&self, spec: ClusterSpec) -> Result<Entry, NodeError> {
+        let _applying = self.applying.lock().await;
+        let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
+        let entry = blocking(move || -> Result<Entry, NodeError> {
+            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
+            let entry = log.apply(spec, &key)?;
+            store.put_log_entries(std::slice::from_ref(&entry))?;
+            Ok(entry)
+        })
+        .await?;
+        if self.transport.reload_log().await? {
+            let spec = self.transport.spec();
+            let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
+        }
+        Ok(entry)
+    }
+
+    /// Finishes running steps, saves every folder's state and closes the endpoint.
+    pub async fn stop(mut self) -> Result<(), NodeError> {
+        let (reply, done) = oneshot::channel();
+        if self.control.send(Control::Stop(reply)).is_ok() {
+            let _ = done.await;
+        }
+        let _ = (&mut self.task).await;
+        self.transport.endpoint().close().await;
+        Ok(())
+    }
+
+    async fn call<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Control,
+    ) -> Result<T, NodeError> {
+        let (reply, answer) = oneshot::channel();
+        self.control
+            .send(make(reply))
+            .map_err(|_| NodeError::Stopped)?;
+        answer.await.map_err(|_| NodeError::Stopped)
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn open_state(
+    config_path: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Result<(Config, Arc<Store>, keys::DeviceKeys), NodeError> {
+    let config = Config::load(config_path)?;
+    create_state_dir(state_dir)?;
+    let store = Arc::new(Store::open(state_dir.join(STORE_FILE_NAME))?);
+    let keys = keys::load(state_dir, config.device.key_file.as_deref(), &store)?;
+    Ok((config, store, keys))
+}
+
+fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
+    let error = |source| NodeError::StateDir {
+        path: path.to_owned(),
+        source,
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(error)?;
+    check_state_dir(path)
+}
+
+/// The state directory holds the index and, with the file backend, the device key: it must
+/// belong to this user. One open to group or others (as systemd's default `StateDirectory`
+/// mode 0755 is) is tightened to 0700.
+#[cfg(unix)]
+fn check_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
+    use std::os::unix::fs::PermissionsExt;
+    let error = |source| NodeError::StateDir {
+        path: path.to_owned(),
+        source,
+    };
+    let meta = std::fs::metadata(path).map_err(error)?;
+    let (uid, mode) = crate::files::owner_and_mode(&meta);
+    if uid != crate::files::effective_uid() {
+        return Err(NodeError::StateDirOwner {
+            path: path.to_owned(),
+            uid,
+        });
+    }
+    if mode & 0o077 != 0 {
+        tracing::info!(path = %path.display(), mode = format!("{mode:o}"), "tightening the state directory to 0700");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7700))
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_state_dir(_: &std::path::Path) -> Result<(), NodeError> {
+    Ok(())
+}
+
+fn network_config(config: &Config, secret_key: SecretKey) -> NetworkConfig {
+    NetworkConfig {
+        secret_key,
+        relays: config.network.relays.clone(),
+        local_discovery: config.network.local_discovery,
+        port: config.network.port,
+    }
+}

@@ -1,0 +1,341 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Engine regressions from the task 12 review, and headless enrollment.
+
+mod node_support;
+
+use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use iroh::RelayMode;
+use iroh::endpoint::{ConnectionError, Endpoint, presets::Empty};
+use node_support::*;
+use syncroh_node::protocol::{
+    ALPN, EXPORTER_LABEL, Message, Party, Role, Transcript, read_frame, sign_hello, write_frame,
+};
+use syncroh_node::syncroh_core::planner::{PauseReason, PlannerState};
+use syncroh_node::transport::{close_code, crypto_provider, quic_transport_config};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_state_reset_keeps_clone_stop() {
+    let a = Device::new("a", 71);
+    let cluster = Cluster::new(&[&a], &[("photos", &[&a])]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    {
+        let store = Store::open(a.state_dir().join("index.redb")).unwrap();
+        store.put_log_entries(&cluster.entries()).unwrap();
+        let stale = PlannerState {
+            epoch: store.epoch().unwrap() - 1,
+            next_seq: 7,
+            progress: Vec::new(),
+            entries: Vec::new(),
+            unsent: Vec::new(),
+            pending: Vec::new(),
+            resyncing: false,
+            issued: Vec::new(),
+            cloned_identity: true,
+            cloned_authors: Vec::new(),
+        };
+        store.save_folder_state("photos", &stale).unwrap();
+    }
+    for _ in 0..2 {
+        let node = a.start(&cluster).await.unwrap();
+        let status = node.status().await.unwrap();
+        assert_eq!(
+            status.folders[0].state,
+            FolderState::Paused(PauseReason::ClonedIdentity)
+        );
+        node.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_once_returns_while_a_file_keeps_changing() {
+    let a = Device::new("a", 72);
+    let cluster = Cluster::new(&[&a], &[("photos", &[&a])]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    let big = a.folder("photos").join("big.bin");
+    std::fs::write(&big, vec![7u8; 16 * 1024 * 1024]).unwrap();
+    let node = a.start(&cluster).await.unwrap();
+
+    let running = Arc::new(AtomicBool::new(true));
+    let writer = {
+        let (running, big) = (running.clone(), big.clone());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(big).unwrap();
+            while running.load(Ordering::Relaxed) {
+                file.write_all(&[1u8; 4096]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+    };
+    let report = tokio::time::timeout(WAIT, node.sync_once())
+        .await
+        .expect("sync_once returned while the file kept changing")
+        .unwrap();
+    running.store(false, Ordering::Relaxed);
+    writer.join().unwrap();
+    for (folder, path) in &report.still_changing {
+        assert_eq!((folder.as_str(), path.as_str()), ("photos", "big.bin"));
+    }
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_key_file_refused_without_hanging() {
+    let c = Device::without_key("c", 73);
+    let fifo = c.dir.path().join("key.fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let cluster = Cluster::new(&[&c], &[]);
+    let extra = format!("key_file = {:?}", fifo.to_str().unwrap());
+    std::fs::write(
+        c.config_path(),
+        c.config_text(&cluster.root_fp(), &[], &extra),
+    )
+    .unwrap();
+    let started = tokio::time::timeout(std::time::Duration::from_secs(10), c.start(&cluster))
+        .await
+        .expect("start returned instead of blocking on the FIFO");
+    let error = started.err().unwrap();
+    assert!(
+        matches!(&error, NodeError::Keys(KeyError::NotAFile { .. })),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_state_dir_is_tightened() {
+    let a = Device::new("a", 74);
+    set_mode(&a.state_dir(), 0o755);
+    let cluster = Cluster::new(&[&a], &[]);
+    a.write_config(&cluster.root_fp(), &[]);
+    let node = a.start(&cluster).await.unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(a.state_dir())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_folder_validates_before_creating_anything() {
+    let a = Device::new("a", 75);
+    let cluster = Cluster::new(&[&a], &[]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    let node = a.start(&cluster).await.unwrap();
+    let before = std::fs::read_to_string(a.config_path()).unwrap();
+
+    let taken = a.dir.path().join("elsewhere");
+    let error = node
+        .add_folder(FolderConfig::new("photos", &taken))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, NodeError::Config(ConfigError::FolderExists { .. })),
+        "{error:?}"
+    );
+    assert!(!taken.exists());
+
+    let error = node
+        .add_folder(FolderConfig::new("rel", "relative/dir"))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, NodeError::Config(ConfigError::Invalid { .. })),
+        "{error:?}"
+    );
+
+    let raw = std::ffi::OsStr::from_bytes(b"not-utf8-\xff");
+    let odd = a.dir.path().join(raw);
+    let error = node
+        .add_folder(FolderConfig::new("odd", &odd))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, NodeError::Config(ConfigError::Invalid { .. })),
+        "{error:?}"
+    );
+    assert!(!odd.exists());
+    assert_eq!(std::fs::read_to_string(a.config_path()).unwrap(), before);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unenrolled_node_is_enrolled_by_an_admin_then_syncs() {
+    let a = Device::new("a", 81);
+    let n = Device::without_key("n", 0);
+    let cluster = Cluster::with_admins(1, &[a.member()], &[("photos", &["a"])], &[("a", &a)]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    n.write_config(&cluster.root_fp(), &["photos"]);
+    let node_a = a.start(&cluster).await.unwrap();
+    let node_n = n.launch().await.unwrap();
+    let status = node_n.status().await.unwrap();
+    assert!(!status.enrolled);
+    assert!(status.folders.is_empty());
+    introduce(&a, &node_a, &n, &node_n);
+
+    // The admin adds the new device by its key and endpoint, and shares the folder with it.
+    let head = node_a.log().await.unwrap().head();
+    let next = spec(
+        head,
+        &[a.member(), member_of("n", &node_n)],
+        &[("photos", &["a", "n"])],
+        &["a"],
+    );
+    node_a.apply_spec(next).await.unwrap();
+    wait_until_enrolled(&node_n).await;
+
+    a.write("photos", "welcome.txt", b"hello new device");
+    sync(&node_a).await;
+    sync(&node_n).await;
+    assert_eq!(
+        n.read("photos", "welcome.txt").as_deref(),
+        Some(&b"hello new device"[..])
+    );
+    assert_eq!(
+        node_n.log().await.unwrap().head(),
+        node_a.log().await.unwrap().head()
+    );
+    node_a.stop().await.unwrap();
+    node_n.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_with_a_log_from_another_root_is_refused() {
+    let n = Device::without_key("n", 0);
+    let pinned = Cluster::new(&[], &[]);
+    n.write_config(&pinned.root_fp(), &[]);
+    let node_n = n.launch().await.unwrap();
+
+    // The dialer signs its hello for the pinned root but brings another root's log, which
+    // lists both devices.
+    let dialer = Device::new("d", 82);
+    let other = Cluster::with_admins(2, &[dialer.member(), member_of("n", &node_n)], &[], &[]);
+    let code = raw_enrollment(&node_n, &dialer, &pinned.root_fp(), &other.entries()).await;
+    assert_eq!(code, Some(close_code::LOG_REJECTED));
+    assert!(!node_n.status().await.unwrap().enrolled);
+    assert!(node_n.log().await.is_err(), "nothing was stored");
+    node_n.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_with_a_log_that_omits_this_device_is_refused() {
+    let n = Device::without_key("n", 0);
+    let dialer = Device::new("d", 83);
+    let cluster = Cluster::with_admins(1, &[dialer.member()], &[], &[]);
+    n.write_config(&cluster.root_fp(), &[]);
+    let node_n = n.launch().await.unwrap();
+
+    let code = raw_enrollment(&node_n, &dialer, &cluster.root_fp(), &cluster.entries()).await;
+    assert_eq!(code, Some(close_code::NOT_ENROLLED));
+    assert!(!node_n.status().await.unwrap().enrolled);
+    assert!(node_n.log().await.is_err(), "nothing was stored");
+
+    // A log that lists this device but not the dialer is refused too.
+    let other = Device::new("o", 84);
+    let without_dialer =
+        Cluster::with_admins(1, &[other.member(), member_of("n", &node_n)], &[], &[]);
+    let code = raw_enrollment(
+        &node_n,
+        &dialer,
+        &cluster.root_fp(),
+        &without_dialer.entries(),
+    )
+    .await;
+    assert_eq!(code, Some(close_code::NOT_ENROLLED));
+    assert!(node_n.log().await.is_err(), "nothing was stored");
+    node_n.stop().await.unwrap();
+}
+
+async fn wait_until_enrolled(node: &Node) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !node.status().await.unwrap().enrolled {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not enrolled in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Dials `target` as `dialer` and runs the dialer's side of setup by hand, offering
+/// `entries` as its log; returns the close code `target` ended the connection with.
+async fn raw_enrollment(
+    target: &Node,
+    dialer: &Device,
+    root: &Fingerprint,
+    entries: &[Entry],
+) -> Option<u32> {
+    let keys = dialer.keys();
+    let key = keys.signing_key().unwrap();
+    let endpoint = Endpoint::builder(Empty)
+        .crypto_provider(crypto_provider())
+        .transport_config(quic_transport_config())
+        .secret_key(keys.endpoint_secret().unwrap())
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let conn = endpoint
+        .connect(target.endpoint().addr(), ALPN)
+        .await
+        .unwrap();
+    let mut exporter = [0u8; 32];
+    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+        .unwrap();
+    let transcript = Transcript {
+        exporter,
+        dialer: Party {
+            endpoint_id: *endpoint.id().as_bytes(),
+            device: key.public().fingerprint(),
+        },
+        acceptor: Party {
+            endpoint_id: *target.endpoint_id().as_bytes(),
+            device: target.device(),
+        },
+        root: *root,
+    };
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = sign_hello(&key, &transcript, Role::Dialer).unwrap();
+    write_frame(&mut send, &Message::Hello(hello))
+        .await
+        .unwrap();
+    let Some(Message::Hello(_)) = read_frame(&mut recv).await.unwrap() else {
+        panic!("expected the enrolling device's hello");
+    };
+    let heads = vec![entries.last().unwrap().hash().unwrap()];
+    let _ = write_frame(&mut send, &Message::LogHeads { heads }).await;
+    let _ = read_frame(&mut recv).await;
+    let _ = write_frame(&mut send, &Message::LogRequest { have: None }).await;
+    let _ = read_frame(&mut recv).await;
+    let raw = entries
+        .iter()
+        .map(|entry| entry.to_bytes().unwrap())
+        .collect();
+    let _ = write_frame(&mut send, &Message::LogEntries { entries: raw }).await;
+    let _ = write_frame(&mut send, &Message::LogEnd).await;
+    let closed = tokio::time::timeout(WAIT, conn.closed()).await.unwrap();
+    endpoint.close().await;
+    match closed {
+        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner() as u32),
+        _ => None,
+    }
+}

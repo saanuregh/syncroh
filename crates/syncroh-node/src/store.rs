@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The index store: one redb file per device holding each folder's planner state, the signed
-//! batches this device serves, the membership log, the device epoch and the scanner's hash
-//! cache.
+//! batches this device serves, the membership log, the device epoch, the scanner's hash
+//! cache and the node's device record.
 //!
 //! The store is synchronous; the node calls it from `spawn_blocking`. Every commit except the
 //! hash cache's is [`Durability::Immediate`], so such a method that returns `Ok` has reached
@@ -40,7 +40,7 @@ use syncroh_core::log::{Entry, LogError, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::PlannerState;
 
-use meta::{META, STORE_ID_KEY};
+use meta::{DEVICE_RECORD_KEY, META, STORE_ID_KEY};
 
 pub type StoreId = [u8; 16];
 
@@ -202,6 +202,19 @@ impl Store {
     /// device that peers still hold.
     pub fn bump_epoch_past(&self, min: u64) -> Result<u64, StoreError> {
         self.write(Durability::Immediate, |txn| meta::bump_epoch(txn, min))
+    }
+
+    /// What the node recorded at the device's first start, such as the key backend and device
+    /// fingerprint (decision 37); the value type belongs to the caller. `None` until set.
+    pub fn device_record<T: DeserializeOwned>(&self) -> Result<Option<T>, StoreError> {
+        meta::read_optional(&self.db.begin_read()?.open_table(META)?, DEVICE_RECORD_KEY)
+    }
+
+    /// Replaces the device record. Durable when it returns.
+    pub fn set_device_record<T: Serialize>(&self, record: &T) -> Result<(), StoreError> {
+        self.write(Durability::Immediate, |txn| {
+            meta::write(txn, DEVICE_RECORD_KEY, record)
+        })
     }
 
     /// Replaces the folder's saved state, writing only the rows that changed. Durable when it

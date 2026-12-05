@@ -353,6 +353,18 @@ impl Planner {
         self.index.get(path)
     }
 
+    /// The content hash and path of every file the index holds as present on this device,
+    /// without copying the index, for serving block requests.
+    pub fn content_paths(&self) -> impl Iterator<Item = ([u8; 32], &NfcPath)> {
+        self.index.values().filter_map(|entry| {
+            let record = &entry.record;
+            let present = !record.deleted
+                && record.kind == crate::index::Kind::File
+                && entry.local == LocalState::Present;
+            Some((record.content.filter(|_| present)?, &record.path))
+        })
+    }
+
     /// Refused changes the new policy allows are dropped from `unsent` and rescanned, so the
     /// scan compares the disk with the index again and sends them.
     fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
