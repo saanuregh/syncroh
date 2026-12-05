@@ -208,6 +208,15 @@ impl Log {
         self.nodes[self.head].hash
     }
 
+    /// Every live head: this device's head first, then the other fork branches' by hash.
+    pub fn heads(&self) -> Vec<LogHash> {
+        let others = self.tips.iter().filter(|&&tip| tip != self.head);
+        std::iter::once(self.head)
+            .chain(others.copied())
+            .map(|index| self.nodes[index].hash)
+            .collect()
+    }
+
     pub fn cluster_name(&self) -> &str {
         &self.cluster_name
     }

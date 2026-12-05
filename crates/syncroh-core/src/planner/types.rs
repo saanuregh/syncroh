@@ -282,7 +282,7 @@ pub struct AuthorProgress {
 /// author not listed is wanted from sequence 1, so a device that first hears an author's newer
 /// epoch still gets the older ones. Also this device's acknowledgement of what it holds
 /// (decision 62).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchRequest {
     pub folder: String,
     /// Per author, one entry per epoch, in epoch order.

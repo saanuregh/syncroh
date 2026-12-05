@@ -89,3 +89,42 @@ pub(crate) mod signature_list {
         Ok(list)
     }
 }
+
+/// Direct impls with the same encodings as the `with` modules above, for types that embed these
+/// values (protocol messages, `BatchRequest`). Stored types keep their `with` attributes, so
+/// stored bytes do not change.
+impl Serialize for Fingerprint {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        fingerprint::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Fingerprint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        fingerprint::deserialize(d)
+    }
+}
+
+impl Serialize for PublicKey {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        public_key::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        public_key::deserialize(d)
+    }
+}
+
+impl Serialize for Signature {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        signature::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Signature {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        signature::deserialize(d)
+    }
+}

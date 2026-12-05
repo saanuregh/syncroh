@@ -1,0 +1,252 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The `syncroh/1` wire protocol: messages and their framing (decisions 12, 43).
+//!
+//! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
+//! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
+//! requests, [`MEDIUM_FRAME`] for log and batch requests, and [`MAX_FRAME`] only for log
+//! entries, batches and block data. The reader checks the limit from the length and the
+//! message's first byte (postcard's variant index) before it reads the rest.
+//!
+//! A connection carries one control stream, opened by the dialer, for the hello, the membership
+//! log and index batches, and one bidirectional stream per block request, opened by the
+//! requester. See `transport::session` for the state machine.
+
+mod hello;
+
+use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream, WriteError};
+use serde::{Deserialize, Serialize};
+use syncroh_core::crypto::{PublicKey, Signature};
+use syncroh_core::index::SignedBatch;
+use syncroh_core::log::LogHash;
+use syncroh_core::planner::BatchRequest;
+
+pub use hello::{HelloError, Party, Role, Transcript, sign_hello, verify_hello};
+
+/// The ALPN of this protocol version; a later `syncroh/2` node offers both.
+pub const ALPN: &[u8] = b"syncroh/1";
+/// The version carried in [`Hello`].
+pub const PROTOCOL_VERSION: u16 = 1;
+/// The largest frame body of any message: log entries, batches and block data.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Log and batch requests, which list hashes or per-author progress.
+pub const MEDIUM_FRAME: usize = 1024 * 1024;
+/// Every other message, including the hello (about 7.3 KB) and block requests.
+pub const SMALL_FRAME: usize = 32 * 1024;
+/// The exporter label of the hello transcript.
+pub const EXPORTER_LABEL: &[u8] = b"syncroh/1";
+
+/// Variants are matched to their size limit by index in [`frame_limit`]; append new ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Message {
+    Hello(Hello),
+    /// Every live head of the sender's membership log: during setup, and again whenever the
+    /// sender's log gains entries.
+    LogHeads {
+        heads: Vec<LogHash>,
+    },
+    /// `have` lists every entry hash the sender holds when it lacks one of the peer's heads.
+    /// During setup each side sends one, with `None` when it lacks nothing; afterwards only
+    /// when it lacks something. At most one is answered at a time.
+    LogRequest {
+        have: Option<Vec<LogHash>>,
+    },
+    /// Entries the requester lacks, encoded with `Entry::to_bytes`, parents first; one or more
+    /// frames, then [`Message::LogEnd`].
+    LogEntries {
+        entries: Vec<Vec<u8>>,
+    },
+    LogEnd,
+    /// At most one in flight per session: the next only after [`Message::BatchesDone`].
+    RequestBatches(BatchRequest),
+    /// One signed batch: an answer to [`Message::RequestBatches`] or a pushed new batch.
+    Batch(SignedBatch),
+    /// The answer to a [`Message::RequestBatches`] is complete; `denied` when the requester may
+    /// not read the folder, or lost the right while it was answered.
+    BatchesDone {
+        folder: String,
+        denied: bool,
+    },
+    /// The only message on a block stream from the requester. `ranges` are half-open BLAKE3
+    /// chunk (1 KiB) ranges, sorted and disjoint.
+    GetBlocks {
+        folder: String,
+        content: [u8; 32],
+        ranges: Vec<(u64, u64)>,
+    },
+    /// Bao-encoded `ranges` (chunk-group aligned), verifiable on their own against the root.
+    Blocks {
+        ranges: Vec<(u64, u64)>,
+        encoded: Vec<u8>,
+    },
+    BlocksEnd,
+    BlocksRefused(BlocksRefusal),
+}
+
+/// The size limit of the message whose encoding starts with `tag`. Unknown tags get the
+/// smallest limit; decoding then rejects them.
+pub fn frame_limit(tag: u8) -> usize {
+    match tag {
+        3 | 6 | 9 => MAX_FRAME, // LogEntries, Batch, Blocks
+        2 | 5 => MEDIUM_FRAME,  // LogRequest, RequestBatches
+        _ => SMALL_FRAME,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum BlocksRefusal {
+    #[error("the peer may not read this folder")]
+    Denied,
+    #[error("the peer does not hold this content")]
+    NotFound,
+    /// The file changed or could not be read while it was served.
+    #[error("the peer could not serve this content")]
+    Unavailable,
+    #[error("the request was malformed")]
+    BadRequest,
+}
+
+/// The per-connection proof of the device key (decision 9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u16,
+    /// The signer's ML-DSA-87 key, since the spec holds only fingerprints.
+    pub device_key: PublicKey,
+    pub transcript_sig: Signature,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("frame of {len} bytes is over the {limit} byte limit for its message")]
+    TooLarge { len: usize, limit: usize },
+    #[error("empty frame")]
+    Empty,
+    #[error("the stream ended inside a frame")]
+    Truncated,
+    #[error("reading a frame")]
+    Read(#[source] ReadError),
+    #[error("writing a frame")]
+    Write(#[source] WriteError),
+    #[error("encoding a message")]
+    Encode(#[source] postcard::Error),
+    #[error("decoding a message")]
+    Decode(#[source] postcard::Error),
+}
+
+/// Encodes one message as a frame, refusing one over its limit.
+pub fn encode_frame(message: &Message) -> Result<Vec<u8>, FrameError> {
+    let body = postcard::to_allocvec(message).map_err(FrameError::Encode)?;
+    let limit = frame_limit(body[0]);
+    if body.len() > limit {
+        return Err(FrameError::TooLarge {
+            len: body.len(),
+            limit,
+        });
+    }
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+pub async fn write_frame(send: &mut SendStream, message: &Message) -> Result<(), FrameError> {
+    let frame = encode_frame(message)?;
+    send.write_all(&frame).await.map_err(FrameError::Write)
+}
+
+/// The next message, or `None` when the stream finished cleanly between frames. The length is
+/// checked against [`MAX_FRAME`], then against the message's own limit after its first byte,
+/// before the rest of the body is read.
+pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Message>, FrameError> {
+    let mut header = [0u8; 4];
+    match recv.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(error) => return Err(read_error(error)),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge {
+            len,
+            limit: MAX_FRAME,
+        });
+    }
+    if len == 0 {
+        return Err(FrameError::Empty);
+    }
+    let mut tag = [0u8; 1];
+    recv.read_exact(&mut tag).await.map_err(read_error)?;
+    let limit = frame_limit(tag[0]);
+    if len > limit {
+        return Err(FrameError::TooLarge { len, limit });
+    }
+    let mut body = vec![0u8; len];
+    body[0] = tag[0];
+    recv.read_exact(&mut body[1..]).await.map_err(read_error)?;
+    postcard::from_bytes(&body)
+        .map(Some)
+        .map_err(FrameError::Decode)
+}
+
+fn read_error(error: ReadExactError) -> FrameError {
+    match error {
+        ReadExactError::FinishedEarly(_) => FrameError::Truncated,
+        ReadExactError::ReadError(error) => FrameError::Read(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`frame_limit`] matches tags by index; this pins each variant to its intended limit.
+    #[test]
+    fn frame_limits_follow_variant_order() {
+        let kinds = [
+            (Message::LogHeads { heads: vec![] }, SMALL_FRAME),
+            (Message::LogRequest { have: None }, MEDIUM_FRAME),
+            (Message::LogEntries { entries: vec![] }, MAX_FRAME),
+            (Message::LogEnd, SMALL_FRAME),
+            (
+                Message::RequestBatches(BatchRequest {
+                    folder: String::new(),
+                    seen: Default::default(),
+                }),
+                MEDIUM_FRAME,
+            ),
+            (
+                Message::BatchesDone {
+                    folder: String::new(),
+                    denied: false,
+                },
+                SMALL_FRAME,
+            ),
+            (
+                Message::GetBlocks {
+                    folder: String::new(),
+                    content: [0; 32],
+                    ranges: vec![],
+                },
+                SMALL_FRAME,
+            ),
+            (
+                Message::Blocks {
+                    ranges: vec![],
+                    encoded: vec![],
+                },
+                MAX_FRAME,
+            ),
+            (Message::BlocksEnd, SMALL_FRAME),
+            (Message::BlocksRefused(BlocksRefusal::Denied), SMALL_FRAME),
+        ];
+        for (message, limit) in kinds {
+            let body = postcard::to_allocvec(&message).unwrap();
+            assert_eq!(frame_limit(body[0]), limit, "{message:?}");
+        }
+        // Hello is tag 0 and Batch tag 6; both need keys to build, so only their tags are checked.
+        assert_eq!(frame_limit(0), SMALL_FRAME);
+        assert_eq!(frame_limit(6), MAX_FRAME);
+    }
+}

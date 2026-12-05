@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 syncroh-core.workspace = true
 iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
 noq-proto.workspace = true
 rustls.workspace = true
 aws-lc-rs.workspace = true

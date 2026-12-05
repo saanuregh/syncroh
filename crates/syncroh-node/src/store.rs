@@ -318,6 +318,18 @@ impl Store {
         self.write(Durability::Immediate, |txn| log::put(txn, entry))
     }
 
+    /// Stores several entries, in order, in one durable commit; returns how many were new. A
+    /// failing entry stores none of them. Each entry's parents must be stored or come earlier.
+    pub fn put_log_entries(&self, entries: &[Entry]) -> Result<usize, StoreError> {
+        self.write(Durability::Immediate, |txn| {
+            let mut added = 0;
+            for entry in entries {
+                added += usize::from(log::put(txn, entry)?);
+            }
+            Ok(added)
+        })
+    }
+
     /// Every stored log entry in arrival order, which puts parents before children.
     pub fn log_entries(&self) -> Result<Vec<Entry>, StoreError> {
         log::entries(&self.db.begin_read()?)

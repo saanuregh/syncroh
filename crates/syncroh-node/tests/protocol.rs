@@ -1,0 +1,335 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `syncroh/1` behaviour between in-process nodes: the plan's task 11 tests.
+
+mod protocol_support;
+
+use protocol_support::*;
+
+#[tokio::test]
+async fn connection_requires_enrolled_device() {
+    let (a, b, stranger) = (
+        Device::new("a", 2),
+        Device::new("b", 3),
+        Device::new("c", 4),
+    );
+    let imposter = b.imposter(5);
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let mut node_a = node(&a, root, &entries).await;
+    node_a.store.put_batch(&batch(&a, &root, "photos")).unwrap();
+
+    // An EndpointId the spec does not list is refused after the TLS handshake.
+    let mut node_c = node(&stranger, root, &entries).await;
+    let (dial, accept) = tokio::join!(node_c.connect(&a, &node_a), node_a.accept_one());
+    assert!(
+        matches!(accept, Err(SessionError::NotEnrolled(_))),
+        "{accept:?}"
+    );
+    assert_eq!(
+        close_code_of(&dial.unwrap_err()),
+        Some(close_code::NOT_ENROLLED)
+    );
+
+    // A listed EndpointId with another device key fails the hello, dialing and accepting.
+    let mut node_x = node(&imposter, root, &entries).await;
+    let (dial, accept) = tokio::join!(node_x.connect(&a, &node_a), node_a.accept_one());
+    assert!(
+        matches!(
+            accept,
+            Err(SessionError::Hello(HelloError::WrongDevice { .. }))
+        ),
+        "{accept:?}"
+    );
+    assert_eq!(
+        close_code_of(&dial.unwrap_err()),
+        Some(close_code::HELLO_REJECTED)
+    );
+    // Dialing it, a's hello fails first on the imposter's side: a signed for b's device.
+    let (dial, accept) = tokio::join!(node_a.connect(&b, &node_x), node_x.accept_one());
+    assert!(
+        matches!(
+            accept,
+            Err(SessionError::Hello(HelloError::BadSignature(_)))
+        ),
+        "{accept:?}"
+    );
+    assert_eq!(
+        close_code_of(&dial.unwrap_err()),
+        Some(close_code::HELLO_REJECTED)
+    );
+
+    // Nothing moved: no session, no log or index data on either side.
+    assert!(node_a.no_event() && node_c.no_event() && node_x.no_event());
+    assert!(node_c.store.batch_epochs("photos").unwrap().is_empty());
+    assert!(node_x.store.batch_epochs("photos").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hello_rejects_reflected_transcript() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let root = cluster.root_fp();
+    let transcript = Transcript {
+        exporter: [9; 32],
+        dialer: Party {
+            endpoint_id: a.endpoint_id(),
+            device: a.fp(),
+        },
+        acceptor: Party {
+            endpoint_id: b.endpoint_id(),
+            device: b.fp(),
+        },
+        root,
+    };
+    let hello = sign_hello(&b.key, &transcript, Role::Acceptor).unwrap();
+    verify_hello(&hello, &transcript, Role::Acceptor).unwrap();
+    // Taken as the dialer's (the role flipped) or with the endpoints swapped, it fails.
+    assert!(matches!(
+        verify_hello(&hello, &transcript, Role::Dialer),
+        Err(HelloError::WrongDevice { .. })
+    ));
+    let mut b_as_dialer = transcript;
+    std::mem::swap(&mut b_as_dialer.dialer, &mut b_as_dialer.acceptor);
+    assert!(matches!(
+        verify_hello(&hello, &b_as_dialer, Role::Dialer),
+        Err(HelloError::BadSignature(_))
+    ));
+    let mut swapped_ids = transcript;
+    swapped_ids.dialer.endpoint_id = b.endpoint_id();
+    swapped_ids.acceptor.endpoint_id = a.endpoint_id();
+    assert!(matches!(
+        verify_hello(&hello, &swapped_ids, Role::Acceptor),
+        Err(HelloError::BadSignature(_))
+    ));
+
+    // End to end: a peer holding b's EndpointId echoes a's own hello back; a refuses it.
+    let mut node_a = node(&a, root, &cluster.entries()).await;
+    let echo = endpoint(&b.secret).await;
+    let echo_addr = echo.addr();
+    let reflector = tokio::spawn(async move {
+        let conn = echo
+            .accept()
+            .await
+            .unwrap()
+            .accept()
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let theirs = read_frame(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(theirs, Message::Hello(_)));
+        write_frame(&mut send, &theirs).await.unwrap();
+        closed_code(&conn).await
+    });
+    let dial = node_a.transport.connect_addr(&b.fp(), echo_addr).await;
+    assert!(matches!(dial, Err(SessionError::Hello(_))), "{dial:?}");
+    assert_eq!(reflector.await.unwrap(), Some(close_code::HELLO_REJECTED));
+    assert!(node_a.no_event());
+}
+
+#[tokio::test]
+async fn log_heads_exchanged_before_index() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let mut cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let old_entries = cluster.entries();
+    cluster.update(&[&a, &b], &[("photos", &[&a, &b]), ("docs", &[&a, &b])]);
+    let root = cluster.root_fp();
+    let node_a = node(&a, root, &cluster.entries()).await;
+    let mut node_b = node(&b, root, &old_entries).await;
+    let docs = batch(&a, &root, "docs");
+    node_a.store.put_batch(&docs).unwrap();
+    assert!(!node_b.transport.spec().folders.contains_key("docs"));
+
+    // a pushes its `docs` batch the moment its session is up; b only knows `docs` from the
+    // log entries a sends first, so it accepts the batch only if they were applied before.
+    let pushed = docs.clone();
+    let (dial, accept) = tokio::join!(node_b.connect(&a, &node_a), async {
+        let session = node_a.accept_one().await.unwrap();
+        session.send_batch(pushed).unwrap();
+        session
+    });
+    let session = dial.unwrap();
+    let _a_side = accept;
+
+    match node_b.next_event().await {
+        SessionEvent::LogChanged { spec } => assert!(spec.folders.contains_key("docs")),
+        other => panic!("expected the log first, got {other:?}"),
+    }
+    assert!(
+        matches!(node_b.next_event().await, SessionEvent::PeerConnected { peer } if peer == a.fp())
+    );
+    match node_b.next_event().await {
+        SessionEvent::RemoteBatch { batch, stored, .. } => {
+            assert_eq!(batch, docs);
+            assert_eq!(stored, BatchOutcome::New);
+        }
+        other => panic!("expected the pushed batch, got {other:?}"),
+    }
+    assert_eq!(node_b.store.log_entries().unwrap(), cluster.entries());
+
+    // A request for the folder is answered from a's store, including authors b did not name.
+    let request = BatchRequest {
+        folder: "docs".to_owned(),
+        seen: Default::default(),
+    };
+    session.request_batches(&request).unwrap();
+    assert!(matches!(
+        node_b.next_event().await,
+        SessionEvent::RemoteBatch {
+            stored: BatchOutcome::Same,
+            ..
+        }
+    ));
+    assert!(matches!(
+        node_b.next_event().await,
+        SessionEvent::BatchesDone { denied: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn blocks_denied_without_read() {
+    let (a, b, c) = (
+        Device::new("a", 2),
+        Device::new("b", 3),
+        Device::new("c", 4),
+    );
+    let cluster = Cluster::new(&[&a, &b, &c], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let node_b = node(&b, root, &entries).await;
+    let node_c = node(&c, root, &entries).await;
+    let request = node_a.share("photo.jpg", &vec![7u8; 300_000]);
+
+    let (dial, _accept) = tokio::join!(node_c.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    let denied = session.request_blocks("photos", &request).await;
+    assert!(
+        matches!(denied, Err(TransferError::Refused(BlocksRefusal::Denied))),
+        "{denied:?}"
+    );
+    assert!(!node_c.folder.has_content(&request.content).unwrap());
+
+    let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    session.request_blocks("photos", &request).await.unwrap();
+    assert!(node_b.folder.has_content(&request.content).unwrap());
+}
+
+#[tokio::test]
+async fn transfer_resumes_after_disconnect() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let node_b = node(&b, root, &entries).await;
+    let bytes: Vec<u8> = (0..4 * MIB as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let request = node_a.share("video.mp4", &bytes);
+
+    // a's copy goes bad from 2 MiB + 10, so a stops serving there after two 1 MiB frames.
+    let on_disk = node_a.folder.root().join("video.mp4");
+    let mut damaged = bytes.clone();
+    damaged[2 * MIB + 10] ^= 0xff;
+    std::fs::write(&on_disk, &damaged).unwrap();
+    let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    let first = session.request_blocks("photos", &request).await;
+    assert!(
+        matches!(
+            first,
+            Err(TransferError::Refused(BlocksRefusal::Unavailable))
+        ),
+        "{first:?}"
+    );
+    session.close();
+    session.closed().await;
+
+    // After reconnecting to a repaired a, b asks only for what it has not verified.
+    std::fs::write(&on_disk, &bytes).unwrap();
+    let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    let fetched = session.request_blocks("photos", &request).await.unwrap();
+    assert_eq!(
+        fetched,
+        Fetched {
+            resumed_from: 2 * MIB as u64
+        }
+    );
+    assert!(node_b.folder.has_content(&request.content).unwrap());
+}
+
+#[tokio::test]
+async fn oversized_frame_rejected() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let root = cluster.root_fp();
+    let node_a = node(&a, root, &cluster.entries()).await;
+    let too_large = (MAX_FRAME as u32 + 1).to_be_bytes();
+    // A hello (tag 0) may be at most SMALL_FRAME bytes, whatever MAX_FRAME allows.
+    let mut large_hello = ((SMALL_FRAME + 1) as u32).to_be_bytes().to_vec();
+    large_hello.push(0);
+
+    // Nothing over the limit is ever encoded.
+    let huge = Message::LogEntries {
+        entries: vec![vec![0; MAX_FRAME]],
+    };
+    assert!(encode_frame(&huge).is_err());
+
+    // As the first frame, before any hello: over the hello's own limit.
+    let raw = endpoint(&b.secret).await;
+    let to_a = node_a.transport.endpoint().addr();
+    let send_header = async {
+        let conn = raw.connect(to_a.clone(), ALPN).await.unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(&large_hello).await.unwrap();
+        closed_code(&conn).await
+    };
+    let (accepted, code) = tokio::join!(node_a.accept_one(), send_header);
+    assert!(
+        matches!(accepted, Err(SessionError::Frame(_))),
+        "{accepted:?}"
+    );
+    assert_eq!(code, Some(close_code::FRAME_TOO_LARGE));
+
+    // From an authenticated peer, after a valid hello: over the largest frame.
+    let authenticated = async {
+        let conn = raw.connect(to_a.clone(), ALPN).await.unwrap();
+        let mut exporter = [0u8; 32];
+        conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+            .unwrap();
+        let transcript = Transcript {
+            exporter,
+            dialer: Party {
+                endpoint_id: b.endpoint_id(),
+                device: b.fp(),
+            },
+            acceptor: Party {
+                endpoint_id: a.endpoint_id(),
+                device: a.fp(),
+            },
+            root,
+        };
+        let hello = sign_hello(&b.key, &transcript, Role::Dialer).unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Message::Hello(hello))
+            .await
+            .unwrap();
+        let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
+            panic!("expected a hello");
+        };
+        verify_hello(&theirs, &transcript, Role::Acceptor).unwrap();
+        send.write_all(&too_large).await.unwrap();
+        send.write_all(&[0; 64]).await.unwrap();
+        closed_code(&conn).await
+    };
+    let (accepted, code) = tokio::join!(node_a.accept_one(), authenticated);
+    assert!(
+        matches!(accepted, Err(SessionError::Frame(_))),
+        "{accepted:?}"
+    );
+    assert_eq!(code, Some(close_code::FRAME_TOO_LARGE));
+}

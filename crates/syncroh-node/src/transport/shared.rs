@@ -1,0 +1,320 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! State shared by the [`super::Transport`] and every session: the verified log, a snapshot of
+//! what it grants, the registry of live sessions, and the folders this device serves.
+//!
+//! Locks: the log sits behind an async mutex that only log writers take, always on blocking
+//! threads, so up to [`syncroh_core::log::MAX_ENTRIES`] signature checks and the store commit
+//! never hold up a runtime worker. Everything that only reads trust takes the [`Trust`]
+//! snapshot, swapped under a brief lock after each change.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use iroh::EndpointId;
+use iroh::endpoint::{Endpoint, VarInt};
+use syncroh_core::crypto::{Fingerprint, SigningKey};
+use syncroh_core::log::{Accepted, Entry, Log, LogHash};
+use syncroh_core::paths::NfcPath;
+use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
+use syncroh_core::spec::EffectiveSpec;
+use tokio::sync::mpsc;
+
+use super::session::Link;
+use super::{ContentLocator, SessionError, SessionEvent, close_code};
+use crate::protocol::{Message, Role};
+use crate::storage::FolderHandle;
+use crate::store::Store;
+use crate::transfer::{OutboardCache, Transfers};
+
+/// What the log grants now; replaced whole after every log change.
+pub(crate) struct Trust {
+    pub(crate) spec: EffectiveSpec,
+    pub(crate) authorizer: Authorizer,
+    pub(crate) heads: Vec<LogHash>,
+    /// Every stored entry hash, for log requests.
+    pub(crate) hashes: Arc<BTreeSet<LogHash>>,
+}
+
+impl Trust {
+    pub(crate) fn device_for_endpoint(&self, endpoint_id: &EndpointId) -> Option<Fingerprint> {
+        self.spec
+            .devices
+            .iter()
+            .find(|(_, device)| device.endpoint_id == *endpoint_id.as_bytes())
+            .map(|(fingerprint, _)| *fingerprint)
+    }
+
+    pub(crate) fn may_read(&self, peer: &Fingerprint, folder: &str) -> bool {
+        let resource = Resource::Folder(folder.to_owned());
+        self.authorizer
+            .check(&Principal(*peer), Action::Read, &resource)
+            == Decision::Allow
+    }
+}
+
+/// What a log change touched.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LogUpdate {
+    pub(crate) spec_changed: bool,
+    pub(crate) heads_changed: bool,
+}
+
+pub(crate) struct Shared {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) identity: SigningKey,
+    pub(crate) device: Fingerprint,
+    pub(crate) root: Fingerprint,
+    pub(crate) store: Arc<Store>,
+    pub(crate) log: tokio::sync::Mutex<Log>,
+    trust: Mutex<Arc<Trust>>,
+    content: ContentLocator,
+    folders: Mutex<HashMap<String, FolderHandle>>,
+    pub(crate) transfers: Transfers,
+    pub(crate) outboards: OutboardCache,
+    sessions: Mutex<HashMap<Fingerprint, Arc<Link>>>,
+    next_link: AtomicU64,
+    events: mpsc::Sender<SessionEvent>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("transport state lock poisoned")
+}
+
+impl Shared {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        identity: SigningKey,
+        root: Fingerprint,
+        store: Arc<Store>,
+        content: ContentLocator,
+        events: mpsc::Sender<SessionEvent>,
+    ) -> Result<Shared, SessionError> {
+        let log = Log::verify_from_root(&root, &store.log_entries()?)?;
+        let spec = log.current_spec();
+        let trust = Trust {
+            authorizer: Authorizer::new(&spec)?,
+            spec,
+            heads: log.heads(),
+            hashes: Arc::new(entry_hashes(&log)?),
+        };
+        Ok(Shared {
+            endpoint,
+            device: identity.public().fingerprint(),
+            identity,
+            root,
+            store,
+            log: tokio::sync::Mutex::new(log),
+            trust: Mutex::new(Arc::new(trust)),
+            content,
+            folders: Mutex::default(),
+            transfers: Transfers::default(),
+            outboards: OutboardCache::default(),
+            sessions: Mutex::default(),
+            next_link: AtomicU64::new(0),
+            events,
+        })
+    }
+
+    pub(crate) fn trust(&self) -> Arc<Trust> {
+        lock(&self.trust).clone()
+    }
+
+    pub(crate) fn may_read(&self, peer: &Fingerprint, folder: &str) -> bool {
+        self.trust().may_read(peer, folder)
+    }
+
+    pub(crate) fn add_folder(&self, id: &str, folder: FolderHandle) {
+        lock(&self.folders).insert(id.to_owned(), folder);
+    }
+
+    pub(crate) fn remove_folder(&self, id: &str) {
+        lock(&self.folders).remove(id);
+    }
+
+    pub(crate) fn folder(&self, id: &str) -> Option<FolderHandle> {
+        lock(&self.folders).get(id).cloned()
+    }
+
+    /// The registered folder `id` and the path of `content` in it.
+    pub(crate) fn locate(&self, id: &str, content: &[u8; 32]) -> Option<(FolderHandle, NfcPath)> {
+        let folder = self.folder(id)?;
+        Some((folder, (self.content)(id, content)?))
+    }
+
+    pub(crate) fn next_link_id(&self) -> u64 {
+        self.next_link.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends an event; a caller that dropped the receiver gets none.
+    pub(crate) async fn emit(&self, event: SessionEvent) {
+        let _ = self.events.send(event).await;
+    }
+
+    /// Blocking. Verifies `entries` in order through the log, stores the new ones in one
+    /// commit, and refreshes the trust snapshot. Stops at the first entry that fails; the
+    /// valid ones before it are kept. The update is returned also with an error.
+    pub(crate) fn apply_entries(
+        &self,
+        entries: Vec<Entry>,
+    ) -> (LogUpdate, Result<(), SessionError>) {
+        let mut log = self.log.blocking_lock();
+        let mut added = Vec::new();
+        let mut result = Ok(());
+        for entry in entries {
+            match log.accept(entry.clone()) {
+                Ok(Accepted::AlreadyKnown) => {}
+                Ok(_) => added.push(entry),
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
+            }
+        }
+        if !added.is_empty()
+            && let Err(error) = self.store.put_log_entries(&added)
+        {
+            // Never let the log in memory run ahead of the store: rebuild it from disk.
+            result = Err(error.into());
+            let rebuilt = self
+                .store
+                .log_entries()
+                .map_err(SessionError::from)
+                .and_then(|stored| Ok(Log::verify_from_root(&self.root, &stored)?));
+            match rebuilt {
+                Ok(rebuilt) => *log = rebuilt,
+                Err(error) => return (LogUpdate::default(), Err(error)),
+            }
+        }
+        let (update, refreshed) = self.refresh(&log);
+        (update, result.and(refreshed))
+    }
+
+    /// Blocking. Feeds every stored entry through the log, under the log lock, so an entry a
+    /// session accepted meanwhile is never dropped.
+    pub(crate) fn reload_log(&self) -> Result<LogUpdate, SessionError> {
+        let mut log = self.log.blocking_lock();
+        for entry in self.store.log_entries()? {
+            log.accept(entry)?;
+        }
+        let (update, refreshed) = self.refresh(&log);
+        refreshed.map(|()| update)
+    }
+
+    /// Rebuilds the snapshot from `log`. If the new rules fail to load, every request is denied
+    /// until a later entry fixes them, and the error is returned.
+    fn refresh(&self, log: &Log) -> (LogUpdate, Result<(), SessionError>) {
+        let old = self.trust();
+        let heads = log.heads();
+        let spec = log.current_spec();
+        let update = LogUpdate {
+            spec_changed: spec != old.spec,
+            heads_changed: heads != old.heads,
+        };
+        if !update.spec_changed && !update.heads_changed {
+            return (update, Ok(()));
+        }
+        let hashes = match entry_hashes(log) {
+            Ok(hashes) => Arc::new(hashes),
+            Err(error) => return (update, Err(error)),
+        };
+        let (authorizer, result) = match Authorizer::new(&spec) {
+            Ok(authorizer) => (authorizer, Ok(())),
+            Err(error) => match deny_all() {
+                Ok(authorizer) => (authorizer, Err(error.into())),
+                Err(deny_error) => return (update, Err(deny_error.into())),
+            },
+        };
+        *lock(&self.trust) = Arc::new(Trust {
+            spec,
+            authorizer,
+            heads,
+            hashes,
+        });
+        (update, result)
+    }
+
+    /// After a log change: tells the caller about a changed spec (unless it made the change),
+    /// closes sessions with devices the spec no longer lists and pushes new heads to the rest.
+    pub(crate) async fn log_updated(&self, update: LogUpdate, from_peer: bool) {
+        if !update.spec_changed && !update.heads_changed {
+            return;
+        }
+        let trust = self.trust();
+        let links: Vec<Arc<Link>> = lock(&self.sessions).values().cloned().collect();
+        for link in links {
+            if trust.device_for_endpoint(&link.endpoint_id) != Some(link.peer) {
+                link.conn.close(
+                    VarInt::from_u32(close_code::NOT_ENROLLED),
+                    b"removed from the cluster",
+                );
+            } else if update.heads_changed {
+                let heads = trust.heads.clone();
+                // A full queue closes that session; nothing else to do here.
+                let _ = link.push(Message::LogHeads { heads });
+            }
+        }
+        if update.spec_changed && from_peer {
+            self.emit(SessionEvent::LogChanged {
+                spec: trust.spec.clone(),
+            })
+            .await;
+        }
+    }
+
+    /// Makes `link` the device's session, closing the one it replaces. Simultaneous dials in
+    /// both directions keep the connection dialed by the lower fingerprint on both sides;
+    /// otherwise the newer connection wins. Refused when the spec no longer lists the peer.
+    pub(crate) fn register(&self, link: &Arc<Link>) -> Result<(), SessionError> {
+        let mut sessions = lock(&self.sessions);
+        if self.trust().device_for_endpoint(&link.endpoint_id) != Some(link.peer) {
+            return Err(SessionError::NotEnrolled(link.endpoint_id));
+        }
+        if let Some(old) = sessions.get(&link.peer) {
+            let dialer = |l: &Link| match l.role {
+                Role::Dialer => self.device,
+                Role::Acceptor => l.peer,
+            };
+            let old_alive = old.conn.close_reason().is_none();
+            if old_alive && old.role != link.role && dialer(old) < dialer(link) {
+                return Err(SessionError::Replaced);
+            }
+        }
+        if let Some(old) = sessions.insert(link.peer, link.clone()) {
+            old.conn
+                .close(VarInt::from_u32(close_code::REPLACED), b"replaced");
+        }
+        Ok(())
+    }
+
+    /// Removes `link` if it is still the device's session; returns whether it was.
+    pub(crate) fn unregister(&self, link: &Link) -> bool {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&link.peer)
+            .is_some_and(|current| current.id == link.id)
+        {
+            sessions.remove(&link.peer);
+            return true;
+        }
+        false
+    }
+}
+
+fn entry_hashes(log: &Log) -> Result<BTreeSet<LogHash>, SessionError> {
+    Ok(log.entries().map(Entry::hash).collect::<Result<_, _>>()?)
+}
+
+/// Rules that allow nothing, for when the spec's own rules fail to load.
+fn deny_all() -> Result<Authorizer, PolicyError> {
+    Authorizer::new(&EffectiveSpec {
+        devices: Default::default(),
+        admins: Default::default(),
+        folders: Default::default(),
+        approvals: 1,
+        policy_sets: vec![Vec::new()],
+    })
+}
