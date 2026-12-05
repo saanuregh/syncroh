@@ -2,9 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Planner and rules bugs in merging, epochs and index resets that the simulator found, each
-//! shrunk to a scenario. They stay ignored until fixed; each comment names the seed of the
-//! run that first showed the bug.
+//! Regression scenarios for planner and rules bugs in merging, epochs and index resets that
+//! the simulator found, each shrunk from the run whose seed its comment names.
 
 use crate::fs::FsMode;
 use crate::ops::{Op, apply, name};
@@ -18,7 +17,6 @@ use crate::{check, setup};
 /// `desk`'s first epoch-2 batch before the epoch-1 ones, then refuses those as `OldEpoch`
 /// replays, so `peer` never learns `a.txt` while the others keep it.
 #[test]
-#[ignore = "planner bug: a peer that saw an author's new epoch first refuses its older records"]
 fn old_epoch_records_refused_after_new_epoch_seen() {
     let mut diverged = Vec::new();
     for seed in 0..16 {
@@ -62,7 +60,6 @@ fn old_epoch_records_refused_after_new_epoch_seen() {
 /// 17871064844372375536 reaches it when a step fails because the user saved the same bytes
 /// as the waiting record.
 #[test]
-#[ignore = "planner bug: restart mid-step commits the raw remote record over a merged one"]
 fn restart_mid_step_commits_unmerged_record() {
     let world = World::new();
     let mut planner = world.planner();
@@ -127,7 +124,7 @@ fn reset_with_stale_copy(world: &World) -> Planner {
     let old = record(&world.peer, "y", Some(4), 2);
     let new = edit(&world.peer, &old, Some(1), 26, 26);
     planner.handle(at(2), batch(world, &world.peer, 1, vec![old, new]));
-    let commands = planner.handle(at(3), Event::PullDone);
+    let commands = planner.handle(at(3), Event::PullDone { answered: 1 });
     assert!(commands.contains(&Command::Rescan(ScanScope::Full)));
     planner
 }
@@ -138,7 +135,6 @@ fn reset_with_stale_copy(world: &World) -> Planner {
 /// sync and publishes it as a new version concurrent with the cluster's, instead of
 /// replacing it (decision 62).
 #[test]
-#[ignore = "planner bug: a file the first scan after a reset could not hash skips the resync"]
 fn unhashed_file_after_reset_is_republished() {
     let world = World::new();
     let mut planner = reset_with_stale_copy(&world);
@@ -159,7 +155,6 @@ fn unhashed_file_after_reset_is_republished() {
 /// `y`, yet the resync keeps it as a conflict copy, because the index holds only the latest
 /// record.
 #[test]
-#[ignore = "deviation from decision 62: a stale but known version becomes a conflict copy"]
 fn resync_copies_a_known_older_version() {
     let world = World::new();
     let mut planner = reset_with_stale_copy(&world);
@@ -180,7 +175,6 @@ fn resync_copies_a_known_older_version() {
 /// while every other device merges the delete and keeps `desk`'s edit (an edit beats a
 /// delete).
 #[test]
-#[ignore = "planner bug: a concurrent record drops a delete the guard holds"]
 fn concurrent_record_drops_held_delete() {
     let world = World::new();
     let guard = GuardSettings {
@@ -216,16 +210,6 @@ fn concurrent_record_drops_held_delete() {
     assert_eq!(entry.content, Some(hash(5)), "the edit beats the delete");
 }
 
-/// What a device holds after merging `remote` into `local`.
-fn merged(local: &FileRecord, remote: &FileRecord) -> FileRecord {
-    use syncroh_core::conflict::{Resolution, resolve};
-    match resolve(local, remote, DEFAULT_MTIME_TOLERANCE_NS) {
-        Resolution::InSync | Resolution::KeepLocal => local.clone(),
-        Resolution::TakeRemote => remote.clone(),
-        Resolution::Merged(record) | Resolution::Conflict { winner: record, .. } => record,
-    }
-}
-
 /// `record` re-saved by `author` with the same bytes at `mtime_s`: only the version moves.
 fn resaved(author: &SigningKey, record: &FileRecord, mtime_s: i64, seconds: u64) -> FileRecord {
     let device = DeviceShort::of(&author.public().fingerprint());
@@ -239,63 +223,145 @@ fn resaved(author: &SigningKey, record: &FileRecord, mtime_s: i64, seconds: u64)
     }
 }
 
+/// The world's spec with two more writers, `one` and `two`, that watch the others' records.
+fn with_observers(world: &World) -> (EffectiveSpec, [Arc<SigningKey>; 2]) {
+    let mut spec = world.spec(Vec::new());
+    let keys = [Arc::new(key(8, "device")), Arc::new(key(9, "device"))];
+    for (key, name) in keys.iter().zip(["one", "two"]) {
+        let device = key.public().fingerprint();
+        let entry = EffectiveDevice {
+            name: name.to_owned(),
+            endpoint_id: [0; 32],
+            groups: BTreeSet::new(),
+        };
+        spec.devices.insert(device, entry);
+        spec.folders.get_mut(FOLDER).unwrap().members.insert(device);
+    }
+    (spec, keys)
+}
+
+/// Hands `planner` the events in order, completing every disk step at once; returns the
+/// batches it signed.
+fn feed(planner: &mut Planner, events: Vec<Event>, clock: &mut u64) -> Vec<SignedBatch> {
+    let mut queue: std::collections::VecDeque<Event> = events.into();
+    let mut sent = Vec::new();
+    while let Some(event) = queue.pop_front() {
+        *clock += 1;
+        for command in planner.handle(at(*clock), event) {
+            let done = |path: &NfcPath| Event::Applied { path: path.clone() };
+            match command {
+                Command::RequestBlocks(request) => queue.push_back(Event::BlocksReady {
+                    content: request.content,
+                }),
+                Command::Replace(plan) => queue.push_back(done(&plan.record.path)),
+                Command::MoveToTrash(plan) => queue.push_back(done(&plan.path)),
+                Command::SetMetadata(plan) => queue.push_back(done(&plan.path)),
+                Command::SendBatch(batch) => sent.push(batch),
+                _ => {}
+            }
+        }
+    }
+    sent
+}
+
+/// Two observers receive the same signed records in two orders, then exchange what they
+/// publish until neither publishes more. Returns each one's record for `name` and the number
+/// of exchange rounds.
+fn observe(world: &World, name: &str, orders: [Vec<Event>; 2]) -> ([FileRecord; 2], usize) {
+    let (spec, keys) = with_observers(world);
+    let mut planners = keys.map(|key| {
+        let mut planner = Planner::new(world.config(), key, &spec).unwrap();
+        planner.handle(at(0), full_scan(Vec::new()));
+        planner
+    });
+    let mut clock = 0;
+    let mut inboxes = orders;
+    let mut rounds = 0;
+    while inboxes.iter().any(|inbox| !inbox.is_empty()) {
+        rounds += 1;
+        assert!(rounds < 10, "the observers keep publishing resolutions");
+        let [first, second] = &mut planners;
+        let from_first = feed(first, std::mem::take(&mut inboxes[0]), &mut clock);
+        let from_second = feed(second, std::mem::take(&mut inboxes[1]), &mut clock);
+        inboxes = [from_second, from_first]
+            .map(|batches| batches.into_iter().map(Event::RemoteBatch).collect());
+    }
+    let records = planners.map(|planner| planner.entry(&path(name)).unwrap().record.clone());
+    (records, rounds)
+}
+
 /// Found by `sim_converges`, seed 15716180392023553610. Three devices save `a` with the same
 /// bytes: `peer` re-saves its own copy (mtime 26), `local` re-saves `desk`'s (mtime 44).
 /// Merging `peer`'s with `desk`'s first keeps `peer`'s mtime but unions the content vectors,
 /// so `local`'s record then loses without an mtime comparison; merging in the other order
-/// keeps `local`'s. Devices end with equal vectors and different records, and since merged
-/// records are never re-sent nothing ever reconciles them (the task 4-6 log expected the
-/// next exchange to). With different bytes the same order dependence leaves a different file
-/// at the path on different devices, and a version its author deleted can win on one device.
+/// keeps `local`'s. With different bytes the same order dependence leaves a different file at
+/// the path, and a version its author deleted can win where merged first (seed
+/// 11593161717971099497). Merges stay order dependent; decision 64 settles them: each device
+/// that merges concurrent records publishes the result, and two observers that merged in
+/// different orders end on the same record after a few exchanges.
 #[test]
-#[ignore = "planner bug: merge order changes the winner, and equal vectors never reconcile"]
 fn merge_order_changes_the_winner() {
     let world = World::new();
-    let peer_first = record(&world.peer, "a", Some(1), 8);
-    let peer_resave = resaved(&world.peer, &peer_first, 26, 26);
-    let desk = record(&world.desk, "a", Some(1), 20);
-    let local_resave = resaved(&world.local, &desk, 44, 44);
-
-    let held = |record: FileRecord| FileRecord {
-        sequence: 0,
-        ..record
-    };
+    let signed =
+        |author: &SigningKey, sequence, record| batch(&world, author, sequence, vec![record]);
     let mut broken = Vec::new();
 
-    let on_peer = merged(&merged(&peer_resave, &desk), &local_resave);
-    let elsewhere = merged(&merged(&desk, &local_resave), &peer_resave);
-    assert_eq!(on_peer.version, elsewhere.version);
-    if held(on_peer.clone()) != held(elsewhere.clone()) {
-        broken.push(format!(
-            "same bytes: mtime {} here, {} elsewhere",
-            on_peer.mtime_ns / SECOND,
-            elsewhere.mtime_ns / SECOND
-        ));
-    }
-
-    // With different bytes the path itself diverges.
+    let peer_first = record(&world.peer, "a", Some(1), 8);
+    let peer_resave = resaved(&world.peer, &peer_first, 26, 26);
     let peer_edit = edit(&world.peer, &peer_first, Some(7), 26, 26);
-    let on_peer = merged(&merged(&peer_edit, &desk), &local_resave);
-    let elsewhere = merged(&merged(&desk, &local_resave), &peer_edit);
-    assert_eq!(on_peer.version, elsewhere.version);
-    if on_peer.content != elsewhere.content {
-        broken.push("different bytes: the winning content depends on merge order".to_owned());
+    let desk = record(&world.desk, "a", Some(1), 20);
+    let local_resave = resaved(&world.local, &desk, 44, 44);
+    for (case, peer) in [("same bytes", peer_resave), ("different bytes", peer_edit)] {
+        let peer = || signed(&world.peer, 1, peer.clone());
+        let desk = || signed(&world.desk, 1, desk.clone());
+        let local = || signed(&world.local, 1, local_resave.clone());
+        let orders = [vec![peer(), desk(), local()], vec![desk(), local(), peer()]];
+        let ([one, two], rounds) = observe(&world, "a", orders);
+        if one != two {
+            broken.push(format!("{case}: {one:?} and {two:?} after {rounds} rounds"));
+        }
     }
 
-    // Seed 11593161717971099497, no re-save: `peer` writes `b` and deletes it while `local`
-    // writes its own `b`. A device that merged `local`'s with `peer`'s write first keeps
-    // `peer`'s deleted bytes, as the merged live record beats the delete; the others keep
-    // `local`'s.
+    // `peer` writes `b` and deletes it while `local` writes its own `b`.
     let local_write = record(&world.local, "b", Some(3), 3);
     let peer_write = record(&world.peer, "b", Some(4), 10);
     let peer_delete = edit(&world.peer, &peer_write, None, 13, 13);
-    let on_local = merged(&merged(&local_write, &peer_write), &peer_delete);
-    let elsewhere = merged(&merged(&peer_write, &peer_delete), &local_write);
-    assert_eq!(on_local.version, elsewhere.version);
-    if on_local.content != elsewhere.content {
-        broken.push("superseded: the author's deleted bytes win where merged first".to_owned());
+    let local = || signed(&world.local, 1, local_write.clone());
+    let write = || signed(&world.peer, 1, peer_write.clone());
+    let delete = || signed(&world.peer, 2, peer_delete.clone());
+    let orders = [
+        vec![local(), write(), delete()],
+        vec![write(), delete(), local()],
+    ];
+    let ([one, two], rounds) = observe(&world, "b", orders);
+    if one != two || one.content != Some(hash(3)) {
+        broken.push(format!(
+            "superseded: {one:?} and {two:?} after {rounds} rounds"
+        ));
     }
     assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// Decision 64: two devices that resolve the same conflict publish records with the same
+/// payload, which merge without a conflict and without another resolution.
+#[test]
+fn concurrent_resolutions_of_one_conflict_merge_silently() {
+    let world = World::new();
+    let ours = record(&world.peer, "c", Some(1), 10);
+    let theirs = record(&world.desk, "c", Some(2), 20);
+    let events = || {
+        vec![
+            batch(&world, &world.peer, 1, vec![ours.clone()]),
+            batch(&world, &world.desk, 1, vec![theirs.clone()]),
+        ]
+    };
+    let ([one, two], rounds) = observe(&world, "c", [events(), events()]);
+    assert_eq!(one, two);
+    assert_eq!(one.content, Some(hash(2)));
+    // Round one: both resolve and publish. Round two: each merges the other's resolution and
+    // publishes nothing, so there is no third round.
+    assert_eq!(rounds, 2);
+    assert!(ours.version.seen_by(&one.version) && theirs.version.seen_by(&one.version));
 }
 
 /// Found by `sim_index_reset_does_not_resurrect` while writing it. A device loses its index
@@ -304,7 +370,6 @@ fn merge_order_changes_the_winner() {
 /// every file as new. A file the cluster deleted meanwhile comes back everywhere
 /// (decision 62).
 #[test]
-#[ignore = "planner bug: an index reset that pulled from nobody re-sends every file"]
 fn reset_while_offline_republishes_everything() {
     let nodes = vec![
         setup("local", 2, FsMode::default()),
@@ -343,7 +408,6 @@ fn reset_while_offline_republishes_everything() {
 /// write". `nas` is receive-only; its user adds `a.txt`, which stays local. The spec then
 /// lets `nas` write, but `a.txt` never reaches the cluster.
 #[test]
-#[ignore = "planner gap (task 7 log): a refused change stays unsent after the device gains write"]
 fn refused_change_unsent_after_write_granted() {
     let nodes = vec![
         setup("local", 2, FsMode::default()),

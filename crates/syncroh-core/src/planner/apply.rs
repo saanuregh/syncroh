@@ -2,22 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Turning decided records into disk steps, one per path, and tracking them until they
-//! complete.
+//! Turning decided records into disk steps, one per path, and starting them.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ops::Bound;
 use std::time::Duration;
 
 use super::{
     BlockRequest, Command, DiskState, MetadataPlan, OldFile, PauseReason, Planner, ReplacePlan,
-    ScanScope, StatusEvent, Target, TrashPlan, is_under,
+    StatusEvent, TrashPlan, is_under,
 };
 use crate::conflict::{Resolution, Side, conflict_copy_name};
 use crate::guard::{DeleteSource, GuardDecision};
 use crate::index::{FileRecord, IndexEntry, Kind, LocalState};
-use crate::paths::{NfcPath, unrepresentable};
+use crate::paths::NfcPath;
 
 /// A delete the guard holds until the user confirms.
 pub(super) enum Held {
@@ -35,14 +35,17 @@ pub(super) struct Op {
     pub(super) source: Option<FileRecord>,
     /// The replace to issue once the blocks arrive.
     pub(super) fetch: Option<ReplacePlan>,
+    /// The committed record is a merge of concurrent records, published once stored.
+    pub(super) resolution: bool,
 }
 
-/// A failed step's records, parked until a rescan shows the disk changed or a new record for
-/// the path arrives.
+/// A failed step's records, parked until a rescan shows the disk changed, a new record for the
+/// path arrives, a step above or below it completes, or a full scan retries it.
 pub(super) struct Failed {
     pub(super) expected: DiskState,
     pub(super) records: Vec<FileRecord>,
-    pub(super) reported: bool,
+    /// The failed step came from `records[0]`.
+    pub(super) had_source: bool,
 }
 
 /// A disk change decided for one path.
@@ -55,6 +58,12 @@ pub(super) struct Step {
     /// scan after a reset found.
     pub(super) expected: Option<DiskState>,
     pub(super) source: FileRecord,
+    /// `target` merges concurrent records; it is published once committed (decision 64).
+    pub(super) resolution: bool,
+    /// The index record when the step started waiting (blocked or held). If the index has
+    /// changed by the time it may run, as when a scan recorded a local edit, the step is stale
+    /// and its source is merged again instead.
+    pub(super) planned_on: Option<FileRecord>,
 }
 
 impl Step {
@@ -65,6 +74,8 @@ impl Step {
             keep_old_as: None,
             remote_copy: None,
             expected: None,
+            resolution: false,
+            planned_on: None,
         }
     }
 
@@ -96,12 +107,23 @@ impl Step {
             remote_copy,
             expected: None,
             source: remote,
+            resolution: false,
+            planned_on: None,
         })
     }
 }
 
+/// What lies below a directory that a step would replace or remove.
+pub(super) enum Below {
+    Nothing,
+    /// Only this device's refused changes, which the cluster never saw.
+    UnsentOnly,
+    /// Synced entries, or steps in flight.
+    Live,
+}
+
 /// The keys strictly below directory `path`, in order.
-fn children<'a, V>(
+pub(super) fn children<'a, V>(
     map: &'a BTreeMap<NfcPath, V>,
     path: &'a NfcPath,
 ) -> impl Iterator<Item = &'a NfcPath> {
@@ -120,14 +142,21 @@ impl Planner {
         }
     }
 
-    fn step_disk(&self, step: &Step) -> DiskState {
+    pub(super) fn ancestor_busy(&self, path: &NfcPath) -> bool {
+        self.ops
+            .keys()
+            .any(|busy| busy != path && is_under(path, busy))
+    }
+
+    pub(super) fn step_disk(&self, step: &Step) -> DiskState {
         step.expected
             .clone()
             .unwrap_or_else(|| self.disk_state(&step.target.path))
     }
 
     /// Runs steps through the name check, the directory check and, for `guard_source`, the
-    /// delete guard, then applies them, deepest deletes first.
+    /// delete guard, then applies them: parents before children, deepest deletes first, and
+    /// nothing below a path whose step is in flight.
     pub(super) fn run_steps(
         &mut self,
         now: Duration,
@@ -138,15 +167,47 @@ impl Planner {
         for step in &mut steps {
             self.protect_unsent(step);
         }
+        let mut steps = self.check_names(steps, out);
+        self.skip_existing_copies(&mut steps);
         let mut ready = Vec::new();
         let mut deletes = Vec::new();
-        for step in self.check_names(steps, out) {
+        for mut step in steps {
             let path = step.target.path.clone();
             if self.ops.contains_key(&path) {
                 self.waiting.entry(path).or_default().push(step.source);
-            } else if self.removes_full_dir(&step) {
-                self.blocked.insert(path, step);
-            } else if step.target.deleted && self.step_disk(&step) != DiskState::Absent {
+                continue;
+            }
+            if self.ancestor_busy(&path) || self.blocked.contains_key(&path) {
+                self.block(step);
+                continue;
+            }
+            match self.below(&step) {
+                Below::Live => {
+                    self.block(step);
+                    continue;
+                }
+                Below::UnsentOnly if step.target.deleted => {
+                    self.keep_refused_directory(step, out);
+                    continue;
+                }
+                Below::UnsentOnly => {
+                    // Storage moves the directory aside whole, refused entries and all.
+                    let local = self
+                        .on_disk_record(&path)
+                        .cloned()
+                        .unwrap_or_else(|| FileRecord {
+                            kind: Kind::Dir,
+                            size: 0,
+                            content: None,
+                            symlink_target: None,
+                            ..step.target.clone()
+                        });
+                    step.keep_old_as = Some(conflict_copy_name(&local));
+                }
+                Below::Nothing => {}
+            }
+            if step.target.deleted && self.step_disk(&step) != DiskState::Absent {
+                step.planned_on = self.index_record(&path);
                 deletes.push((path, Held::Remote(Box::new(step))));
             } else {
                 ready.push(step);
@@ -162,10 +223,41 @@ impl Planner {
                 Held::LocalDelete => None,
             })
             .collect();
+        ready.sort_by_key(|step| step.target.path.components().count());
         deletes.sort_by_key(|step| Reverse(step.target.path.components().count()));
         for step in ready.into_iter().chain(deletes) {
-            self.apply_step(step, out);
+            if self.ancestor_busy(&step.target.path) {
+                self.block(step);
+            } else {
+                self.apply_step(step, out);
+            }
         }
+    }
+
+    /// Parks a step until the tree around it settles; a path keeps its first blocked step,
+    /// and a later one's record waits to merge after it.
+    fn block(&mut self, mut step: Step) {
+        let path = step.target.path.clone();
+        step.planned_on = self.index_record(&path);
+        match self.blocked.entry(path) {
+            Entry::Vacant(slot) => {
+                slot.insert(step);
+            }
+            Entry::Occupied(slot) => {
+                let path = slot.key().clone();
+                self.waiting.entry(path).or_default().push(step.source);
+            }
+        }
+    }
+
+    pub(super) fn index_record(&self, path: &NfcPath) -> Option<FileRecord> {
+        self.index.get(path).map(|entry| entry.record.clone())
+    }
+
+    /// Whether a waiting step was planned against the index record still in place.
+    pub(super) fn still_current(&self, step: &Step) -> bool {
+        let current = self.synced_record(&step.target.path);
+        current == step.planned_on.as_ref()
     }
 
     /// A refused local version that a remote change replaces is kept as a conflict copy.
@@ -176,6 +268,47 @@ impl Planner {
             && !unsent.same_content(&step.target)
         {
             step.keep_old_as = Some(conflict_copy_name(unsent));
+        }
+    }
+
+    /// The record that is or will be at `path`: a live entry on disk, a step in flight, or a
+    /// step in `steps`.
+    fn occupant<'a>(&'a self, path: &NfcPath, steps: &'a [Step]) -> Option<&'a FileRecord> {
+        let planned = steps
+            .iter()
+            .map(|step| &step.target)
+            .find(|target| &target.path == path && !target.deleted);
+        let in_flight = self.ops.get(path).and_then(|op| {
+            op.commit
+                .as_ref()
+                .map(|entry| &entry.record)
+                .or(op.fetch.as_ref().map(|plan| &plan.record))
+        });
+        planned.or(in_flight).or(self.on_disk_record(path))
+    }
+
+    /// A conflict copy that already exists, or that another step creates, is not made again:
+    /// a local loser whose copy holds the same content goes to trash instead, and a remote
+    /// loser's copy is skipped. A different occupant keeps the copy, which storage then
+    /// refuses rather than overwrite.
+    fn skip_existing_copies(&self, steps: &mut [Step]) {
+        for index in 0..steps.len() {
+            let path = steps[index].target.path.clone();
+            if let Some(copy) = steps[index].keep_old_as.clone()
+                && let (Some(occupant), Some(loser)) =
+                    (self.occupant(&copy, steps), self.on_disk_record(&path))
+                && occupant.same_content(loser)
+            {
+                steps[index].keep_old_as = None;
+            }
+            if let Some(copy) = steps[index]
+                .remote_copy
+                .as_ref()
+                .map(|copy| copy.path.clone())
+                && self.occupant(&copy, steps).is_some()
+            {
+                steps[index].remote_copy = None;
+            }
         }
     }
 
@@ -199,85 +332,55 @@ impl Planner {
         if !was_paused {
             out.push(Command::PauseFolder(PauseReason::DeleteGuard(source)));
         }
-        self.held.extend(deletes);
+        for (path, held) in deletes {
+            // A held remote step keeps its record; the local delete it meets waits behind it.
+            let keeps_remote = matches!(held, Held::LocalDelete)
+                && matches!(self.held.get(&path), Some(Held::Remote(_)));
+            if !keeps_remote {
+                self.held.insert(path, held);
+            }
+        }
         Vec::new()
     }
 
-    /// Whether the step would replace or remove a directory that has live entries below it.
-    fn removes_full_dir(&self, step: &Step) -> bool {
+    /// What is below the directory the step would replace or remove, if it does either.
+    pub(super) fn below(&self, step: &Step) -> Below {
         let target = &step.target;
         let stays_dir = !target.deleted && target.kind == Kind::Dir;
         if stays_dir || self.step_disk(step) != DiskState::Dir {
-            return false;
+            return Below::Nothing;
         }
         let path = &target.path;
-        children(&self.index, path).any(|child| self.on_disk(child))
-            || children(&self.ops, path).next().is_some()
+        let synced = |child: &NfcPath| !self.unsent.contains_key(child) && self.on_disk(child);
+        if children(&self.index, path).any(synced) || children(&self.ops, path).next().is_some() {
+            Below::Live
+        } else if children(&self.unsent, path).any(|child| !self.unsent[child].deleted) {
+            Below::UnsentOnly
+        } else {
+            Below::Nothing
+        }
     }
 
-    /// Drops steps that would create a name this device cannot hold (decision 18). A conflict
-    /// copy name that cannot exist falls back to the trash for a local loser and is skipped for
-    /// a remote one, whose content stays on its device.
-    fn check_names(&mut self, steps: Vec<Step>, out: &mut Vec<Command>) -> Vec<Step> {
-        if self.config.target == Target::default() {
-            return steps;
-        }
-        let creates_target = |planner: &Planner, step: &Step| {
-            !step.target.deleted && planner.step_disk(step) == DiskState::Absent
-        };
-        let mut candidates = Vec::new();
-        for step in &steps {
-            if creates_target(self, step) {
-                candidates.push(step.target.path.clone());
-            }
-            candidates.extend(step.keep_old_as.clone());
-            candidates.extend(step.remote_copy.as_ref().map(|copy| copy.path.clone()));
-        }
-        if candidates.is_empty() {
-            return steps;
-        }
-        let mut names: Vec<NfcPath> = self
+    /// The cluster deleted a directory that holds only this device's refused entries: the
+    /// index takes the tombstone and the directory stays on disk as a refused local version.
+    fn keep_refused_directory(&mut self, step: Step, out: &mut Vec<Command>) {
+        let path = step.target.path.clone();
+        let local = self.on_disk_record(&path).cloned();
+        let disk_name = self
             .index
-            .keys()
-            .filter(|path| self.on_disk(path))
-            .cloned()
-            .collect();
-        names.extend(candidates);
-        let invalid = unrepresentable(&names, self.config.target);
-        let report = |path: &NfcPath, out: &mut Vec<Command>| {
-            invalid.get(path).map(|&reason| {
-                out.push(Command::Report(StatusEvent::NameSkipped {
-                    path: path.clone(),
-                    reason,
-                }));
-                reason
-            })
-        };
-        let mut kept = Vec::new();
-        for mut step in steps {
-            if step
-                .keep_old_as
-                .as_ref()
-                .is_some_and(|copy| report(copy, out).is_some())
-            {
-                step.keep_old_as = None;
-            }
-            if step
-                .remote_copy
-                .as_ref()
-                .is_some_and(|copy| report(&copy.path, out).is_some())
-            {
-                step.remote_copy = None;
-            }
-            if creates_target(self, &step)
-                && let Some(reason) = report(&step.target.path, out)
-            {
-                self.store(step.target, LocalState::Invalid(reason), None);
-                continue;
-            }
-            kept.push(step);
-        }
-        kept
+            .get(&path)
+            .and_then(|entry| entry.disk_name.clone());
+        self.commit(IndexEntry {
+            record: step.target,
+            local: LocalState::Present,
+            disk_name,
+        });
+        let local = local.unwrap_or(FileRecord {
+            kind: Kind::Dir,
+            deleted: false,
+            ..step.source
+        });
+        self.keep_unsent(local, out);
     }
 
     fn apply_step(&mut self, step: Step, out: &mut Vec<Command>) {
@@ -294,28 +397,43 @@ impl Planner {
                 expected: DiskState::Absent,
                 old: OldFile::Trash,
             };
-            self.fetch_or_replace(plan, None, None, out);
+            self.fetch_or_replace(plan, None, None, false, out);
         }
         let disk_name = self
             .index
             .get(&path)
             .and_then(|entry| entry.disk_name.clone());
         let target = step.target;
+        let resolution = step.resolution;
         let entry = IndexEntry {
             record: target.clone(),
             local: LocalState::Present,
             disk_name,
         };
+        let start = |planner: &mut Planner, entry: IndexEntry| {
+            let op = Op {
+                expected: expected.clone(),
+                commit: Some(entry),
+                source: Some(step.source.clone()),
+                fetch: None,
+                resolution,
+            };
+            planner.ops.insert(path.clone(), op);
+        };
         if target.deleted {
             if expected == DiskState::Absent {
-                self.commit(entry);
+                self.commit_step(entry, resolution);
             } else {
-                let plan = TrashPlan {
+                let old = step
+                    .keep_old_as
+                    .clone()
+                    .map_or(OldFile::Trash, OldFile::ConflictCopy);
+                out.push(Command::MoveToTrash(TrashPlan {
                     path: path.clone(),
                     expected: expected.clone(),
-                };
-                out.push(Command::MoveToTrash(plan));
-                self.start(path, expected, Some(entry), Some(step.source), None);
+                    old,
+                }));
+                start(self, entry);
             }
         } else if expected.holds_content_of(&target) {
             let metadata_differs = target.kind != Kind::Dir
@@ -329,9 +447,9 @@ impl Planner {
                     mtime_ns: target.mtime_ns,
                     exec: target.exec,
                 }));
-                self.start(path, expected, Some(entry), Some(step.source), None);
+                start(self, entry);
             } else {
-                self.commit(entry);
+                self.commit_step(entry, resolution);
             }
         } else {
             let old = step
@@ -339,28 +457,19 @@ impl Planner {
                 .map_or(OldFile::Trash, OldFile::ConflictCopy);
             let plan = ReplacePlan {
                 record: target,
-                expected,
+                expected: expected.clone(),
                 old,
             };
-            self.fetch_or_replace(plan, Some(entry), Some(step.source), out);
+            self.fetch_or_replace(plan, Some(entry), Some(step.source), resolution, out);
         }
     }
 
-    pub(super) fn start(
-        &mut self,
-        path: NfcPath,
-        expected: DiskState,
-        commit: Option<IndexEntry>,
-        source: Option<FileRecord>,
-        fetch: Option<ReplacePlan>,
-    ) {
-        let op = Op {
-            expected,
-            commit,
-            source,
-            fetch,
-        };
-        self.ops.insert(path, op);
+    /// Stores a completed step's record, queueing it for publication if it is a resolution.
+    pub(super) fn commit_step(&mut self, entry: IndexEntry, resolution: bool) {
+        if resolution {
+            self.resolutions.push(entry.clone());
+        }
+        self.commit(entry);
     }
 
     fn fetch_or_replace(
@@ -368,13 +477,20 @@ impl Planner {
         plan: ReplacePlan,
         commit: Option<IndexEntry>,
         source: Option<FileRecord>,
+        resolution: bool,
         out: &mut Vec<Command>,
     ) {
         let path = plan.record.path.clone();
-        let expected = plan.expected.clone();
+        let mut op = Op {
+            expected: plan.expected.clone(),
+            commit,
+            source,
+            fetch: None,
+            resolution,
+        };
         if plan.record.kind != Kind::File {
             out.push(Command::Replace(plan));
-            self.start(path, expected, commit, source, None);
+            self.ops.insert(path, op);
             return;
         }
         let Some(content) = plan.record.content else {
@@ -386,7 +502,8 @@ impl Planner {
             content,
             size: plan.record.size,
         }));
-        self.start(path, expected, commit, source, Some(plan));
+        op.fetch = Some(plan);
+        self.ops.insert(path, op);
     }
 
     pub(super) fn on_blocks_ready(&mut self, content: [u8; 32], out: &mut Vec<Command>) {
@@ -400,91 +517,5 @@ impl Planner {
                 out.push(Command::Replace(plan));
             }
         }
-    }
-
-    pub(super) fn on_applied(&mut self, path: &NfcPath) {
-        let fetching = self.ops.get(path).is_some_and(|op| op.fetch.is_some());
-        if !fetching
-            && let Some(op) = self.ops.remove(path)
-            && let Some(entry) = op.commit
-        {
-            self.commit(entry);
-        }
-    }
-
-    pub(super) fn on_apply_failed(&mut self, path: NfcPath, out: &mut Vec<Command>) {
-        let Some(op) = self.ops.remove(&path) else {
-            return;
-        };
-        if op.commit.is_none() {
-            // A conflict copy; its content stays on the device that sent it.
-            out.push(Command::Report(StatusEvent::ApplyStuck { path }));
-            return;
-        }
-        let mut records: Vec<FileRecord> = op.source.into_iter().collect();
-        records.extend(self.waiting.remove(&path).unwrap_or_default());
-        let failed = Failed {
-            expected: op.expected,
-            records,
-            reported: false,
-        };
-        self.failed.insert(path.clone(), failed);
-        out.push(Command::Rescan(ScanScope::Paths(vec![path])));
-    }
-
-    /// Merges records whose step completed and retries blocked directory steps.
-    pub(super) fn retry_waiting(&mut self, now: Duration, out: &mut Vec<Command>) {
-        let free = |planner: &Planner, path: &NfcPath| !planner.ops.contains_key(path);
-        let paths: Vec<NfcPath> = self
-            .waiting
-            .keys()
-            .filter(|path| free(self, path))
-            .cloned()
-            .collect();
-        for path in paths {
-            if let Some(records) = self.waiting.remove(&path) {
-                self.merge_remote(now, records, true, out);
-            }
-        }
-        let paths: Vec<NfcPath> = self
-            .blocked
-            .keys()
-            .filter(|path| free(self, path))
-            .cloned()
-            .collect();
-        let steps = paths
-            .iter()
-            .filter_map(|path| self.blocked.remove(path))
-            .collect();
-        self.run_steps(now, steps, Some(DeleteSource::Incoming), out);
-    }
-
-    /// The guard's resume skips the check, so the held deletes go ahead without tripping it
-    /// again.
-    pub(super) fn on_guard_confirmed(&mut self, now: Duration, out: &mut Vec<Command>) {
-        if self.guard.paused_by().is_none() {
-            return;
-        }
-        self.guard.resume();
-        let mut changes = Vec::new();
-        let mut steps = Vec::new();
-        for (path, held) in std::mem::take(&mut self.held) {
-            match held {
-                Held::Remote(step) => steps.push(*step),
-                Held::LocalDelete => {
-                    let Some(entry) = self.index.get(&path).cloned() else {
-                        continue;
-                    };
-                    if entry.local == LocalState::Present
-                        && !entry.record.deleted
-                        && let Some(tombstone) = self.tombstone(now, &entry.record, out)
-                    {
-                        changes.push((tombstone, entry.disk_name));
-                    }
-                }
-            }
-        }
-        self.commit_local(changes, out);
-        self.run_steps(now, steps, None, out);
     }
 }

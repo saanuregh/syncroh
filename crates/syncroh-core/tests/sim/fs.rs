@@ -4,7 +4,9 @@
 
 //! An in-memory folder that executes the planner's disk commands the way storage must:
 //! refusing a step whose `expected` state differs, treating `DiskState::Dir` as an empty
-//! directory, and never destroying content except on a user's own action.
+//! directory (except one kept as a conflict copy, which moves aside whole), never overwriting
+//! a conflict copy name, refusing to create an entry under a parent spelled differently than
+//! planned, and never destroying content except on a user's own action.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,8 +53,10 @@ pub struct FakeFs {
     pub trash: Vec<(String, Node)>,
     /// Content fetched into `.syncroh/tmp`.
     pub tmp: BTreeSet<[u8; 32]>,
-    /// Content a user overwrote or deleted directly.
+    /// Content a user overwrote or deleted directly, once per copy destroyed.
     pub user_lost: Vec<[u8; 32]>,
+    /// Every content this folder ever held.
+    pub ever_held: BTreeSet<[u8; 32]>,
     /// Steps the planner should never have issued, such as a replace before its blocks.
     pub anomalies: Vec<String>,
 }
@@ -71,13 +75,6 @@ fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn same_content(a: &Node, b: &Node) -> bool {
-    match (a, b) {
-        (Node::File { content: a, .. }, Node::File { content: b, .. }) => a == b,
-        _ => a == b,
-    }
-}
-
 impl FakeFs {
     pub fn new(mode: FsMode) -> FakeFs {
         FakeFs {
@@ -86,6 +83,7 @@ impl FakeFs {
             trash: Vec::new(),
             tmp: BTreeSet::new(),
             user_lost: Vec::new(),
+            ever_held: BTreeSet::new(),
             anomalies: Vec::new(),
         }
     }
@@ -155,6 +153,9 @@ impl FakeFs {
     }
 
     fn insert(&mut self, path: &str, node: Node, now_ns: i64) {
+        if let Node::File { content, .. } = &node {
+            self.ever_held.insert(*content);
+        }
         let key = self.key(path);
         let spelling = match self.entries.get(&key) {
             Some((spelling, _)) => spelling.clone(),
@@ -232,7 +233,17 @@ impl FakeFs {
     pub fn replace(&mut self, plan: &ReplacePlan, now_ns: i64) -> bool {
         let record = &plan.record;
         let path = record.path.as_str();
-        if !self.matches(path, &plan.expected) {
+        let copy = match &plan.old {
+            OldFile::ConflictCopy(copy) => Some(copy.as_str()),
+            OldFile::Trash => None,
+        };
+        let moves_tree = copy.is_some()
+            && plan.expected == DiskState::Dir
+            && matches!(self.file(path), Some(Node::Dir { .. }));
+        if !moves_tree && !self.matches(path, &plan.expected) {
+            return false;
+        }
+        if copy.is_some_and(|copy| self.get(copy).is_some()) || !self.lands_as_named(path) {
             return false;
         }
         let node = match record.kind {
@@ -254,42 +265,78 @@ impl FakeFs {
             },
             Kind::Symlink => Node::Symlink(record.symlink_target.clone().unwrap_or_default()),
         };
-        // A copy name holds the loser's content hash, so an occupied name normally already
-        // holds this very version: the old file then goes to trash, logged as an anomaly
-        // (`bugs_disk::conflict_copy_planned_twice`). A different occupant is never overwritten.
-        let mut old_to_trash = matches!(plan.old, OldFile::Trash);
-        if let OldFile::ConflictCopy(copy) = &plan.old
-            && let Some(old) = self.file(path)
-            && let Some(occupant) = self.file(copy.as_str())
-        {
-            if !same_content(old, occupant) {
-                return false;
-            }
-            self.anomalies
-                .push(format!("conflict copy {copy} already exists"));
-            old_to_trash = true;
-        }
         if !self.make_parents(path, now_ns) {
             return false;
         }
+        if moves_tree && let Some(copy) = copy {
+            self.move_below(path, copy);
+        }
         if let Some((spelling, old)) = self.remove(path, now_ns) {
-            match &plan.old {
-                _ if old_to_trash => self.trash.push((spelling, old)),
-                OldFile::ConflictCopy(copy) => self.insert(copy.as_str(), old, now_ns),
-                OldFile::Trash => unreachable!(),
+            match copy {
+                Some(copy) => self.insert(copy, old, now_ns),
+                None => self.trash.push((spelling, old)),
             }
         }
         self.insert(path, node, now_ns);
         true
     }
 
+    /// Whether an entry created at `path` gets that name: an existing parent spelled another
+    /// way on a case-insensitive filesystem would put it under a different one.
+    fn lands_as_named(&self, path: &str) -> bool {
+        nfc(&self.spelling(path)) == nfc(path)
+    }
+
+    /// Moves every entry below directory `from` to the same place below `to`.
+    fn move_below(&mut self, from: &str, to: &str) {
+        let prefix = format!("{}/", self.key(from));
+        let below: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let target = self.spelling(to);
+        let depth = from.split('/').count();
+        for key in below {
+            if let Some((spelling, node)) = self.entries.remove(&key) {
+                let cut = spelling
+                    .match_indices('/')
+                    .nth(depth - 1)
+                    .map_or(spelling.len(), |(slash, _)| slash);
+                let moved = format!("{target}{}", &spelling[cut..]);
+                self.entries.insert(self.key(&moved), (moved, node));
+            }
+        }
+    }
+
+    /// Removes the entry to the trash, or to its conflict copy name, which is never
+    /// overwritten.
     pub fn move_to_trash(&mut self, plan: &TrashPlan, now_ns: i64) -> bool {
         let path = plan.path.as_str();
         if !self.matches(path, &plan.expected) {
             return false;
         }
-        if let Some(entry) = self.remove(path, now_ns) {
-            self.trash.push(entry);
+        let copy = match &plan.old {
+            OldFile::ConflictCopy(copy) => Some(copy.as_str()),
+            OldFile::Trash => None,
+        };
+        if let Some(copy) = copy
+            && (self.get(copy).is_some() || !self.lands_as_named(copy))
+        {
+            return false;
+        }
+        if let Some((spelling, old)) = self.remove(path, now_ns) {
+            match copy {
+                Some(copy) => {
+                    if !self.make_parents(copy, now_ns) {
+                        self.insert(path, old, now_ns);
+                        return false;
+                    }
+                    self.insert(copy, old, now_ns);
+                }
+                None => self.trash.push((spelling, old)),
+            }
         }
         true
     }
@@ -402,6 +449,40 @@ impl FakeFs {
         };
         self.insert(path, node, now_ns);
         self.actual_path(path)
+    }
+
+    /// A user moves the file at `from` to the free name `to`, as a scanner sees it: `from` is
+    /// gone and `to` is new, with the same content, and nothing is destroyed. Returns the NFC
+    /// paths gone and written, or `None` (changing nothing) when the move cannot happen.
+    pub fn user_rename(&mut self, from: &str, to: &str, now_ns: i64) -> Option<(NfcPath, NfcPath)> {
+        let Some(Node::File { .. }) = self.file(from) else {
+            return None;
+        };
+        if self.get(to).is_some() || self.windows_invalid(to) || !self.parents_writable(to) {
+            return None;
+        }
+        let gone = self.actual_path(from)?;
+        let (_, node) = self.remove(from, now_ns)?;
+        if !self.make_parents(to, now_ns) {
+            self.insert(from, node, now_ns);
+            return None;
+        }
+        self.insert(to, node, now_ns);
+        Some((gone, self.actual_path(to)?))
+    }
+
+    /// Every existing parent of `path` is a directory.
+    fn parents_writable(&self, path: &str) -> bool {
+        let mut parent_path = parent(path);
+        while let Some(dir) = parent_path {
+            if let Some((_, node)) = self.get(dir)
+                && !matches!(node, Node::Dir { .. })
+            {
+                return false;
+            }
+            parent_path = parent(dir);
+        }
+        true
     }
 
     /// Removes `path` and everything below it.

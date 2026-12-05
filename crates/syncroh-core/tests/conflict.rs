@@ -500,12 +500,11 @@ fn batch_signature_binds_author_and_records() {
     claimed.author_key = other.public();
     assert!(claimed.verify(&root).is_err());
 
-    let mut foreign = records.clone();
-    foreign[0].modified_by = B;
-    assert!(matches!(
-        SignedBatch::sign(&key, &root, "photos".into(), 3, 5, foreign),
-        Err(BatchError::ForeignRecord { index: 0 })
-    ));
+    // A resolution carries its content author's name; the signature names the publisher.
+    let mut resolution = records.clone();
+    resolution[0].modified_by = B;
+    let relayed = SignedBatch::sign(&key, &root, "photos".into(), 3, 5, resolution).unwrap();
+    assert!(relayed.verify(&root).is_ok());
     assert!(matches!(
         SignedBatch::sign(&key, &root, "photos".into(), 3, 4, records.clone()),
         Err(BatchError::SequenceGap { index: 0, .. })

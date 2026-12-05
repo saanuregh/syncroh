@@ -43,8 +43,20 @@ fn first_sync_merges_identical_and_copies_different() {
             .any(|c| matches!(c, Command::MoveToTrash(_) | Command::Replace(_))),
         "first sync deletes nothing: {commands:?}"
     );
-    assert!(sent_paths(&commands).is_empty(), "merges are not re-signed");
-    assert!(!planner.entry(&path("kept.jpg")).unwrap().record.deleted);
+    // The local edit beats the tombstone, and the identical `same.jpg` merges to one author;
+    // this device publishes both resolutions (decision 64), each naming the content's author.
+    assert_eq!(
+        sent_paths(&commands),
+        vec![
+            ("same.jpg".to_owned(), false),
+            ("kept.jpg".to_owned(), false)
+        ],
+        "{commands:?}"
+    );
+    let kept = &planner.entry(&path("kept.jpg")).unwrap().record;
+    assert!(!kept.deleted);
+    let tombstone = record(&world.peer, "kept.jpg", None, 300);
+    assert!(tombstone.version.seen_by(&kept.version));
 
     let commands = planner.handle(at(2), Event::BlocksReady { content: hash(3) });
     let [Command::Replace(plan)] = commands.as_slice() else {
@@ -209,7 +221,14 @@ fn epoch_change_pulls_before_rescan() {
         commands,
         vec![Command::RequestBatches(BatchRequest {
             folder: FOLDER.to_owned(),
-            seen: BTreeMap::new(),
+            // Only this device's own new epoch, so peers do not echo its batches.
+            seen: BTreeMap::from([(
+                world.local.public().fingerprint(),
+                vec![AuthorProgress {
+                    epoch: 2,
+                    next_seq: 1
+                }]
+            )]),
         })],
         "the reset first asks for the whole cluster index"
     );
@@ -225,7 +244,7 @@ fn epoch_change_pulls_before_rescan() {
     let pulled = planner.handle(at(12), batch(&world, &world.peer, 1, records));
     assert!(pulled.is_empty(), "{pulled:?}");
 
-    let commands = planner.handle(at(13), Event::PullDone);
+    let commands = planner.handle(at(13), Event::PullDone { answered: 1 });
     assert_eq!(commands, vec![Command::Rescan(ScanScope::Full)]);
 
     // The rescan adopts the identical file and fetches the missing one; nothing is resent.
@@ -250,16 +269,11 @@ fn tombstoned_local_file_goes_to_trash_not_resent() {
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(vec![file("old.jpg", 1, 10)]));
     planner.handle(at(10), Event::IndexReset { epoch: 2 });
-    planner.handle(
-        at(11),
-        batch(
-            &world,
-            &world.peer,
-            1,
-            vec![record(&world.peer, "old.jpg", None, 11)],
-        ),
-    );
-    planner.handle(at(12), Event::PullDone);
+    // The cluster had this content, then deleted it.
+    let had = record(&world.peer, "old.jpg", Some(1), 10);
+    let deleted = edit(&world.peer, &had, None, 11, 11);
+    planner.handle(at(11), batch(&world, &world.peer, 1, vec![had, deleted]));
+    planner.handle(at(12), Event::PullDone { answered: 1 });
 
     let commands = planner.handle(
         at(13),
@@ -274,6 +288,7 @@ fn tombstoned_local_file_goes_to_trash_not_resent() {
         .collect();
     assert_eq!(trashed.len(), 1, "{commands:?}");
     assert_eq!(trashed[0].path, path("old.jpg"));
+    assert_eq!(trashed[0].old, OldFile::Trash);
     assert_eq!(
         trashed[0].expected,
         DiskState::File {
@@ -319,7 +334,11 @@ fn missing_marker_stops_folder() {
             .is_empty()
     );
     assert!(planner.handle(at(4), Event::GuardConfirmed).is_empty());
-    assert!(planner.handle(at(5), Event::PullDone).is_empty());
+    assert!(
+        planner
+            .handle(at(5), Event::PullDone { answered: 1 })
+            .is_empty()
+    );
 }
 
 #[test]
@@ -386,4 +405,27 @@ fn guard_pause_holds_deletes_until_confirmed() {
             .any(|c| matches!(c, Command::PauseFolder(_))),
         "confirmed deletes do not trip the guard again"
     );
+}
+
+/// Decision 62, under never-lose-content: after a reset, a local file at a path the cluster
+/// deleted, with content the cluster never had, is an edit nobody saw. It leaves the path as
+/// a conflict copy instead of going to trash.
+#[test]
+fn unseen_edit_at_a_tombstoned_path_becomes_a_conflict_copy() {
+    let world = World::new();
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(vec![file("old.jpg", 1, 10)]));
+    planner.handle(at(10), Event::IndexReset { epoch: 2 });
+    let deleted = record(&world.peer, "old.jpg", None, 11);
+    planner.handle(at(11), batch(&world, &world.peer, 1, vec![deleted]));
+    planner.handle(at(12), Event::PullDone { answered: 1 });
+
+    let commands = planner.handle(at(13), full_scan(vec![file("old.jpg", 7, 10)]));
+    let [Command::MoveToTrash(plan)] = commands.as_slice() else {
+        panic!("expected the move aside: {commands:?}");
+    };
+    let OldFile::ConflictCopy(copy) = &plan.old else {
+        panic!("the unseen edit is kept: {plan:?}");
+    };
+    assert!(copy.as_str().starts_with("old.syncroh-conflict-"), "{copy}");
 }

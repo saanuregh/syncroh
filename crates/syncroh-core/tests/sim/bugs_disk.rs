@@ -2,9 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Planner bugs in disk steps, names and parked paths that the simulator found, each shrunk
-//! to a scenario. They stay ignored until the planner is fixed; each comment names the seed
-//! of the run that first showed the bug.
+//! Regression scenarios for planner bugs in disk steps, names and parked paths that the
+//! simulator found, each shrunk from the run whose seed its comment names.
 
 use crate::fs::FsMode;
 use crate::ops::{Op, apply, name};
@@ -18,7 +17,6 @@ use syncroh_core::index::LocalState;
 /// (no `SetMetadata` for directories) but `unchanged` compares them on every scan, so each
 /// device re-publishes the directory with its own mtime, forever.
 #[test]
-#[ignore = "planner bug: directory mtimes are compared on scan but never applied"]
 fn directory_mtime_is_republished_forever() {
     let mode = FsMode {
         dir_mtimes: true,
@@ -43,7 +41,6 @@ fn directory_mtime_is_republished_forever() {
 /// still a file it fails, the rescan finds the child still absent, and the child is parked
 /// until a new record for it arrives, which never happens.
 #[test]
-#[ignore = "planner bug: a child created before its parent turns into a directory stays parked"]
 fn child_of_file_turned_directory_stays_parked() {
     let file_d = name("d");
     let mut stuck = Vec::new();
@@ -81,7 +78,6 @@ fn child_of_file_turned_directory_stays_parked() {
 /// rescan of `B.txt` reports the file as `b.txt`, so the planner sees its path unchanged and
 /// parks it forever instead of marking it a case clash.
 #[test]
-#[ignore = "planner bug: the name check ignores steps in flight, so a case clash stays parked"]
 fn case_clash_with_a_fetch_in_flight_stays_parked() {
     let insensitive = FsMode {
         case_insensitive: true,
@@ -123,7 +119,6 @@ fn case_clash_with_a_fetch_in_flight_stays_parked() {
 /// disk unchanged, so both records are parked and the newer one, whose content is available,
 /// is never fetched.
 #[test]
-#[ignore = "planner bug: newer records stay parked behind a fetch whose content is gone"]
 fn newer_record_parked_behind_unfetchable_content() {
     let world = World::new();
     let mut planner = world.planner();
@@ -151,7 +146,6 @@ fn newer_record_parked_behind_unfetchable_content() {
 /// loser under that name. Whichever runs second meets an occupied name; storage that never
 /// overwrites fails it, and the path is parked.
 #[test]
-#[ignore = "planner bug: a conflict copy that already exists is planned again"]
 fn conflict_copy_planned_twice() {
     let world = World::new();
     let mut planner = world.planner();
@@ -193,7 +187,6 @@ fn conflict_copy_planned_twice() {
 /// expected, so the path is parked; it is retried only when a new remote record for it
 /// arrives. No later scan or timer retries it, so a step that would now succeed never runs.
 #[test]
-#[ignore = "planner bug: a parked step is never retried, even when it would now succeed"]
 fn parked_step_is_never_retried() {
     let world = World::new();
     let mut planner = world.planner();
@@ -215,17 +208,15 @@ fn parked_step_is_never_retried() {
 
 /// Found by `sim_converges`, seed 16424579355415131672. On the receive-only `nas` the user
 /// adds `d/x.txt`, which stays local and unsent; the cluster then makes `d` a file. The
-/// directory check counts only index entries, not unsent ones, so the planner replaces `d`
-/// as if it were an empty directory; storage refuses (it is not empty), the rescan finds the
-/// disk unchanged, and `d` is parked forever.
+/// directory check counted only index entries, so the planner replaced `d` as if it were an
+/// empty directory; storage refused, and `d` was parked forever. A directory holding only
+/// refused entries now moves aside whole as a conflict copy, and the cluster's file takes `d`.
 #[test]
-#[ignore = "planner bug: a receive-only device's unsent child makes the cluster's file stick"]
 fn unsent_child_blocks_cluster_file_forever() {
     let world = World::new();
     let nas = Arc::new(key(4, "device"));
     let mut planner = Planner::new(world.config(), nas, &world.spec(Vec::new())).unwrap();
-    let local_files = || vec![dir("d", 0), file("d/x.txt", 1, 1)];
-    let commands = planner.handle(at(0), full_scan(local_files()));
+    let commands = planner.handle(at(0), full_scan(vec![dir("d", 0), file("d/x.txt", 1, 1)]));
     assert!(
         reports(&commands).contains(&&StatusEvent::LocalChangeNotAllowed {
             path: path("d/x.txt")
@@ -238,17 +229,29 @@ fn unsent_child_blocks_cluster_file_forever() {
         panic!("expected the replace of `d`: {commands:?}");
     };
     assert_eq!(plan.expected, DiskState::Dir);
-    // `d` still holds the user's file, so storage refuses.
-    planner.handle(at(3), Event::ApplyFailed { path: path("d") });
-    let rescan = Event::Scanned(ScanResult {
-        scope: ScanScope::Paths(vec![path("d")]),
-        found: local_files(),
-    });
-    let commands = planner.handle(at(4), rescan);
+    let OldFile::ConflictCopy(copy) = &plan.old else {
+        panic!("the directory with the refused file moves aside: {plan:?}");
+    };
+    assert!(copy.as_str().starts_with("d.syncroh-conflict-"), "{copy}");
+    let copy = copy.as_str().to_owned();
+    planner.handle(at(3), Event::Applied { path: path("d") });
+    assert_eq!(
+        planner.entry(&path("d")).unwrap().record.content,
+        Some(hash(2))
+    );
+
+    // The moved directory is new local content, which stays unsent.
+    let moved = vec![
+        file("d", 2, 5),
+        dir(&copy, 0),
+        file(&format!("{copy}/x.txt"), 1, 1),
+    ];
+    let commands = planner.handle(at(4), full_scan(moved));
     assert!(
         !reports(&commands).contains(&&StatusEvent::ApplyStuck { path: path("d") }),
-        "`d` is parked for good behind the unsent child: {commands:?}"
+        "{commands:?}"
     );
+    assert!(sent_paths(&commands).is_empty(), "{commands:?}");
 }
 
 /// Found by `sim_converges`, seed 8695370083036814619. A case-insensitive device creates
@@ -259,7 +262,6 @@ fn unsent_child_blocks_cluster_file_forever() {
 /// skips invalid entries, so a later `D` passes it, fails against the `d` on disk and is
 /// parked again after every retry (seed 12651821835877679723).
 #[test]
-#[ignore = "planner bug: a directory holding a present file is marked a case clash"]
 fn case_clash_marks_an_existing_parent_invalid() {
     let world = World::new();
     let config = PlannerConfig {

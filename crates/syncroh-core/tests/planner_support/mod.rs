@@ -16,8 +16,9 @@ pub use syncroh_core::guard::{DeleteSource, GuardSettings};
 pub use syncroh_core::index::{DeviceShort, FileRecord, Kind, SignedBatch, VersionVector};
 pub use syncroh_core::paths::{InvalidReason, NfcPath, Target};
 pub use syncroh_core::planner::{
-    BatchRequest, Command, DiskState, Event, IgnoreMatcher, OldFile, PauseReason, Planner,
-    PlannerConfig, PlannerState, RejectReason, ScanResult, ScanScope, ScannedFile, StatusEvent,
+    AuthorProgress, BatchRequest, Command, DiskState, Event, IgnoreMatcher, OldFile, PauseReason,
+    Planner, PlannerConfig, PlannerState, RejectReason, ScanResult, ScanScope, ScannedFile,
+    StatusEvent,
 };
 pub use syncroh_core::spec::{EffectiveDevice, EffectiveFolder, EffectiveSpec, PolicyFile};
 

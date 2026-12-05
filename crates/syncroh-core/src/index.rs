@@ -205,8 +205,6 @@ pub enum BatchError {
     },
     #[error("record {index} would need a sequence number past the maximum")]
     SequenceOverflow { index: usize },
-    #[error("record {index} was modified by another device than the batch author")]
-    ForeignRecord { index: usize },
     #[error("the batch's public key does not match its author fingerprint")]
     AuthorMismatch,
     #[error("encoding the batch failed")]
@@ -215,9 +213,11 @@ pub enum BatchError {
     Crypto(#[source] CryptoError),
 }
 
-/// A device's own records, signed by it so any device may relay them (decision 51). The batch
-/// carries the author's public key, because the cluster spec holds only fingerprints and a
-/// relayed batch may come from a device this one never connected to.
+/// Records a device publishes, signed by it so any device may relay them (decision 51): its own
+/// changes, and resolutions of conflicts it merged (decision 64). The signer is `author`; a
+/// record's `modified_by` names its content's author, which for a resolution may be another
+/// device. The batch carries the author's public key, because the cluster spec holds only
+/// fingerprints and a relayed batch may come from a device this one never connected to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedBatch {
     #[serde(with = "wire::fingerprint")]
@@ -256,7 +256,7 @@ impl SignedBatch {
     ) -> Result<SignedBatch, BatchError> {
         let author_key = key.public();
         let author = author_key.fingerprint();
-        check_records(&author, first_seq, &records)?;
+        check_records(first_seq, &records)?;
         let message = BatchMessage::new(
             cluster_root,
             &author,
@@ -287,7 +287,7 @@ impl SignedBatch {
         if self.author_key.fingerprint() != self.author {
             return Err(BatchError::AuthorMismatch);
         }
-        check_records(&self.author, self.first_seq, &self.records)?;
+        check_records(self.first_seq, &self.records)?;
         let message = BatchMessage::new(
             cluster_root,
             &self.author,
@@ -330,15 +330,10 @@ impl<'a> BatchMessage<'a> {
     }
 }
 
-fn check_records(
-    author: &Fingerprint,
-    first_seq: u64,
-    records: &[FileRecord],
-) -> Result<(), BatchError> {
+fn check_records(first_seq: u64, records: &[FileRecord]) -> Result<(), BatchError> {
     if records.len() > MAX_BATCH_RECORDS {
         return Err(BatchError::TooManyRecords(records.len()));
     }
-    let author = DeviceShort::of(author);
     for (index, record) in records.iter().enumerate() {
         let expected = u64::try_from(index)
             .ok()
@@ -350,9 +345,6 @@ fn check_records(
                 expected,
                 actual: record.sequence,
             });
-        }
-        if record.modified_by != author {
-            return Err(BatchError::ForeignRecord { index });
         }
     }
     Ok(())

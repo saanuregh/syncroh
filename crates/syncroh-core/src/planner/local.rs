@@ -7,19 +7,16 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use super::publish::Change;
+use super::receive::publishes;
 use super::{
-    Command, DiskState, Held, MetadataPlan, Phase, Planner, ScanResult, ScanScope, ScannedFile,
-    StatusEvent, Step,
+    Command, DiskState, Held, MetadataPlan, Op, Phase, Planner, ScanResult, ScanScope, ScannedFile,
+    Step,
 };
-use crate::conflict::conflict_copy_name;
+use crate::conflict::{Resolution, Side, conflict_copy_name};
 use crate::guard::DeleteSource;
-use crate::index::{
-    DeviceShort, FileRecord, IndexEntry, Kind, LocalState, MAX_BATCH_RECORDS, MissingAction,
-    SignedBatch, VersionVector,
-};
+use crate::index::{FileRecord, IndexEntry, Kind, LocalState, MissingAction, VersionVector};
 use crate::paths::NfcPath;
-
-type Change = (FileRecord, Option<Vec<u8>>);
 
 /// What one scan decided, applied after the whole scan is read.
 #[derive(Default)]
@@ -46,6 +43,19 @@ impl Planner {
         for file in scan.found {
             seen.insert(file.path.clone());
             let unhashed = file.kind == Kind::File && file.content.is_none();
+            let needs_scan = self
+                .index
+                .get(&file.path)
+                .is_some_and(|entry| entry.local == LocalState::NeedsScan);
+            if unhashed && resync && needs_scan {
+                self.resync_paths.insert(file.path.clone());
+            }
+            // Nothing below a step in flight is recorded: storage may move it with the
+            // directory (see `DiskState`); it is rescanned once the step is done.
+            if self.ancestor_busy(&file.path) {
+                self.deferred_scans.insert(file.path.clone());
+                continue;
+            }
             if unhashed
                 || parked.contains(&file.path)
                 || self.config.is_ignored.matches(&file.path)
@@ -54,20 +64,42 @@ impl Planner {
                 continue;
             }
             self.release_local_delete(&file.path);
+            let resync = self.resync_paths.remove(&file.path) || resync;
             match self.index.get(&file.path).map(|entry| entry.local) {
-                Some(LocalState::Invalid(_) | LocalState::NotStored | LocalState::Ignored) => {}
-                Some(LocalState::NeedsScan) => self.scan_unknown(now, file, resync, &mut plan, out),
+                // An invalid name that exists on disk after all, as when the clash that ruled it
+                // out was a step that then failed, merges like a first sync.
+                Some(LocalState::NeedsScan | LocalState::Invalid(_)) => {
+                    self.scan_unknown(now, file, resync, &mut plan, out)
+                }
+                Some(LocalState::NotStored | LocalState::Ignored) => {}
                 Some(LocalState::Present) | None => self.scan_known(now, file, &mut plan, out),
             }
         }
 
+        // A path to pull gets the newest record waiting for it, not the one it had.
+        let to_pull: Vec<NfcPath> = self
+            .index
+            .iter()
+            .filter(|(path, entry)| {
+                entry.missing_on_disk() == MissingAction::Pull
+                    && self.waiting.contains_key(*path)
+                    && !seen.contains(*path)
+                    && scan.scope.covers(path)
+                    && !self.ops.contains_key(*path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &to_pull {
+            self.fold_waiting(path);
+        }
         let mut deletes = Vec::new();
         let mut pulls = Vec::new();
         for (path, entry) in &self.index {
             let skip = seen.contains(path)
                 || parked.contains(path)
                 || !scan.scope.covers(path)
-                || self.ops.contains_key(path);
+                || self.ops.contains_key(path)
+                || self.ancestor_busy(path);
             if skip {
                 continue;
             }
@@ -77,6 +109,8 @@ impl Planner {
                 MissingAction::Tombstone | MissingAction::Leave => {}
             }
         }
+        self.resync_paths
+            .retain(|path| seen.contains(path) || !scan.scope.covers(path));
         // A refused version of a path the cluster no longer has is simply gone.
         let gone: Vec<NfcPath> = self
             .unsent
@@ -86,6 +120,7 @@ impl Planner {
                     && !seen.contains(*path)
                     && scan.scope.covers(path)
                     && !deletes.contains(path)
+                    && !self.ancestor_busy(path)
             })
             .map(|(path, _)| path.clone())
             .collect();
@@ -98,40 +133,12 @@ impl Planner {
         self.run_steps(now, pulls, None, out);
         self.run_steps(now, plan.resync_steps, Some(DeleteSource::Incoming), out);
         self.merge_remote(now, plan.cluster_records, true, out);
-    }
-
-    /// Parks the failed paths in scope whose disk did not change, reporting each once; the
-    /// others get their records back to merge after this scan's local changes.
-    fn check_failed(&mut self, scan: &ScanResult, out: &mut Vec<Command>) -> BTreeSet<NfcPath> {
-        let mut parked = BTreeSet::new();
-        let in_scope: Vec<NfcPath> = self
-            .failed
-            .keys()
-            .filter(|path| scan.scope.covers(path))
-            .cloned()
-            .collect();
-        for path in in_scope {
-            let now_on_disk = scan
-                .found
-                .iter()
-                .find(|file| file.path == path)
-                .map_or(DiskState::Absent, DiskState::of_scan);
-            let Some(failed) = self.failed.get_mut(&path) else {
-                continue;
-            };
-            if now_on_disk == failed.expected {
-                if !failed.reported {
-                    failed.reported = true;
-                    out.push(Command::Report(StatusEvent::ApplyStuck {
-                        path: path.clone(),
-                    }));
-                }
-                parked.insert(path);
-            } else if let Some(failed) = self.failed.remove(&path) {
-                self.waiting.entry(path).or_default().extend(failed.records);
-            }
+        if scan.scope == ScanScope::Full {
+            self.settle_tree_conflicts(now, out);
         }
-        parked
+        if !self.resyncing() {
+            self.known_contents.clear();
+        }
     }
 
     /// A path that is present here, or new.
@@ -147,14 +154,7 @@ impl Planner {
         {
             return;
         }
-        // A step that completed before a restart: the disk already holds a waiting record.
-        if let Some(record) = self.take_waiting_match(&file) {
-            let entry = IndexEntry {
-                record,
-                local: LocalState::Present,
-                disk_name: file.disk_name,
-            };
-            self.commit(entry);
+        if self.commit_waiting_match(&file, out) {
             return;
         }
         let record = self.index.get(&file.path).map(|entry| entry.record.clone());
@@ -184,14 +184,31 @@ impl Planner {
         plan: &mut ScanPlan,
         out: &mut Vec<Command>,
     ) {
+        if let Some(unsent) = self.unsent.get(&file.path)
+            && self.unchanged(unsent, &file)
+        {
+            return;
+        }
+        self.fold_waiting(&file.path);
         let Some(entry) = self.index.get(&file.path).cloned() else {
             return;
         };
         let record = entry.record;
         let scanned = DiskState::of_scan(&file);
+        // A local version the cluster already had goes to trash when the cluster's record
+        // takes the path; any other is a version nobody saw, kept as a conflict copy.
+        let known = resync
+            && file.content.is_some_and(|content| {
+                self.known_contents
+                    .get(&file.path)
+                    .is_some_and(|known| known.contains(&content))
+            });
+        let local = self.scanned_record(&file, VersionVector::new());
+        let keep_old_as = (!known).then(|| conflict_copy_name(&local));
         if record.deleted && resync {
-            // Decision 62: a file the cluster deleted goes to trash, not back to the cluster.
+            // Decision 62: a file the cluster deleted is not sent back to the cluster.
             plan.resync_steps.push(Step {
+                keep_old_as,
                 expected: Some(scanned),
                 ..Step::take(record)
             });
@@ -199,29 +216,16 @@ impl Planner {
             self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
         } else if scanned.holds_content_of(&record) {
             let commit = IndexEntry {
-                record: record.clone(),
+                record,
                 local: LocalState::Present,
-                disk_name: file.disk_name,
+                disk_name: file.disk_name.clone(),
             };
-            if record.kind != Kind::Dir
-                && (record.exec != file.exec || self.mtime_differs(record.mtime_ns, file.mtime_ns))
-            {
-                out.push(Command::SetMetadata(MetadataPlan {
-                    path: file.path.clone(),
-                    expected: scanned.clone(),
-                    mtime_ns: record.mtime_ns,
-                    exec: record.exec,
-                }));
-                self.start(file.path, scanned, Some(commit), None, None);
-            } else {
-                self.commit(commit);
-            }
+            self.commit_with_metadata(&file, commit, None, false, out);
         } else if resync || !self.allowed(&self.me, &file.path, false) {
             // Decision 62, and a device that may not write: the cluster's version takes the
-            // path and the local file becomes the conflict copy.
-            let local = self.scanned_record(&file, VersionVector::new());
+            // path.
             plan.resync_steps.push(Step {
-                keep_old_as: Some(conflict_copy_name(&local)),
+                keep_old_as,
                 expected: Some(scanned),
                 ..Step::take(record)
             });
@@ -233,24 +237,118 @@ impl Planner {
         }
     }
 
-    fn take_waiting_match(&mut self, file: &ScannedFile) -> Option<FileRecord> {
-        let scanned = DiskState::of_scan(file);
-        let waiting = self.waiting.get_mut(&file.path)?;
-        let index = waiting
-            .iter()
-            .position(|record| scanned.holds_content_of(record))?;
-        let record = waiting.remove(index);
-        if waiting.is_empty() {
-            self.waiting.remove(&file.path);
+    /// Merges the records waiting at a path the index does not hold on disk into its record,
+    /// as merging them would, so the scan judges the disk against the newest one.
+    fn fold_waiting(&mut self, path: &NfcPath) {
+        let Some(records) = self.waiting.remove(path) else {
+            return;
+        };
+        for remote in records {
+            let Some(current) = self.synced_record(path) else {
+                return;
+            };
+            if let Some(record) = self.resolve(current, &remote).record(remote)
+                && let Some(entry) = self.index.get_mut(path)
+            {
+                entry.record = record;
+            }
         }
-        Some(record)
     }
 
-    /// Same content and exec bit, and an mtime within the tolerance (decision 53).
+    /// Commits `entry`, whose content is on disk as `file`, first setting the disk's mtime and
+    /// exec bit to the record's if they differ; directory mtimes are never set. `source` is
+    /// the remote record behind `entry`, kept with the step so a restart merges it again.
+    fn commit_with_metadata(
+        &mut self,
+        file: &ScannedFile,
+        entry: IndexEntry,
+        source: Option<FileRecord>,
+        resolution: bool,
+        out: &mut Vec<Command>,
+    ) {
+        let record = &entry.record;
+        let differs = record.kind != Kind::Dir
+            && (record.exec != file.exec || self.mtime_differs(record.mtime_ns, file.mtime_ns));
+        if !differs {
+            self.commit_step(entry, resolution);
+            return;
+        }
+        let expected = DiskState::of_scan(file);
+        out.push(Command::SetMetadata(MetadataPlan {
+            path: file.path.clone(),
+            expected: expected.clone(),
+            mtime_ns: record.mtime_ns,
+            exec: record.exec,
+        }));
+        let op = Op {
+            expected,
+            commit: Some(entry),
+            source,
+            fetch: None,
+            resolution,
+        };
+        self.ops.insert(file.path.clone(), op);
+    }
+
+    /// A step that completed before a restart, or a user who saved the bytes a waiting record
+    /// brings: the disk holds what merging a waiting record with the index gives, so that
+    /// merged record is committed, never the raw remote one, which may lack the index's
+    /// changes.
+    fn commit_waiting_match(&mut self, file: &ScannedFile, out: &mut Vec<Command>) -> bool {
+        let scanned = DiskState::of_scan(file);
+        let Some(waiting) = self.waiting.get(&file.path) else {
+            return false;
+        };
+        let local = self.synced_record(&file.path);
+        let found = waiting.iter().enumerate().find_map(|(index, remote)| {
+            let (target, resolves) = match local {
+                None => (remote.clone(), false),
+                Some(local) => {
+                    let resolution = self.resolve(local, remote);
+                    let resolves = publishes(local, remote, &resolution);
+                    // A remote loser still needs its copy, which only the merge plans.
+                    if matches!(
+                        resolution,
+                        Resolution::Conflict {
+                            loser: Side::Remote,
+                            ..
+                        }
+                    ) {
+                        return None;
+                    }
+                    (resolution.record(remote.clone())?, resolves)
+                }
+            };
+            scanned
+                .holds_content_of(&target)
+                .then_some((index, target, resolves))
+        });
+        let Some((index, record, resolves)) = found else {
+            return false;
+        };
+        let mut source = None;
+        if let Some(waiting) = self.waiting.get_mut(&file.path) {
+            source = Some(waiting.remove(index));
+            if waiting.is_empty() {
+                self.waiting.remove(&file.path);
+            }
+        }
+        let entry = IndexEntry {
+            record,
+            local: LocalState::Present,
+            disk_name: file.disk_name.clone(),
+        };
+        self.commit_with_metadata(file, entry, source, resolves, out);
+        true
+    }
+
+    /// Same content and exec bit, and an mtime within the tolerance (decision 53). Directory
+    /// mtimes are not compared: they change whenever an entry below is added or removed, and
+    /// the planner never sets them.
     fn unchanged(&self, record: &FileRecord, file: &ScannedFile) -> bool {
         DiskState::of_scan(file).holds_content_of(record)
             && record.exec == file.exec
-            && !self.mtime_differs(record.mtime_ns, file.mtime_ns)
+            && (record.kind == Kind::Dir || !self.mtime_differs(record.mtime_ns, file.mtime_ns))
     }
 
     /// Refused deletes stay local and are never counted; the guard may hold the others.
@@ -278,97 +376,6 @@ impl Planner {
             };
             if let Some(tombstone) = self.tombstone(now, &entry.record, out) {
                 changes.push((tombstone, entry.disk_name));
-            }
-        }
-    }
-
-    fn keep_unsent(&mut self, record: FileRecord, out: &mut Vec<Command>) {
-        let path = record.path.clone();
-        if self.unsent.insert(path.clone(), record).is_none() {
-            out.push(Command::Report(StatusEvent::LocalChangeNotAllowed { path }));
-        }
-    }
-
-    /// Signs this device's own records, then stores them. Changes the policy refuses stay
-    /// local and unsent; if signing fails nothing is stored, so the next scan tries again
-    /// without leaving a gap in the sequence.
-    pub(super) fn commit_local(&mut self, changes: Vec<Change>, out: &mut Vec<Command>) {
-        let mut send = Vec::new();
-        for (mut record, disk_name) in changes {
-            if !self.allowed(&self.me, &record.path, record.deleted) {
-                self.keep_unsent(record, out);
-                continue;
-            }
-            let Some(next) = self.next_seq.checked_add(send.len() as u64) else {
-                out.push(Command::Report(StatusEvent::SigningFailed {
-                    message: "sequence numbers exhausted".to_owned(),
-                }));
-                return;
-            };
-            record.sequence = next;
-            send.push((record, disk_name));
-        }
-        let records: Vec<FileRecord> = send.iter().map(|(record, _)| record.clone()).collect();
-        let mut batches = Vec::new();
-        for chunk in records.chunks(MAX_BATCH_RECORDS) {
-            let signed = SignedBatch::sign(
-                &self.key,
-                &self.config.cluster_root,
-                self.config.folder.clone(),
-                self.config.epoch,
-                chunk[0].sequence,
-                chunk.to_vec(),
-            );
-            match signed {
-                Ok(batch) => batches.push(batch),
-                Err(error) => {
-                    out.push(Command::Report(StatusEvent::SigningFailed {
-                        message: error.to_string(),
-                    }));
-                    return;
-                }
-            }
-        }
-        let Some(last) = records.last() else {
-            return;
-        };
-        let Some(next_seq) = last.sequence.checked_add(1) else {
-            out.push(Command::Report(StatusEvent::SigningFailed {
-                message: "sequence numbers exhausted".to_owned(),
-            }));
-            return;
-        };
-        self.next_seq = next_seq;
-        for (record, disk_name) in send {
-            self.commit(IndexEntry {
-                record,
-                local: LocalState::Present,
-                disk_name,
-            });
-        }
-        out.extend(batches.into_iter().map(Command::SendBatch));
-    }
-
-    fn me_short(&self) -> DeviceShort {
-        DeviceShort::of(&self.me)
-    }
-
-    /// Bumps `vector` with this device's counter, reporting an overflow for `path`.
-    fn bumped(
-        &self,
-        now: Duration,
-        vector: &VersionVector,
-        path: &NfcPath,
-        out: &mut Vec<Command>,
-    ) -> Option<VersionVector> {
-        let mut vector = vector.clone();
-        match vector.bump(self.me_short(), now.as_secs()) {
-            Ok(()) => Some(vector),
-            Err(_) => {
-                out.push(Command::Report(StatusEvent::CounterOverflow {
-                    path: path.clone(),
-                }));
-                None
             }
         }
     }
@@ -433,26 +440,5 @@ impl Planner {
             changed.mode_version = version;
         }
         Some(changed)
-    }
-
-    pub(super) fn tombstone(
-        &self,
-        now: Duration,
-        record: &FileRecord,
-        out: &mut Vec<Command>,
-    ) -> Option<FileRecord> {
-        let version = self.bumped(now, &record.version, &record.path, out)?;
-        let mtime_ns = i64::try_from(now.as_nanos()).unwrap_or(i64::MAX);
-        Some(FileRecord {
-            deleted: true,
-            size: 0,
-            mtime_ns,
-            symlink_target: None,
-            content: None,
-            content_version: version.clone(),
-            version,
-            modified_by: self.me_short(),
-            ..record.clone()
-        })
     }
 }

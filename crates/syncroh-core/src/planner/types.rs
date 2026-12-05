@@ -115,14 +115,22 @@ pub enum Event {
     IndexReset {
         epoch: u64,
     },
-    /// Every reachable peer has sent its batches since [`Command::RequestBatches`].
-    PullDone,
+    /// Every reachable peer has sent its batches since [`Command::RequestBatches`]; `answered`
+    /// counts the peers that did. After an index reset the planner keeps pulling until at least
+    /// one answers, since rescanning with an empty index would re-send every file (decision 62).
+    PullDone {
+        answered: usize,
+    },
 }
 
 /// A path's state on disk as the planner believes it; storage refuses a step when the disk
 /// differs (decision 36). `Dir` means an empty directory: the planner never replaces or trashes
 /// a directory while it holds live entries below it, and storage refuses one that is not
-/// empty.
+/// empty. The one exception is a replace whose `old` is [`OldFile::ConflictCopy`]: there the
+/// directory may hold entries this device may not send, and storage moves it aside whole. The
+/// planner records no local change below a path whose step is in flight (it waits for the next
+/// scan after the step), so whatever storage moves along with such a directory is either a
+/// refused entry or one no scan has recorded yet, never a synced one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiskState {
     Absent,
@@ -201,12 +209,15 @@ impl DiskState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OldFile {
     Trash,
-    /// The local version lost: keep it in the folder under this name.
+    /// The local version lost: keep it in the folder under this name, which storage never
+    /// overwrites. A directory moves with everything below it.
     ConflictCopy(NfcPath),
 }
 
 /// Put `record` at `record.path`: a file from the temp file holding `record.content`, a
-/// directory, or a symlink, with the record's mtime and exec bit.
+/// directory, or a symlink, with the record's mtime and exec bit. Storage refuses when an
+/// existing parent is spelled differently (a case-insensitive filesystem would put the entry
+/// under another name), so the rescan shows the planner that parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplacePlan {
     pub record: FileRecord,
@@ -214,10 +225,13 @@ pub struct ReplacePlan {
     pub old: OldFile,
 }
 
+/// Remove the entry at `path`: to the trash, or, with [`OldFile::ConflictCopy`], to that name
+/// in the folder, as for a local version nobody saw that a cluster delete would remove.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashPlan {
     pub path: NfcPath,
     pub expected: DiskState,
+    pub old: OldFile,
 }
 
 /// Never issued for directories.
@@ -237,25 +251,30 @@ pub struct BlockRequest {
     pub size: u64,
 }
 
-/// The highest epoch seen from an author, and the next sequence expected in it.
+/// The next sequence expected from an author in one of its epochs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorProgress {
     pub epoch: u64,
     pub next_seq: u64,
 }
 
-/// Ask peers for every author's batches from `seen` on; authors not listed from sequence 1.
-/// Also this device's acknowledgement of what it holds (decision 62).
+/// Ask peers for every author's batches from `seen` on, per epoch; every batch of an epoch or
+/// author not listed is wanted from sequence 1, so a device that first hears an author's newer
+/// epoch still gets the older ones. Also this device's acknowledgement of what it holds
+/// (decision 62).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchRequest {
     pub folder: String,
-    pub seen: BTreeMap<Fingerprint, AuthorProgress>,
+    /// Per author, one entry per epoch, in epoch order.
+    pub seen: BTreeMap<Fingerprint, Vec<AuthorProgress>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseReason {
     MarkerMissing,
     DeleteGuard(DeleteSource),
+    /// Another device signs with this device's identity (decision 30); the folder stops.
+    ClonedIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,10 +292,11 @@ pub enum RejectReason {
     CounterTooFarAhead {
         path: NfcPath,
     },
-    /// The author has since started a newer epoch; this batch is a replay.
-    OldEpoch {
-        current: u64,
-        actual: u64,
+    /// A batch with this device's identity that it never signed: a sequence it never issued,
+    /// a newer epoch, or records that differ from what it stored at that sequence.
+    ClonedIdentity {
+        epoch: u64,
+        sequence: u64,
     },
     SequenceGap {
         expected: u64,
@@ -306,7 +326,8 @@ pub enum StatusEvent {
     UnfetchableRecord {
         path: NfcPath,
     },
-    /// A step failed and the disk did not change; the path waits for a new event.
+    /// A step failed and the disk did not change; it is retried on the next full scan, when a
+    /// step above or below it completes, or when a new record for it arrives.
     ApplyStuck {
         path: NfcPath,
     },
@@ -328,6 +349,12 @@ pub enum Command {
     SetMetadata(MetadataPlan),
     /// Answered by [`Event::Scanned`] with the same scope.
     Rescan(ScanScope),
+    /// Publish this batch. The driver must durably store [`Planner::state`] (taken after the
+    /// `handle` call that returned it) before executing it: a planner restored from a state
+    /// older than a batch it sent would sign other records with the same sequences, which peers
+    /// and the device itself detect as a cloned identity (decision 30).
+    ///
+    /// [`Planner::state`]: super::Planner::state
     SendBatch(SignedBatch),
     RequestBatches(BatchRequest),
     PauseFolder(PauseReason),
@@ -342,17 +369,34 @@ pub struct AuthorState {
 }
 
 /// What the index store keeps for a folder. Steps in flight are not kept: a restored planner
-/// rescans first, and the remote records those steps came from are in `pending`.
+/// rescans first, and the remote records those steps came from are in `pending`; the rescan
+/// merges each again with the index, so a step that reached the disk commits its merged
+/// record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannerState {
     pub epoch: u64,
     pub next_seq: u64,
+    /// One entry per author and epoch.
     pub progress: Vec<AuthorState>,
     pub entries: Vec<IndexEntry>,
     /// This device's changes the policy refused, which stay local (decision 47).
     pub unsent: Vec<FileRecord>,
     /// Remote records accepted but not yet merged into the index.
     pub pending: Vec<FileRecord>,
-    /// An index reset was still pulling or rescanning.
+    /// An index reset was still pulling or rescanning, or had paths left that no scan could
+    /// hash yet.
     pub resyncing: bool,
+    /// The most recent records this device signed in this epoch, to tell its own batches from
+    /// a clone's after a restart.
+    pub issued: Vec<FileRecord>,
+    /// Another device signed with this device's identity; the folder stays stopped.
+    pub cloned_identity: bool,
+    /// Authors whose identity two devices use, refused until the spec changes.
+    pub cloned_authors: Vec<ClonedAuthor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClonedAuthor {
+    #[serde(with = "crate::wire::fingerprint")]
+    pub author: Fingerprint,
 }

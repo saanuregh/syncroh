@@ -80,11 +80,9 @@ fn second_update_waits_for_the_step_in_flight() {
             path: path("x.jpg")
         })]
     );
-    assert!(
-        planner
-            .handle(at(8), full_scan(vec![file("x.jpg", 2, 20)]))
-            .is_empty()
-    );
+    // A full scan retries the parked step (it may succeed now).
+    let commands = planner.handle(at(8), full_scan(vec![file("x.jpg", 2, 20)]));
+    assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(3))]);
 }
 
 #[test]
@@ -232,31 +230,37 @@ fn remote_edit_of_a_held_delete_expects_absent_and_drops_the_hold() {
     );
 }
 
+/// A parked step waits through path rescans, is reported once, and is retried by a newer
+/// record (which replaces the one that failed) or by a full scan.
 #[test]
-fn failed_step_is_retried_only_after_a_new_event() {
+fn failed_step_is_retried_by_a_new_record_or_a_full_scan() {
     let world = World::new();
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(vec![file("x.jpg", 1, 10)]));
     let r1 = edit(&world.peer, &current(&planner, "x.jpg"), Some(2), 20, 1);
     planner.handle(at(1), batch(&world, &world.peer, 1, vec![r1.clone()]));
     planner.handle(at(2), Event::BlocksReady { content: hash(2) });
-    planner.handle(
-        at(3),
-        Event::ApplyFailed {
-            path: path("x.jpg"),
-        },
-    );
+    let failed = || Event::ApplyFailed {
+        path: path("x.jpg"),
+    };
+    planner.handle(at(3), failed());
     let stuck = planner.handle(at(4), scan_of(&["x.jpg"], vec![file("x.jpg", 1, 10)]));
     assert_eq!(reports(&stuck).len(), 1);
     assert!(
         planner
-            .handle(at(5), full_scan(vec![file("x.jpg", 1, 10)]))
+            .handle(at(5), scan_of(&["x.jpg"], vec![file("x.jpg", 1, 10)]))
             .is_empty()
     );
 
     let r2 = edit(&world.peer, &r1, Some(3), 30, 2);
     let commands = planner.handle(at(6), batch(&world, &world.peer, 2, vec![r2]));
-    assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(2))]);
+    assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(3))]);
+
+    planner.handle(at(7), failed());
+    let again = planner.handle(at(8), scan_of(&["x.jpg"], vec![file("x.jpg", 1, 10)]));
+    assert!(again.is_empty(), "reported once: {again:?}");
+    let commands = planner.handle(at(9), full_scan(vec![file("x.jpg", 1, 10)]));
+    assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(3))]);
 }
 
 #[test]
@@ -271,7 +275,7 @@ fn resync_trash_is_tracked_and_counted_as_incoming() {
         record(&world.peer, "old2.jpg", None, 11),
     ];
     planner.handle(at(11), batch(&world, &world.peer, 1, tombstones));
-    planner.handle(at(12), Event::PullDone);
+    planner.handle(at(12), Event::PullDone { answered: 1 });
 
     let commands = planner.handle(at(13), full_scan(old()));
     assert_eq!(
@@ -405,8 +409,10 @@ fn set_metadata_is_tracked_until_applied() {
     assert!(planner.handle(at(4), full_scan(vec![applied])).is_empty());
 }
 
+/// An author's older epoch is merged like the current one (a peer may hear the newer epoch
+/// first), and never moves the newer epoch's progress back.
 #[test]
-fn old_epoch_replay_is_rejected() {
+fn old_epoch_batch_merges_without_moving_progress() {
     let world = World::new();
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(Vec::new()));
@@ -415,21 +421,15 @@ fn old_epoch_replay_is_rejected() {
     let b = record(&world.peer, "b.jpg", Some(2), 10);
     planner.handle(at(2), batch_in(&world, &world.peer, 8, 1, vec![b]));
 
-    let replay = edit(&world.peer, &a, Some(3), 20, 1);
-    let commands = planner.handle(at(3), batch_in(&world, &world.peer, 7, 2, vec![replay]));
-    assert!(matches!(
-        reports(&commands).as_slice(),
-        [StatusEvent::BatchRejected {
-            reason: RejectReason::OldEpoch {
-                current: 8,
-                actual: 7
-            },
-            ..
-        }]
-    ));
+    let older = edit(&world.peer, &a, Some(3), 20, 1);
+    let commands = planner.handle(at(3), batch_in(&world, &world.peer, 7, 2, vec![older]));
+    assert!(reports(&commands).is_empty(), "{commands:?}");
     let c = record(&world.peer, "c.jpg", Some(4), 10);
     let commands = planner.handle(at(4), batch_in(&world, &world.peer, 8, 2, vec![c]));
     assert_eq!(fetched(&commands), vec![("c.jpg".to_owned(), hash(4))]);
+    let seen = &planner.batch_request().seen[&world.peer.public().fingerprint()];
+    let epochs: Vec<(u64, u64)> = seen.iter().map(|p| (p.epoch, p.next_seq)).collect();
+    assert_eq!(epochs, vec![(7, 3), (8, 3)]);
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn resync_keeps_the_cluster_version_and_copies_the_local_one() {
     planner.handle(at(10), Event::IndexReset { epoch: 2 });
     let cluster = record(&world.peer, "x.jpg", Some(2), 10);
     planner.handle(at(11), batch(&world, &world.peer, 1, vec![cluster]));
-    planner.handle(at(12), Event::PullDone);
+    planner.handle(at(12), Event::PullDone { answered: 1 });
 
     let commands = planner.handle(at(13), full_scan(vec![file("x.jpg", 1, 500)]));
     assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(2))]);

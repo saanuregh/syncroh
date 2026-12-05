@@ -11,13 +11,10 @@
 //! - `fs`: the fake folder (case-insensitive, NFD, coarse mtimes, `expected` checks).
 //! - `ops`: the proptest operations and the four-device setup.
 //! - `check`: the invariants.
-//! - `bugs_disk`, `bugs_merge`: ignored reproductions of the bugs the simulator found.
+//! - `bugs_disk`, `bugs_merge`: regression scenarios for the bugs the simulator found.
 //!
-//! Known bugs that would hide every other failure are masked, each naming its reproduction:
-//! hidden directory mtimes and the name choices in `ops`, `Faults::DEFAULT`, the
-//! `stale_content_fetchable`, `confirm_guard_at_once` and `restart_parked` switches on `Sim`,
-//! restarts only between steps, the lenient conflict copy in `fs`, and the case-clash
-//! parent in `check`. Remove a mask once its bug is fixed.
+//! The proptests start from a fixed seed, so a run is reproducible; set `PROPTEST_RNG_SEED`
+//! to explore others.
 
 #[path = "../planner_support/mod.rs"]
 mod planner_support;
@@ -31,7 +28,7 @@ mod ops;
 mod sim;
 
 use proptest::prelude::*;
-use proptest::test_runner::Config;
+use proptest::test_runner::{Config, RngSeed};
 
 use fs::FsMode;
 use ops::{Mix, run, scenario};
@@ -47,13 +44,22 @@ fn setup(name: &'static str, seed: u8, mode: FsMode) -> NodeSetup {
     }
 }
 
-/// `PROPTEST_CASES` still applies; failures are reported with their seed and shrunk ops
-/// instead of being written into the source tree.
+/// The seed the proptests start from when `PROPTEST_RNG_SEED` is unset.
+const RNG_SEED: u64 = 20_261_205;
+
+/// `PROPTEST_CASES` and `PROPTEST_RNG_SEED` still apply; failures are reported with their seed
+/// and shrunk ops instead of being written into the source tree.
 fn config() -> Config {
+    let defaults = Config::default();
+    let rng_seed = match defaults.rng_seed {
+        RngSeed::Random => RngSeed::Fixed(RNG_SEED),
+        fixed => fixed,
+    };
     Config {
         failure_persistence: None,
         max_shrink_iters: 4096,
-        ..Config::default()
+        rng_seed,
+        ..defaults
     }
 }
 
@@ -62,21 +68,11 @@ const ALL: Mix = Mix {
     resets: true,
 };
 
-/// No index resets: after one, peers that saw the author's new epoch first never get its
-/// older records (`bugs_merge::old_epoch_records_refused_after_new_epoch_seen`), which
-/// would hide every other convergence failure. `sim_index_reset_does_not_resurrect` covers
-/// resets.
-const NO_RESETS: Mix = Mix {
-    restarts: true,
-    resets: false,
-};
-
 proptest! {
     #![proptest_config(config())]
 
     #[test]
-    #[ignore = "planner bug: merge order picks different winners (bugs_merge::merge_order_changes_the_winner)"]
-    fn sim_converges((seed, ops) in scenario(NO_RESETS)) {
+    fn sim_converges((seed, ops) in scenario(ALL)) {
         let (sim, settled) = run(seed, &ops);
         prop_assert!(settled, "never went quiet");
         let broken = check::converged(&sim);
@@ -115,18 +111,13 @@ fn write_and_scan(sim: &mut sim::Sim, node: usize, text: &str, content: u16) {
 }
 
 /// Decision 62. `peer` holds `x.txt`, `y.txt` and `z.txt` and goes offline; meanwhile the
-/// cluster deletes `x.txt`, and `peer`'s user edits `z.txt`. Back online, `peer` loses its
-/// index.
+/// cluster deletes `x.txt`, and `peer`'s user edits `z.txt`. Still offline, `peer` loses its
+/// index, then reconnects.
 /// After it pulls and rescans, `x.txt` stays deleted (it goes to `peer`'s trash), `y.txt` is
 /// not re-sent, and the offline edit of `z.txt` survives as a conflict copy.
 #[test]
 fn sim_index_reset_does_not_resurrect() {
-    // No unhashed scans: a file the first scan after a reset cannot hash skips the resync
-    // (`bugs_merge::unhashed_file_after_reset_is_republished`), which resurrects `x.txt`.
-    let faults = Faults {
-        unhashed: 0,
-        ..Faults::DEFAULT
-    };
+    let faults = Faults::DEFAULT;
     for seed in 0..24 {
         let mut sim = sim::Sim::new(seed, GuardSettings::default(), faults, ops::setups());
         let (local, peer) = (sim.node("local"), sim.node("peer"));
@@ -144,10 +135,9 @@ fn sim_index_reset_does_not_resurrect() {
         sim.advance(3_000);
         write_unseen(&mut sim, peer, "z.txt", 9);
         let published_before = sim.published.len();
-        // The reset comes once `peer` is back: reset offline, it pulls from nobody and
-        // re-sends everything (`bugs_merge::reset_while_offline_republishes_everything`).
-        sim.heal();
         sim.reset_index(peer);
+        sim.settle();
+        sim.heal();
         assert!(sim.drain(), "seed {seed}: never settled after the reset");
 
         let x = path("x.txt");
@@ -200,11 +190,12 @@ fn sim_index_reset_does_not_resurrect() {
 /// Decision 30: "two live devices with the same ID are detected and stopped". `desk` and
 /// `desk2` run with the same device key, so their sequence numbers collide. Detected means a
 /// device stops the folder or rejects the clone's batches for something other than a
-/// sequence gap, which also happens between honest devices.
+/// sequence gap, which also happens between honest devices. The honest devices also see two
+/// versions of one sequence, refuse that identity, and keep their own folders running.
 #[test]
-#[ignore = "planner bug: no detection of a cloned device identity (decision 30)"]
 fn sim_cloned_identity_detected() {
     let mut undetected = Vec::new();
+    let mut collisions = 0;
     for seed in 0..8 {
         let nodes = vec![
             setup("local", 2, FsMode::default()),
@@ -212,7 +203,9 @@ fn sim_cloned_identity_detected() {
             setup("desk", 7, FsMode::default()),
             setup("desk2", 7, FsMode::default()),
         ];
-        let mut sim = sim::Sim::new(seed, GuardSettings::default(), Faults::DEFAULT, nodes);
+        // No dropped messages: an honest device can only notice a clone whose colliding
+        // batches both reach it, and peers never re-serve a sequence they think it has.
+        let mut sim = sim::Sim::new(seed, GuardSettings::default(), Faults::NONE, nodes);
         let (desk, desk2) = (sim.node("desk"), sim.node("desk2"));
         let cloned = sim.nodes[desk].planner_me();
         write_and_scan(&mut sim, desk, "a.txt", 1);
@@ -223,7 +216,7 @@ fn sim_cloned_identity_detected() {
         sim.drain();
 
         let detected = sim.nodes.iter().any(|node| {
-            node.paused
+            node.paused == Some(PauseReason::ClonedIdentity)
                 || node.reports.iter().any(|report| match report {
                     StatusEvent::BatchRejected { author, reason } => {
                         *author == cloned && !matches!(reason, RejectReason::SequenceGap { .. })
@@ -231,6 +224,34 @@ fn sim_cloned_identity_detected() {
                     _ => false,
                 })
         });
+        // When both clones published one sequence, the honest devices notice too, and refuse
+        // the cloned author without stopping. (A clone that stops before publishing collides
+        // with nothing.)
+        let short = DeviceShort::of(&cloned);
+        let by_clone: Vec<&FileRecord> = sim
+            .published
+            .iter()
+            .filter(|record| record.modified_by == short)
+            .collect();
+        let collided = by_clone
+            .iter()
+            .any(|a| by_clone.iter().any(|b| a.sequence == b.sequence && a != b));
+        collisions += usize::from(collided);
+        for honest in ["local", "peer"] {
+            let node = &sim.nodes[sim.node(honest)];
+            let noticed = node.reports.iter().any(|report| {
+                matches!(report, StatusEvent::BatchRejected {
+                    author,
+                    reason: RejectReason::ClonedIdentity { .. },
+                } if *author == cloned)
+            });
+            if collided && !noticed {
+                undetected.push(format!("seed {seed}: {honest} never noticed the clone"));
+            }
+            if node.paused.is_some() {
+                undetected.push(format!("seed {seed}: {honest} stopped: {:?}", node.paused));
+            }
+        }
         if !detected {
             let local = &sim.nodes[sim.node("local")];
             let lost: Vec<&str> = ["a.txt", "b.txt", "c.txt", "d/x.txt"]
@@ -243,12 +264,15 @@ fn sim_cloned_identity_detected() {
         }
     }
     assert!(undetected.is_empty(), "{undetected:#?}");
+    assert!(collisions > 0, "no seed made the clones collide");
 }
 
 /// Decisions 47 and 51. The receive-only `nas` forges: an edit and a delete signed as
 /// itself, a relayed batch of `local`'s with a record changed, and a batch claiming to be
 /// `peer`'s. Its own planner never sends its user's edit. Every other device rejects each
-/// forgery, directly or relayed through `desk`, and none of the forged content lands.
+/// forgery, directly or relayed through `desk`, and none of the forged content lands. The
+/// nas planner, handed back batches with its identity that it never signed, stops the folder
+/// (decision 30).
 #[test]
 fn sim_receive_only_forgery_rejected() {
     use syncroh_core::index::SignedBatch;
@@ -265,6 +289,7 @@ fn sim_receive_only_forgery_rejected() {
         sim.faults = Faults::DEFAULT;
         // The nas user's own edit stays local.
         write_and_scan(&mut sim, nas, "a.txt", 50);
+        sim.settle();
 
         let world = &sim.world;
         let nas_key = sim.nodes[nas].key.clone();
@@ -366,5 +391,55 @@ fn sim_receive_only_forgery_rejected() {
                     path: path("a.txt")
                 })
         );
+        assert_eq!(
+            sim.nodes[nas].paused,
+            Some(PauseReason::ClonedIdentity),
+            "seed {seed}"
+        );
     }
+}
+
+/// The save contract on `Command::SendBatch`. `local` sends `a.txt`, then crashes and comes
+/// back from a state saved before that send, which breaks the contract: it signs another
+/// record under the same sequence, and the cluster stops trusting that identity. Restarting
+/// from the state saved before the last send, as the contract allows, signs nothing twice.
+#[test]
+fn sim_restart_against_the_save_contract_is_caught() {
+    let nodes = || {
+        vec![
+            setup("local", 2, FsMode::default()),
+            setup("peer", 3, FsMode::default()),
+        ]
+    };
+    let (local, peer) = (0, 1);
+
+    let mut sim = sim::Sim::strict(1, nodes());
+    assert!(sim.drain());
+    let before_send = sim.nodes[local].planner.state();
+    write_and_scan(&mut sim, local, "a.txt", 1);
+    assert!(sim.drain());
+    sim.restart_from(local, before_send);
+    write_and_scan(&mut sim, local, "b.txt", 2);
+    sim.drain();
+    let me = sim.nodes[local].planner_me();
+    let peer_noticed = sim.nodes[peer].reports.iter().any(|report| {
+        matches!(report, StatusEvent::BatchRejected {
+            author,
+            reason: RejectReason::ClonedIdentity { .. },
+        } if *author == me)
+    });
+    assert!(
+        peer_noticed || sim.nodes[local].paused == Some(PauseReason::ClonedIdentity),
+        "a reused sequence went unnoticed"
+    );
+
+    let mut sim = sim::Sim::strict(1, nodes());
+    assert!(sim.drain());
+    write_and_scan(&mut sim, local, "a.txt", 1);
+    assert!(sim.drain());
+    sim.restart_from_last_send(local);
+    write_and_scan(&mut sim, local, "b.txt", 2);
+    assert!(sim.drain());
+    let broken = check::converged(&sim);
+    assert!(broken.is_empty(), "{broken:#?}");
 }

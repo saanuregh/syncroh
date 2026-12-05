@@ -5,18 +5,30 @@
 //! The sans-IO planner for one folder: events in, commands out. It reads no clock, disk or
 //! network; the caller passes the time and executes the commands.
 //!
-//! Disk steps run one at a time per path. While a step is in flight, later remote records for
-//! that path wait and are merged after [`Event::Applied`], against the record the step
-//! committed. The index changes only when a step completes, so for a present path it describes
-//! the disk; the only other beliefs about the disk are this device's refused changes (`unsent`)
-//! and deletes the guard holds. After [`Event::ApplyFailed`] the path is rescanned: if the disk
-//! changed, the scan records the local change and the waiting records merge against it, so a
-//! concurrent edit becomes a conflict (decision 36); if not, the path is reported and parked
-//! until a new event for it.
+//! Disk steps run one at a time per path, and never below a path whose step is in flight.
+//! While a step is in flight, later remote records for that path wait and are merged after
+//! [`Event::Applied`], against the record the step committed. The index changes only when a
+//! step completes, so for a present path it describes the disk; the only other beliefs about
+//! the disk are this device's refused changes (`unsent`), deletes the guard holds, and the
+//! directories that hold present entries. After [`Event::ApplyFailed`] the path is rescanned:
+//! if the disk changed, the scan records the local change and the waiting records merge
+//! against it, so a concurrent edit becomes a conflict (decision 36); if not, the path is
+//! reported and parked, and retried on the next full scan, when a step above or below it
+//! completes, or when a new record for it arrives.
+//!
+//! A device that merges concurrent records with different payloads publishes the result as its
+//! own signed record (decision 64), with the merged version plus its own bump, so every device
+//! ends on that record whatever order the inputs arrived in. Records with the same payload, as
+//! two resolutions of one conflict are, merge without a further resolution.
 
+mod admit;
 mod apply;
 mod local;
+mod names;
+mod publish;
 mod receive;
+mod retry;
+mod tree;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +38,7 @@ use std::time::Duration;
 use crate::crypto::{Fingerprint, SigningKey};
 use crate::guard::{DeleteGuard, GuardSettings};
 use crate::ignore::reevaluate;
-use crate::index::{FileRecord, IndexEntry, LocalState};
+use crate::index::{DeviceShort, FileRecord, IndexEntry, LocalState};
 use crate::paths::{NfcPath, Target};
 use crate::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
 use crate::spec::EffectiveSpec;
@@ -57,7 +69,7 @@ enum Phase {
     AwaitingScan {
         resync: bool,
     },
-    /// After an index reset, until [`Event::PullDone`]; scans are dropped.
+    /// After an index reset, until a pull that some peer answered; scans are dropped.
     Pulling,
     Running,
     Stopped,
@@ -76,16 +88,50 @@ pub struct Planner {
     /// This device's changes the policy refused: what is on disk instead of the index record.
     unsent: BTreeMap<NfcPath, FileRecord>,
     next_seq: u64,
-    progress: BTreeMap<Fingerprint, AuthorProgress>,
+    /// Per author, the next sequence expected in each of its epochs.
+    progress: BTreeMap<Fingerprint, BTreeMap<u64, u64>>,
     guard: DeleteGuard,
     held: BTreeMap<NfcPath, Held>,
     ops: BTreeMap<NfcPath, Op>,
     /// Remote records waiting for the step in flight at their path.
     waiting: BTreeMap<NfcPath, Vec<FileRecord>>,
-    /// Steps that would remove a directory that still has live entries below it.
+    /// Steps that wait for the tree around them: a step in flight above them, or a directory
+    /// that still has live entries below it.
     blocked: BTreeMap<NfcPath, Step>,
     failed: BTreeMap<NfcPath, Failed>,
+    /// Paths reported as stuck, so a retry that fails again is not reported twice.
+    stuck: BTreeSet<NfcPath>,
+    /// Paths the first scan after an index reset could not hash; each keeps the resync rules
+    /// (decision 62) until a scan hashes it.
+    resync_paths: BTreeSet<NfcPath>,
+    /// Every content seen per path while resyncing, so a local copy of an older version goes
+    /// to trash instead of becoming a conflict copy (decision 62).
+    known_contents: BTreeMap<NfcPath, BTreeSet<[u8; 32]>>,
+    /// Merged records committed during the current event, published as resolutions before
+    /// waiting records merge and when the event's work is done.
+    resolutions: Vec<IndexEntry>,
+    /// The last [`ISSUED_LIMIT`] records this device signed in the current epoch, by
+    /// sequence, to tell its own batches from a clone's.
+    issued: BTreeMap<u64, FileRecord>,
+    /// The folder's members, from the spec.
+    members: BTreeSet<Fingerprint>,
+    /// Digests of the last records received per author and epoch, to notice two devices
+    /// signing different records under one identity.
+    received: BTreeMap<(Fingerprint, u64), BTreeMap<u64, [u8; 48]>>,
+    /// Authors two devices sign as; their batches are refused until the spec changes.
+    cloned_authors: BTreeSet<Fingerprint>,
+    /// Another device signs as this one; the folder stays stopped, across restarts too.
+    cloned_identity: bool,
+    /// Pulls that some peer answered, counted to let tree conflicts wait for one.
+    pulls_completed: u64,
+    /// Paths a scan found below a step in flight, rescanned once nothing above them is busy.
+    deferred_scans: BTreeSet<NfcPath>,
+    /// Paths with a tree conflict, and `pulls_completed` when it was first seen.
+    tree_conflicts: BTreeMap<NfcPath, u64>,
 }
+
+/// How many of its own signed records a planner keeps to recognise a clone.
+pub const ISSUED_LIMIT: usize = 4096;
 
 impl Planner {
     /// A planner for a folder with an empty index, waiting for its first full scan.
@@ -96,6 +142,7 @@ impl Planner {
     ) -> Result<Planner, PolicyError> {
         let authorizer = Authorizer::new(spec)?;
         let me = key.public().fingerprint();
+        let config_folder = config.folder.clone();
         Ok(Planner {
             guard: DeleteGuard::new(config.guard),
             config,
@@ -113,6 +160,18 @@ impl Planner {
             waiting: BTreeMap::new(),
             blocked: BTreeMap::new(),
             failed: BTreeMap::new(),
+            stuck: BTreeSet::new(),
+            resync_paths: BTreeSet::new(),
+            known_contents: BTreeMap::new(),
+            resolutions: Vec::new(),
+            issued: BTreeMap::new(),
+            members: folder_members(spec, &config_folder),
+            received: BTreeMap::new(),
+            cloned_authors: BTreeSet::new(),
+            cloned_identity: false,
+            pulls_completed: 0,
+            deferred_scans: BTreeSet::new(),
+            tree_conflicts: BTreeMap::new(),
         })
     }
 
@@ -127,11 +186,13 @@ impl Planner {
         config.epoch = state.epoch;
         let mut planner = Planner::new(config, key, spec)?;
         planner.next_seq = state.next_seq;
-        planner.progress = state
-            .progress
-            .into_iter()
-            .map(|author| (author.author, author.progress))
-            .collect();
+        for author in state.progress {
+            planner
+                .progress
+                .entry(author.author)
+                .or_default()
+                .insert(author.progress.epoch, author.progress.next_seq);
+        }
         for entry in state.entries {
             planner.index.insert(entry.record.path.clone(), entry);
         }
@@ -145,7 +206,19 @@ impl Planner {
                 .or_default()
                 .push(record);
         }
-        let commands = if state.resyncing {
+        for record in state.issued {
+            planner.issued.insert(record.sequence, record);
+        }
+        planner.cloned_authors = state
+            .cloned_authors
+            .into_iter()
+            .map(|cloned| cloned.author)
+            .collect();
+        let commands = if state.cloned_identity {
+            planner.phase = Phase::Stopped;
+            planner.cloned_identity = true;
+            vec![Command::PauseFolder(PauseReason::ClonedIdentity)]
+        } else if state.resyncing {
             planner.phase = Phase::Pulling;
             vec![Command::RequestBatches(planner.batch_request())]
         } else {
@@ -174,28 +247,45 @@ impl Planner {
             progress: self
                 .progress
                 .iter()
-                .map(|(&author, &progress)| AuthorState { author, progress })
+                .flat_map(|(&author, epochs)| {
+                    epochs.iter().map(move |(&epoch, &next_seq)| AuthorState {
+                        author,
+                        progress: AuthorProgress { epoch, next_seq },
+                    })
+                })
                 .collect(),
             entries: self.index.values().cloned().collect(),
             unsent: self.unsent.values().cloned().collect(),
             pending,
-            resyncing: matches!(
-                self.phase,
-                Phase::Pulling | Phase::AwaitingScan { resync: true }
-            ),
+            resyncing: self.resyncing(),
+            issued: self.issued.values().cloned().collect(),
+            cloned_identity: self.cloned_identity,
+            cloned_authors: self
+                .cloned_authors
+                .iter()
+                .map(|&author| ClonedAuthor { author })
+                .collect(),
         }
     }
 
+    /// An index reset is still pulling, waiting for its first scan, or has unhashed paths.
+    fn resyncing(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Pulling | Phase::AwaitingScan { resync: true }
+        ) || !self.resync_paths.is_empty()
+    }
+
+    /// Handles one event and returns the commands to execute. Before executing a
+    /// [`Command::SendBatch`] the driver must durably store [`Planner::state`], taken after
+    /// this call; see there.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Command> {
         let mut out = Vec::new();
         if self.phase == Phase::Stopped {
             return out;
         }
         match event {
-            Event::MarkerMissing => {
-                self.phase = Phase::Stopped;
-                out.push(Command::PauseFolder(PauseReason::MarkerMissing));
-            }
+            Event::MarkerMissing => self.stop(PauseReason::MarkerMissing, &mut out),
             Event::SpecChanged(spec) => self.set_spec(&spec, &mut out),
             Event::IgnoreChanged(matcher) => self.ignore_changed(matcher, &mut out),
             Event::Scanned(scan) => self.on_scan(now, scan, &mut out),
@@ -205,24 +295,57 @@ impl Planner {
             Event::ApplyFailed { path } => self.on_apply_failed(path, &mut out),
             Event::GuardConfirmed => self.on_guard_confirmed(now, &mut out),
             Event::IndexReset { epoch } => self.reset(epoch, &mut out),
-            Event::PullDone => {
-                if self.phase == Phase::Pulling {
-                    self.phase = Phase::AwaitingScan { resync: true };
-                    out.push(Command::Rescan(ScanScope::Full));
-                }
-            }
+            Event::PullDone { answered } => self.pull_done(answered, &mut out),
         }
+        // Resolutions are published before waiting records merge, so those merge against the
+        // published record rather than the unsigned one it replaces.
+        self.publish_resolutions(now, &mut out);
         if self.phase == Phase::Running {
             self.retry_waiting(now, &mut out);
+            self.publish_resolutions(now, &mut out);
         }
         out
     }
 
+    fn stop(&mut self, reason: PauseReason, out: &mut Vec<Command>) {
+        self.phase = Phase::Stopped;
+        self.cloned_identity |= reason == PauseReason::ClonedIdentity;
+        out.push(Command::PauseFolder(reason));
+    }
+
+    /// Leaves the pull once a peer answered, or at once for the folder's only member.
+    fn pull_done(&mut self, answered: usize, out: &mut Vec<Command>) {
+        if answered > 0 {
+            self.pulls_completed += 1;
+        }
+        let alone = self.members.iter().all(|member| *member == self.me);
+        if self.phase == Phase::Pulling && (answered > 0 || alone) {
+            self.phase = Phase::AwaitingScan { resync: true };
+            out.push(Command::Rescan(ScanScope::Full));
+        }
+    }
+
     /// What this device holds, to ask peers for the rest when a connection opens.
+    /// It lists this device's own current epoch too, so peers do not send its batches back.
     pub fn batch_request(&self) -> BatchRequest {
+        let mut progress = self.progress.clone();
+        progress
+            .entry(self.me)
+            .or_default()
+            .insert(self.config.epoch, self.next_seq);
+        let seen = progress
+            .into_iter()
+            .map(|(author, epochs)| {
+                let epochs = epochs
+                    .into_iter()
+                    .map(|(epoch, next_seq)| AuthorProgress { epoch, next_seq })
+                    .collect();
+                (author, epochs)
+            })
+            .collect();
         BatchRequest {
             folder: self.config.folder.clone(),
-            seen: self.progress.clone(),
+            seen,
         }
     }
 
@@ -230,8 +353,12 @@ impl Planner {
         self.index.get(path)
     }
 
+    /// Refused changes the new policy allows are dropped from `unsent` and rescanned, so the
+    /// scan compares the disk with the index again and sends them.
     fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
         self.devices = spec.devices.keys().copied().collect();
+        self.members = folder_members(spec, &self.config.folder);
+        self.cloned_authors.clear();
         self.authorizer = match Authorizer::new(spec) {
             Ok(authorizer) => Some(authorizer),
             Err(error) => {
@@ -241,6 +368,18 @@ impl Planner {
                 None
             }
         };
+        let granted: Vec<NfcPath> = self
+            .unsent
+            .iter()
+            .filter(|(path, record)| self.allowed(&self.me, path, record.deleted))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &granted {
+            self.unsent.remove(path);
+        }
+        if self.phase == Phase::Running && !granted.is_empty() {
+            out.push(Command::Rescan(ScanScope::Paths(granted)));
+        }
     }
 
     /// A newly ignored path keeps its record; an un-ignored one is rescanned, so a missing file
@@ -272,8 +411,25 @@ impl Planner {
         self.waiting.clear();
         self.blocked.clear();
         self.failed.clear();
+        self.stuck.clear();
+        self.resync_paths.clear();
+        self.known_contents.clear();
+        self.resolutions.clear();
+        self.issued.clear();
+        self.received.clear();
+        self.tree_conflicts.clear();
+        self.deferred_scans.clear();
         self.phase = Phase::Pulling;
         out.push(Command::RequestBatches(self.batch_request()));
+    }
+
+    /// Whether the device that wrote `record`'s content may still write (or, for a tombstone,
+    /// delete) its path. A device no longer in the spec may not (decision 50).
+    fn content_author_allowed(&self, record: &FileRecord) -> bool {
+        self.devices
+            .iter()
+            .find(|device| DeviceShort::of(device) == record.modified_by)
+            .is_some_and(|author| self.allowed(author, &record.path, record.deleted))
     }
 
     fn allowed(&self, author: &Fingerprint, path: &NfcPath, deleted: bool) -> bool {
@@ -309,6 +465,11 @@ impl Planner {
         self.index.insert(entry.record.path.clone(), entry);
     }
 
+    /// The record the index holds for `path`, whatever its local state.
+    fn synced_record(&self, path: &NfcPath) -> Option<&FileRecord> {
+        self.index.get(path).map(|entry| &entry.record)
+    }
+
     /// The live version believed to be on disk: a refused local change, else the index
     /// record of a present path. A delete the guard holds is already gone from disk.
     fn on_disk_record(&self, path: &NfcPath) -> Option<&FileRecord> {
@@ -328,9 +489,23 @@ impl Planner {
         (!record.deleted).then_some(record)
     }
 
+    /// The believed disk state; a path with no live record but present entries below it is a
+    /// directory, whatever its own record says.
     fn disk_state(&self, path: &NfcPath) -> DiskState {
-        self.on_disk_record(path)
-            .map_or(DiskState::Absent, DiskState::of_record)
+        match self.on_disk_record(path) {
+            Some(record) => DiskState::of_record(record),
+            None if self.has_present_children(path) => DiskState::Dir,
+            None => DiskState::Absent,
+        }
+    }
+
+    /// Whether anything is on disk below `path`, synced or refused: the planner's belief about
+    /// the disk. [`Planner::below`] splits the same entries into synced and refused, because a
+    /// step treats them differently, and the tree-conflict check asks instead what the
+    /// records want below a path, including records that could not land yet.
+    fn has_present_children(&self, path: &NfcPath) -> bool {
+        apply::children(&self.index, path).any(|child| self.on_disk(child))
+            || apply::children(&self.unsent, path).any(|child| !self.unsent[child].deleted)
     }
 
     fn on_disk(&self, path: &NfcPath) -> bool {
@@ -345,4 +520,11 @@ impl Planner {
     fn mtime_differs(&self, a: i64, b: i64) -> bool {
         a.abs_diff(b) > self.config.mtime_tolerance_ns.unsigned_abs()
     }
+}
+
+fn folder_members(spec: &EffectiveSpec, folder: &str) -> BTreeSet<Fingerprint> {
+    spec.folders
+        .get(folder)
+        .map(|folder| folder.members.clone())
+        .unwrap_or_default()
 }

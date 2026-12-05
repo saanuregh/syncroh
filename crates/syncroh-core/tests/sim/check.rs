@@ -10,23 +10,52 @@ use crate::sim::Sim;
 use syncroh_core::index::{LocalState, VectorOrder};
 
 /// After draining: every node holds the same record for every path, nothing is left pending,
-/// and each disk matches its index for live paths.
+/// and each disk matches its index for live paths. A record waiting for content no folder
+/// holds can never land; it must be content a user destroyed, and it stands in for the index
+/// record of a node that has none, so every node still agrees on the path.
 pub fn converged(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     let states: Vec<PlannerState> = sim.nodes.iter().map(|node| node.planner.state()).collect();
+    let unavailable = |record: &FileRecord| {
+        !record.deleted
+            && record.kind == Kind::File
+            && record
+                .content
+                .is_some_and(|content| !sim.nodes.iter().any(|node| node.fs.holds(&content)))
+    };
+    let user_destroyed = |record: &FileRecord| {
+        record.content.is_some_and(|content| {
+            sim.nodes
+                .iter()
+                .any(|node| node.fs.user_lost.contains(&content))
+        })
+    };
     let mut paths = BTreeSet::new();
     for state in &states {
         paths.extend(state.entries.iter().map(|entry| entry.record.path.clone()));
+        paths.extend(
+            state
+                .pending
+                .iter()
+                .filter(|record| unavailable(record))
+                .map(|record| record.path.clone()),
+        );
     }
     for path in &paths {
         let records: Vec<Option<&FileRecord>> = states
             .iter()
             .map(|state| {
-                state
+                let indexed = state
                     .entries
                     .iter()
                     .find(|entry| &entry.record.path == path)
-                    .map(|entry| &entry.record)
+                    .map(|entry| &entry.record);
+                indexed.or_else(|| {
+                    state
+                        .pending
+                        .iter()
+                        .find(|record| &record.path == path && unavailable(record))
+                })
             })
             .collect();
         if records.iter().any(|record| *record != records[0]) {
@@ -40,12 +69,17 @@ pub fn converged(sim: &Sim) -> Vec<String> {
         }
     }
     for (node, state) in sim.nodes.iter().zip(&states) {
-        if !state.pending.is_empty() {
-            let pending: Vec<String> = state.pending.iter().map(|r| describe(Some(r))).collect();
+        let pending: Vec<&FileRecord> = state
+            .pending
+            .iter()
+            .filter(|record| !(unavailable(record) && user_destroyed(record)))
+            .collect();
+        if !pending.is_empty() {
+            let pending: Vec<String> = pending.iter().map(|r| describe(Some(r))).collect();
             broken.push(format!("{}: records still pending: {pending:?}", node.name));
         }
-        if node.paused {
-            broken.push(format!("{}: folder still paused", node.name));
+        if let Some(reason) = node.paused {
+            broken.push(format!("{}: folder still paused: {reason:?}", node.name));
         }
         broken.extend(disk_matches_index(node.name, &node.fs, state));
     }
@@ -93,13 +127,7 @@ fn disk_matches_index(name: &str, fs: &crate::fs::FakeFs, state: &PlannerState) 
         let live = state.entries.iter().any(|entry| {
             entry.record.path == path && !entry.record.deleted && entry.local == LocalState::Present
         });
-        // A directory marked a case clash while it holds a present file
-        // (`bugs_disk::case_clash_marks_an_existing_parent_invalid`).
-        let clashing_parent = matches!(node, Node::Dir { .. })
-            && state.entries.iter().any(|entry| {
-                entry.record.path == path && matches!(entry.local, LocalState::Invalid(_))
-            });
-        if !live && !clashing_parent && !unsent.contains(&path) {
+        if !live && !unsent.contains(&path) {
             broken.push(format!(
                 "{name}: {path} on disk ({node:?}) has no live record"
             ));
@@ -113,6 +141,10 @@ fn disk_matches_index(name: &str, fs: &crate::fs::FakeFs, state: &PlannerState) 
 /// deleted). The content vector, not the full one, since a metadata-only change loses to a
 /// concurrent delete by design (decision 53).
 ///
+/// Content a user destroyed is exempt only when every folder that ever held it lost it to
+/// its own user, and no trash holds it: then no device could have kept it. Content in a trash
+/// counts as lost unless a later record supersedes it.
+///
 /// Weak spot: once a later edit includes a conflict's merged vector, a loser that was
 /// dropped instead of copied counts as replaced.
 pub fn no_content_lost(sim: &Sim) -> Vec<String> {
@@ -125,6 +157,23 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
             continue;
         };
         let in_a_folder = sim.nodes.iter().any(|node| node.fs.holds(&content));
+        let mut holders = sim
+            .nodes
+            .iter()
+            .filter(|node| node.fs.ever_held.contains(&content))
+            .peekable();
+        let in_trash = sim.nodes.iter().any(|node| {
+            node.fs
+                .trash
+                .iter()
+                .any(|(_, old)| matches!(old, Node::File { content: c, .. } if *c == content))
+        });
+        let user_destroyed = holders.peek().is_some()
+            && holders.all(|node| node.fs.user_lost.contains(&content))
+            && !in_trash;
+        if user_destroyed {
+            continue;
+        }
         let superseded = sim.published.iter().any(|later| {
             later.path == record.path
                 && record.content_version.compare(&later.version) == VectorOrder::Lesser
@@ -139,8 +188,7 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     broken
 }
 
-/// Steps storage should never be given, such as a replace before its blocks arrived. A
-/// conflict copy whose name is taken is `bugs_disk::conflict_copy_planned_twice`, left out here.
+/// Steps storage should never be given, such as a replace before its blocks arrived.
 pub fn storage_misuse(sim: &Sim) -> Vec<String> {
     sim.nodes
         .iter()
@@ -148,7 +196,6 @@ pub fn storage_misuse(sim: &Sim) -> Vec<String> {
             node.fs
                 .anomalies
                 .iter()
-                .filter(|anomaly| !anomaly.ends_with("already exists"))
                 .map(move |anomaly| format!("{}: {anomaly}", node.name))
         })
         .collect()

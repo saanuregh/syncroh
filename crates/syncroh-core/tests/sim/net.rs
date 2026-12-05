@@ -26,6 +26,8 @@ pub(crate) struct Pull {
     pub(crate) node: usize,
     pub(crate) incarnation: u32,
     pub(crate) outstanding: usize,
+    /// Peers whose answer arrived.
+    pub(crate) answered: usize,
 }
 
 impl Sim {
@@ -111,6 +113,7 @@ impl Sim {
                 node,
                 incarnation: self.nodes[node].incarnation,
                 outstanding: peers.len(),
+                answered: 0,
             },
         );
         for to in peers {
@@ -139,7 +142,9 @@ impl Sim {
             self.queue.push(Work::Event {
                 node: pull.node,
                 incarnation: pull.incarnation,
-                event: Event::PullDone,
+                event: Event::PullDone {
+                    answered: pull.answered,
+                },
             });
         }
     }
@@ -184,6 +189,9 @@ impl Sim {
                 self.finish_part(Some(pull), 1);
             }
             Message::Batches { batches, pull } => {
+                if let Some(pull) = pull.and_then(|id| self.pulls.get_mut(&id)) {
+                    pull.answered += 1;
+                }
                 // A node serves only what it accepted, as it serves from its index.
                 for batch in batches {
                     if !self.handle(to, Event::RemoteBatch(batch.clone())) {
@@ -195,20 +203,11 @@ impl Sim {
         }
     }
 
-    /// Serves content from a reachable peer's folder, or, while `stale_content_fetchable`,
-    /// from versions it trashed or a user overwrote.
+    /// Serves content from a reachable peer's folder.
     pub(crate) fn fetch(&mut self, node: usize, request: BlockRequest) {
         let content = request.content;
-        let serves = |fs: &crate::fs::FakeFs| {
-            fs.holds(&content)
-                || (self.stale_content_fetchable
-                    && (fs.user_lost.contains(&content)
-                        || fs.trash.iter().any(|(_, old)| {
-                            matches!(old, crate::fs::Node::File { content: c, .. } if *c == content)
-                        })))
-        };
         let source = (0..self.nodes.len())
-            .find(|&peer| self.connected(node, peer) && serves(&self.nodes[peer].fs));
+            .find(|&peer| self.connected(node, peer) && self.nodes[peer].fs.holds(&content));
         if source.is_some() {
             self.nodes[node].fs.tmp.insert(request.content);
             self.queue_event(
@@ -238,18 +237,19 @@ fn keep(store: &mut Vec<SignedBatch>, batch: &SignedBatch) {
     }
 }
 
-/// The batches a peer lacks, per author from its progress on, in author order and sequence
-/// order within an epoch, as task 11 serves them.
+/// The batches a peer lacks, per author and epoch from its progress on, in author order and
+/// sequence order within an epoch, as task 11 serves them.
 fn answer(store: &[SignedBatch], request: &BatchRequest) -> Vec<SignedBatch> {
     let mut batches: Vec<SignedBatch> = store
         .iter()
         .filter(|batch| batch.folder == request.folder)
-        .filter(|batch| match request.seen.get(&batch.author) {
-            None => true,
-            Some(seen) => {
-                let end = batch.first_seq + batch.records.len() as u64;
-                batch.epoch > seen.epoch || (batch.epoch == seen.epoch && end > seen.next_seq)
-            }
+        .filter(|batch| {
+            let seen = request
+                .seen
+                .get(&batch.author)
+                .and_then(|epochs| epochs.iter().find(|seen| seen.epoch == batch.epoch));
+            let end = batch.first_seq + batch.records.len() as u64;
+            seen.is_none_or(|seen| end > seen.next_seq)
         })
         .cloned()
         .collect();

@@ -25,8 +25,9 @@ pub enum Resolution {
     KeepLocal,
     /// The remote record includes the local change.
     TakeRemote,
-    /// Concurrent changes resolved without a copy. Both sides compute the same record, with the
-    /// merged version vectors, so they converge.
+    /// Concurrent changes resolved without a copy, with the merged version vectors. Two records
+    /// merge to the same result on both sides, but with three or more the result can depend on
+    /// the order they arrive in, so the planner publishes a resolution (decision 64).
     Merged(FileRecord),
     /// Both sides changed content. `winner` keeps the path; the loser's content is kept under
     /// `copy_name`, which every device computes the same way.
@@ -37,8 +38,25 @@ pub enum Resolution {
     },
 }
 
-/// Resolves two records for the same path. The result does not depend on which side is local,
-/// and merging several concurrent records gives the same record in any order.
+impl Resolution {
+    /// The record a device holds after merging `remote` this way, or `None` when it keeps its
+    /// own.
+    pub fn record(self, remote: FileRecord) -> Option<FileRecord> {
+        match self {
+            Resolution::InSync | Resolution::KeepLocal => None,
+            Resolution::TakeRemote => Some(remote),
+            Resolution::Merged(record) | Resolution::Conflict { winner: record, .. } => {
+                Some(record)
+            }
+        }
+    }
+}
+
+/// Resolves two records for the same path. The result does not depend on which side is local.
+/// Merging several concurrent records can give different records in different orders; the
+/// planner settles that by publishing the result (decision 64). Records with the same payload
+/// ([`same_payload`]) merge in any order to the same record, so concurrent resolutions of one
+/// conflict converge without another one.
 ///
 /// A record has two parts with their own vectors: the content part (kind, deletion, bytes,
 /// size, mtime, `modified_by`) under `content_version`, and the exec bit under `mode_version`.
@@ -53,6 +71,18 @@ pub fn resolve(local: &FileRecord, remote: &FileRecord, mtime_tolerance_ns: i64)
         // Equal vectors with different records only happen when a device ID was reused; merge
         // them like concurrent ones so both sides still converge.
         VectorOrder::Equal | VectorOrder::Concurrent => {}
+    }
+    let version = local.version.merge(&remote.version);
+    if same_payload(local, remote) {
+        // Only the vectors differ, as for two resolutions of one conflict, so the result is
+        // the same in any order.
+        return Resolution::Merged(FileRecord {
+            content_version: local.content_version.merge(&remote.content_version),
+            mode_version: local.mode_version.merge(&remote.mode_version),
+            version,
+            sequence: 0,
+            ..local.clone()
+        });
     }
 
     let (content_side, other) = match local.content_version.compare(&remote.content_version) {
@@ -71,8 +101,10 @@ pub fn resolve(local: &FileRecord, remote: &FileRecord, mtime_tolerance_ns: i64)
         Side::Remote => remote,
     };
 
+    // A merged record was signed by nobody, so it carries no author sequence.
     let mut merged = content_winner.clone();
-    merged.version = local.version.merge(&remote.version);
+    merged.sequence = 0;
+    merged.version = version;
     merged.content_version = local.content_version.merge(&remote.content_version);
     merged.mode_version = local.mode_version.merge(&remote.mode_version);
     merged.exec = match local.mode_version.compare(&remote.mode_version) {
@@ -96,6 +128,20 @@ pub fn resolve(local: &FileRecord, remote: &FileRecord, mtime_tolerance_ns: i64)
         }
         _ => Resolution::Merged(merged),
     }
+}
+
+/// Whether two records describe the same entry: the content part (with its author) and the exec
+/// bit, ignoring versions and sequence.
+pub fn same_payload(a: &FileRecord, b: &FileRecord) -> bool {
+    a.path == b.path
+        && a.modified_by == b.modified_by
+        && a.kind == b.kind
+        && a.deleted == b.deleted
+        && a.size == b.size
+        && a.mtime_ns == b.mtime_ns
+        && a.exec == b.exec
+        && a.symlink_target == b.symlink_target
+        && a.content == b.content
 }
 
 fn same_ignoring_sequence(a: &FileRecord, b: &FileRecord) -> bool {

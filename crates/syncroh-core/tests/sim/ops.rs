@@ -64,6 +64,8 @@ pub enum Op {
     Heal,
     Restart {
         node: usize,
+        /// From the state stored before the node's last send instead of the latest.
+        from_last_send: bool,
     },
     ResetIndex {
         node: usize,
@@ -74,17 +76,19 @@ pub enum Op {
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
-/// Windows-like (case-insensitive, Windows names, coarse mtimes), `nas` receive-only.
-///
-/// Directory mtimes are hidden until the planner stops comparing them: with them on, every
-/// directory is re-published forever (`bugs_disk::directory_mtime_is_republished_forever`).
+/// Windows-like (case-insensitive, Windows names, coarse mtimes), `nas` receive-only. Every
+/// scanner reports directory mtimes.
 pub fn setups() -> Vec<NodeSetup> {
+    let plain = FsMode {
+        dir_mtimes: true,
+        ..FsMode::default()
+    };
     let device = |seed| Arc::new(key(seed, "device"));
     vec![
         NodeSetup {
             name: "local",
             key: World::new().local,
-            mode: FsMode::default(),
+            mode: plain,
         },
         NodeSetup {
             name: "peer",
@@ -94,7 +98,7 @@ pub fn setups() -> Vec<NodeSetup> {
                 nfd: true,
                 coarse_mtime: true,
                 windows_names: false,
-                dir_mtimes: false,
+                dir_mtimes: true,
             },
         },
         NodeSetup {
@@ -105,13 +109,13 @@ pub fn setups() -> Vec<NodeSetup> {
                 nfd: false,
                 coarse_mtime: true,
                 windows_names: true,
-                dir_mtimes: false,
+                dir_mtimes: true,
             },
         },
         NodeSetup {
             name: "nas",
             key: device(4),
-            mode: FsMode::default(),
+            mode: plain,
         },
     ]
 }
@@ -128,44 +132,28 @@ fn writer() -> impl Strategy<Value = usize> {
     prop_oneof![6 => 0..3usize, 1 => Just(3usize)]
 }
 
-/// A device and a name to edit, avoiding two triggers of known bugs that would hide the rest:
-/// - the receive-only `nas` writes only top-level names: its unsent file below `d` parks the
-///   cluster's file `d` (`bugs_disk::unsent_child_blocks_cluster_file_forever`);
-/// - nobody writes a file named `d` (deleting the directory `d` is fine): a file and a
-///   directory `d` meet in steps that a concurrent record drops
-///   (`bugs_merge::concurrent_record_drops_held_delete`) or that park their children
-///   (`bugs_disk::child_of_file_turned_directory_stays_parked`).
-fn user_edit(writes: bool) -> impl Strategy<Value = (usize, usize)> {
-    (writer(), 0..NAMES.len()).prop_map(move |(node, name)| {
-        let nested_on_nas = node == 3 && NAMES[name].contains('/');
-        let file_d = writes && NAMES[name] == "d";
-        if nested_on_nas || file_d {
-            (node, 0)
-        } else {
-            (node, name)
-        }
-    })
+/// A device and a name to edit.
+fn user_edit() -> impl Strategy<Value = (usize, usize)> {
+    (writer(), 0..NAMES.len())
 }
 
 pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
     let nodes = 0..4usize;
     prop_oneof![
-        // Few enough contents that identical edits happen, many enough that a step failing
-        // because the user saved the waiting record's bytes stays rare (that hits
-        // `bugs_merge::restart_mid_step_commits_unmerged_record`).
-        10 => (user_edit(true), 1..40u16)
+        // Few enough contents that identical edits happen.
+        10 => (user_edit(), 1..40u16)
             .prop_map(|((node, name), content)| Op::Write { node, name, content }),
-        3 => user_edit(false).prop_map(|(node, name)| Op::Delete { node, name }),
-        2 => (user_edit(true), user_edit(true))
+        3 => user_edit().prop_map(|(node, name)| Op::Delete { node, name }),
+        2 => (user_edit(), user_edit())
             .prop_map(|((node, from), (_, to))| Op::Rename { node, from, to }),
-        2 => user_edit(true).prop_map(|(node, name)| Op::Chmod { node, name }),
+        2 => user_edit().prop_map(|(node, name)| Op::Chmod { node, name }),
         1 => nodes.clone().prop_map(|node| Op::Rescan { node }),
         2 => (nodes.clone(), nodes.clone()).prop_map(|(a, b)| Op::Cut { a, b }),
         1 => nodes.clone().prop_map(|node| Op::Isolate { node }),
         2 => Just(Op::Heal),
         // Proptest refuses zero weights, so a disabled kind becomes a rescan.
-        2 => nodes.clone().prop_map(move |node| if mix.restarts {
-            Op::Restart { node }
+        2 => (nodes.clone(), any::<bool>()).prop_map(move |(node, from_last_send)| if mix.restarts {
+            Op::Restart { node, from_last_send }
         } else {
             Op::Rescan { node }
         }),
@@ -236,19 +224,13 @@ pub fn apply(sim: &mut Sim, op: &Op) {
             watch(sim, node, gone);
         }
         Op::Rename { node, from, to } => {
-            let fs = &mut sim.nodes[node].fs;
-            let Some(crate::fs::Node::File { content, size, .. }) = fs.file(NAMES[from]).cloned()
-            else {
-                return;
-            };
-            if fs.file(NAMES[to]).is_some() {
-                return;
+            let moved = sim.nodes[node]
+                .fs
+                .user_rename(NAMES[from], NAMES[to], now_ns);
+            if let Some((gone, written)) = moved {
+                watch(sim, node, Some(gone));
+                watch(sim, node, Some(written));
             }
-            let gone = fs.user_delete(NAMES[from], now_ns);
-            fs.user_lost.retain(|lost| *lost != content);
-            let written = fs.user_write(NAMES[to], content, size, now_ns);
-            watch(sim, node, gone);
-            watch(sim, node, written);
         }
         Op::Chmod { node, name } => {
             let changed = sim.nodes[node].fs.user_chmod(NAMES[name]);
@@ -258,10 +240,13 @@ pub fn apply(sim: &mut Sim, op: &Op) {
         Op::Cut { a, b } => sim.cut(a, b),
         Op::Isolate { node } => sim.isolate(node),
         Op::Heal => sim.heal(),
-        // Only between steps: a restart with a step in flight trips
-        // `bugs_merge::restart_mid_step_commits_unmerged_record`.
-        Op::Restart { node } => {
-            if sim.nodes[node].planner.state().pending.is_empty() {
+        Op::Restart {
+            node,
+            from_last_send,
+        } => {
+            if from_last_send {
+                sim.restart_from_last_send(node);
+            } else {
                 sim.restart(node);
             }
         }
