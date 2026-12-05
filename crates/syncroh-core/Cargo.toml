@@ -20,3 +20,6 @@ toml.workspace = true
 unicode-normalization.workspace = true
 cedar-policy.workspace = true
 miette.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
