@@ -100,6 +100,13 @@ impl Device {
         fs::write(self.config_path(), text).unwrap();
     }
 
+    /// Appends `text` to `syncroh.toml`.
+    pub fn append_config(&self, text: &str) {
+        let mut config = fs::read_to_string(self.config_path()).unwrap();
+        config += text;
+        fs::write(self.config_path(), config).unwrap();
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(binary());
         command
@@ -110,6 +117,12 @@ impl Device {
             .arg("--socket")
             .arg(self.socket())
             .args(args)
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("home/config"))
+            .env("XDG_DATA_HOME", self.path("home/data"))
+            .env("XDG_STATE_HOME", self.path("home/state"))
+            .env("XDG_CACHE_HOME", self.path("home/cache"))
+            .env("XDG_RUNTIME_DIR", self.path("home/run"))
             .env_remove("JOURNAL_STREAM")
             .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null());

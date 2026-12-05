@@ -12,6 +12,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       crane,
       rust-overlay,
@@ -68,6 +69,25 @@
           default = s.syncroh;
         }
       );
+
+      nixosModules = {
+        syncroh =
+          { lib, pkgs, ... }:
+          {
+            imports = [ ./nix/module.nix ];
+            services.syncroh.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+          };
+        default = self.nixosModules.syncroh;
+      };
+
+      checks = forAllSystems (pkgs: {
+        syncroh-two-nodes = import ./nix/vm-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.syncroh;
+        };
+      });
 
       devShells = forAllSystems (
         pkgs:
