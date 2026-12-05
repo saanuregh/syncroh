@@ -14,3 +14,7 @@ aws-lc-rs.workspace = true
 bip39.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+postcard = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+unicode-normalization.workspace = true

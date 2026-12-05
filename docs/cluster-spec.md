@@ -1,0 +1,117 @@
+# Cluster spec reference
+
+The cluster spec describes who is in a syncroh cluster and what they share. It is a directory
+holding one `cluster.toml` and any number of `*.cedar` policy files. Other files, such as a
+`README` or `.git`, are ignored. Each device's own settings live in `syncroh.toml` instead.
+
+- `syncroh cluster export <dir>` writes the current spec, including `base`.
+- `syncroh cluster diff <dir>` shows what would change.
+- `syncroh cluster apply <dir>` signs the spec and appends it to the membership log. Only an
+  admin device can do this.
+- `syncroh config check` validates the directory offline, for example in CI.
+
+The files hold no secrets: only names, public key fingerprints, groups, sharing and rules.
+
+## Example
+
+```toml
+format = 1
+base = "sha384:3f9a…"            # written by export/diff; do not edit
+admins = ["laptop"]
+approvals = 1
+
+[[device]]
+name = "laptop"
+fingerprint = "sha384:9c1e…"     # from `syncroh device key`
+endpoint_id = "a41f…"            # 64 hex digits, from `syncroh device key`
+groups = ["family"]
+
+[[device]]
+name = "nas"
+fingerprint = "sha384:0b7d…"
+endpoint_id = "e9c2…"
+
+[[folder]]
+id = "photos"
+devices = ["nas"]
+groups = ["family"]
+receive_only = ["nas"]
+```
+
+## Top-level fields
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `format` | yes | File format version. This build reads `1`; any other value is refused. |
+| `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. |
+| `admins` | no | Device names that may change the cluster. Each one also needs a root-signed admin certificate, so adding an admin asks for the 24 recovery words. |
+| `approvals` | no, default 1 | How many admins must approve a change. From 1 up to the number of admins. Recorded now; enforced in a later release. |
+
+Unknown fields are errors, so a misspelt field cannot be silently ignored.
+
+## `[[device]]`
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | Unique name, 1–64 ASCII letters, digits, `.`, `_` or `-`. |
+| `fingerprint` | yes | `sha384:` followed by 96 hex digits: the device's ML-DSA-87 public key fingerprint. Unique. |
+| `endpoint_id` | yes | The device's iroh address, 64 hex digits. Unique. Used for routing only, never trusted on its own. |
+| `groups` | no | Group names, using the same characters as device names. A group exists when some device lists it. |
+
+A device that is not listed is refused at connect, and its updates are rejected.
+
+## `[[folder]]`
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Unique folder id, using the same characters as device names. Each device maps it to a local path in its `syncroh.toml`. |
+| `devices` | no | Device names that share the folder. |
+| `groups` | no | Groups whose devices share the folder. Each group must be listed by some device. |
+| `receive_only` | no | Members whose changes the other devices refuse. Each must be a member of the folder. |
+
+Only devices listed for a folder, directly or through a group, may read or write it.
+
+## Policy files (`*.cedar`)
+
+Every `*.cedar` file at the top of the directory is stored with the spec and signed with it. In
+this release the files are listed and kept verbatim; their Cedar rules are parsed, validated and
+enforced in a later release. The file name must end in `.cedar`.
+
+## Admins and the recovery words
+
+- Every admin needs a certificate signed by the cluster root, which is rebuilt from the 24
+  recovery words. Promoting a device to admin therefore needs the words.
+- Admins can add and remove devices, change folders, and demote or revoke other admins without the
+  words.
+- Admins are tracked by key fingerprint, not by name. When an applied spec no longer lists a key
+  among its admins, that key's certificate is revoked, even if its name now belongs to another
+  device. Making that key an admin again needs the words again.
+
+## When two admins apply at the same time
+
+If two admins apply changes on top of the same log head, the log forks. Until an admin merges the
+two branches, every device:
+
+- keeps syncing files,
+- applies every removal and revocation from either branch,
+- applies no additions from either branch,
+- allows a request only when the policy files of every branch allow it,
+- refuses new cluster changes except revocations and the merge.
+
+`syncroh cluster status` reports "cluster changes conflict". To resolve it, an admin that is still
+an admin on both branches (or the root) applies a merged spec. An admin revoked on either branch
+cannot sign the merge. An admin certificate the root added on only one branch survives the merge.
+
+## Revoked admins
+
+Once an admin is revoked or demoted, every change it signed that does not come before the
+revocation has no effect. This holds even if the change sits on a branch that forks from before the
+revocation. Such changes are stored but ignored: they cannot add, remove or revoke anything, and
+they do not count as a fork. Every device reaches the same result from the same entries, whatever
+order they arrive in.
+
+- If two admins revoke each other on separate branches, both are revoked. Only the root can then
+  act: it merges the branches and re-certifies the admins it trusts.
+- A revocation signed by the root always holds.
+- The log holds a limited number of entries until snapshots arrive, and fewer may lie off a
+  device's own branch. Entries past either limit are refused with an error that names the limit.
