@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Headless enrollment (decision 26): the acceptor side of a connection while this device
-//! holds no membership log, only the root fingerprint pinned in `syncroh.toml`.
+//! Headless enrollment (decision 26): a connection while this device holds no membership log,
+//! only the root fingerprint pinned in `syncroh.toml`. Either side may have dialed.
 //!
-//! A member dials the new device once an admin applied a spec listing it, and runs its normal
-//! setup unchanged. This side:
+//! **A member dials** ([`accept`]) once an admin applied a spec listing this device, and runs
+//! its normal setup unchanged. This side:
 //!
 //! 1. requires ML-KEM-1024 (checked before this module runs);
 //! 2. reads the dialer's hello and verifies it against the key it presents, over the usual
@@ -15,27 +15,49 @@
 //!    signature shows the dialer holds that ML-DSA key and addressed this device in this
 //!    cluster on this connection;
 //! 3. answers with its own hello, which reveals only this device's public key, already
-//!    printed by `syncroh device key` and listed in the spec;
-//! 4. asks for the dialer's whole log and verifies it from the pinned root, one frame at a
-//!    time within the usual entry, size and exchange limits; every head the dialer announced
-//!    must be in it;
-//! 5. requires that the log's effective spec lists the dialer (the hello key's fingerprint
-//!    with the TLS EndpointId) and this device (its fingerprint with its own EndpointId).
+//!    printed by `syncroh device key` and listed in the spec.
+//!
+//! **This device dials** ([`dial`]) one of its `[network.addresses]`, as when a stateful
+//! firewall drops connections to it and relays are off. It cannot know the acceptor's device
+//! fingerprint, so:
+//!
+//! 1. it requires ML-KEM-1024, as above;
+//! 2. it sends a hello signed over the enrolling dialer's variant transcript (role byte 3, a
+//!    zero acceptor fingerprint; see `protocol::hello` for why it cannot be confused with a
+//!    normal hello). The member accepts it only after the normal check fails and only for a
+//!    device its spec lists with this EndpointId, then runs its normal setup and answers
+//!    second, so it reveals nothing before this device proved its key;
+//! 3. it verifies the member's normal acceptor hello against the key the member presents.
+//!
+//! Both directions then share the rest ([`receive_log`]):
+//!
+//! 4. ask for the peer's whole log and verify it from the pinned root, one frame at a time
+//!    within the usual entry, size and exchange limits; every head the peer announced must be
+//!    in it;
+//! 5. require that the log's effective spec lists the peer (the hello key's fingerprint with
+//!    the TLS EndpointId) and this device (its fingerprint with its own EndpointId).
 //!
 //! Only then is the log stored and the session registered as any other. Any failure closes the
 //! connection before anything is stored.
+//!
+//! What each side learns: the member learns this device's public key, after verifying it, and
+//! sends it the log, as it would to any listed device; this device learns the member's public
+//! key and the log, which it trusts only as far as the pinned root verifies it. Residual risk
+//! (both directions): a member holding an old valid log enrolls this device into that older
+//! view until a current member syncs it.
 
 use std::sync::Arc;
 
-use iroh::endpoint::{Connection, RecvStream};
-use syncroh_core::crypto::Fingerprint;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use syncroh_core::crypto::{Fingerprint, PublicKey};
 use syncroh_core::log::{Entry, Log, LogError, LogHash};
 
 use super::log_sync::{Intake, read_heads};
 use super::session::{Session, accept_stream, exporter, go_live, read_hello, start_link};
 use super::{SessionError, Shared, blocking};
 use crate::protocol::{
-    Message, Party, Role, Transcript, read_frame, sign_hello, verify_hello, write_frame,
+    Message, Party, Role, Transcript, read_frame, sign_enrolling_hello, sign_hello, verify_hello,
+    write_frame,
 };
 
 pub(super) async fn accept(
@@ -65,12 +87,63 @@ pub(super) async fn accept(
     let hello =
         sign_hello(&shared.identity, &transcript, Role::Acceptor).map_err(SessionError::Sign)?;
     write_frame(&mut send, &Message::Hello(hello)).await?;
-
-    let heads = read_heads(&mut recv).await?;
-    write_frame(&mut send, &Message::LogHeads { heads: Vec::new() }).await?;
-    let Some(Message::LogRequest { have: None }) = read_frame(&mut recv).await? else {
-        return Err(SessionError::Unexpected("expected an empty log request"));
+    let peer = Peer {
+        party: dialer,
+        key: dialer_key,
+        role: Role::Dialer,
     };
+    receive_log(shared, conn, peer, send, recv).await
+}
+
+/// The dialing side of enrollment, toward a member at the other end of `conn`: see the module
+/// docs.
+pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Session, SessionError> {
+    let exporter = exporter(conn)?;
+    let mut transcript = Transcript {
+        exporter,
+        dialer: Party {
+            endpoint_id: *shared.endpoint.id().as_bytes(),
+            device: shared.device,
+        },
+        acceptor: Party {
+            endpoint_id: *conn.remote_id().as_bytes(),
+            // Unknown until the acceptor's hello; the variant transcript ignores it.
+            device: shared.device,
+        },
+        root: shared.root,
+    };
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let hello = sign_enrolling_hello(&shared.identity, &transcript).map_err(SessionError::Sign)?;
+    write_frame(&mut send, &Message::Hello(hello)).await?;
+    let theirs = read_hello(&mut recv).await?;
+    transcript.acceptor.device = theirs.device_key.fingerprint();
+    let acceptor_key = verify_hello(&theirs, &transcript, Role::Acceptor)?;
+    let peer = Peer {
+        party: transcript.acceptor,
+        key: acceptor_key,
+        role: Role::Acceptor,
+    };
+    receive_log(shared, conn, peer, send, recv).await
+}
+
+/// The other side of an enrollment connection, its hello verified.
+struct Peer {
+    party: Party,
+    key: PublicKey,
+    role: Role,
+}
+
+/// Steps 4 and 5 of the module docs, then the stored log and a live session. The peer runs
+/// its normal log exchange: it sends its heads and an empty request, and answers this side's
+/// request for everything.
+async fn receive_log(
+    shared: &Arc<Shared>,
+    conn: &Connection,
+    peer: Peer,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> Result<Session, SessionError> {
+    write_frame(&mut send, &Message::LogHeads { heads: Vec::new() }).await?;
     write_frame(
         &mut send,
         &Message::LogRequest {
@@ -78,12 +151,16 @@ pub(super) async fn accept(
         },
     )
     .await?;
+    let heads = read_heads(&mut recv).await?;
+    let Some(Message::LogRequest { have: None }) = read_frame(&mut recv).await? else {
+        return Err(SessionError::Unexpected("expected an empty log request"));
+    };
     let (log, entries) = read_log(&mut recv, shared.root).await?;
 
     let hashes: Vec<LogHash> = entries.iter().map(Entry::hash).collect::<Result<_, _>>()?;
     if heads.iter().any(|head| !hashes.contains(head)) {
         return Err(SessionError::EnrollmentRefused(
-            "the dialer's log lacks a head it announced",
+            "the peer's log lacks a head it announced",
         ));
     }
     let spec = log.current_spec();
@@ -92,12 +169,12 @@ pub(super) async fn accept(
             .get(device)
             .is_some_and(|entry| entry.endpoint_id == *endpoint_id)
     };
-    if !lists(&dialer.device, &dialer.endpoint_id) {
+    if !lists(&peer.party.device, &peer.party.endpoint_id) {
         return Err(SessionError::EnrollmentRefused(
-            "the log does not list the dialer with its endpoint",
+            "the log does not list the peer with its endpoint",
         ));
     }
-    if !lists(&shared.device, &own_id) {
+    if !lists(&shared.device, shared.endpoint.id().as_bytes()) {
         return Err(SessionError::EnrollmentRefused(
             "the log does not list this device with its endpoint",
         ));
@@ -106,9 +183,10 @@ pub(super) async fn accept(
     let worker = shared.clone();
     let update = blocking(move || worker.enroll(log, &entries)).await?;
     shared.log_updated(update, true).await;
-    shared.note_peer_heads(dialer.device, &heads);
-    shared.remember_key(dialer_key).await;
-    let link = start_link(shared, conn, dialer.device, Role::Acceptor, send);
+    shared.note_peer_heads(peer.party.device, &heads);
+    shared.remember_key(peer.key).await;
+    let own_role = peer.role.other();
+    let link = start_link(shared, conn, peer.party.device, own_role, send);
     go_live(shared, link, recv).await
 }
 

@@ -4,8 +4,10 @@
 
 //! `sync_once`: a caller waits for the work its call started, not for the node to go quiet.
 //!
-//! A call is armed once no dial is in flight. Arming queues a full scan and starts a pull
-//! round in every folder, and records their numbers. The call is answered when, in each
+//! A call is armed once no dial is in flight, or after [`DIAL_WAIT`] at most: a dial to a
+//! device that is offline can take far longer to fail, and the call then goes on with the
+//! peers that are connected. Arming queues a full scan and starts a pull round in every
+//! folder, and records their numbers. The call is answered when, in each
 //! folder still running under the same generation:
 //!
 //! - a scan covering its full scan finished, and so did every scan the planner asked for
@@ -17,18 +19,25 @@
 //!   be retried with a connected peer).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::ScanScope;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::SyncReport;
 use super::folder::FolderRuntime;
-use super::run::Engine;
+use super::run::{Engine, Internal};
 use super::scans::ScanOrigin;
+
+/// How long a call waits for dials in flight before it arms anyway.
+const DIAL_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct SyncWaiter {
     reply: oneshot::Sender<SyncReport>,
+    /// When the call came, for [`DIAL_WAIT`].
+    since: Instant,
     /// Empty until armed.
     folders: Option<BTreeMap<String, FolderWait>>,
     still_changing: Vec<(String, NfcPath)>,
@@ -63,10 +72,17 @@ impl Engine {
         }
         self.sync_waiters.push(SyncWaiter {
             reply,
+            since: Instant::now(),
             folders: None,
             still_changing: Vec::new(),
         });
         self.dial_missing();
+        let internal = self.internal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DIAL_WAIT).await;
+            // Wakes the loop, which then arms the call if dials still hold it.
+            let _ = internal.send(Internal::DialWaitOver);
+        });
     }
 
     /// Arms new callers once no dial is in flight and answers the ones whose work is done.
@@ -74,8 +90,14 @@ impl Engine {
         if self.sync_waiters.is_empty() || self.stopping.is_some() {
             return;
         }
-        let unarmed = self.sync_waiters.iter().any(|w| w.folders.is_none());
-        if unarmed && self.peers.dialing.is_empty() {
+        let unarmed: Vec<Instant> = self
+            .sync_waiters
+            .iter()
+            .filter(|waiter| waiter.folders.is_none())
+            .map(|waiter| waiter.since)
+            .collect();
+        let waited = unarmed.iter().any(|since| since.elapsed() >= DIAL_WAIT);
+        if !unarmed.is_empty() && (self.peers.dialing.is_empty() || waited) {
             let waits = self.arm();
             for waiter in &mut self.sync_waiters {
                 waiter.folders.get_or_insert_with(|| waits.clone());
@@ -139,10 +161,7 @@ impl Engine {
         if runtime.generation != wait.generation || !runtime.takes_work() {
             return true;
         }
-        let reachable = !self
-            .peers
-            .connected_members(&self.spec, id, &self.me)
-            .is_empty();
+        let members = self.peers.reachable_members(&self.spec, id, &self.me);
         matches!(wait.retry, Retry::Done)
             && runtime.scan_done >= wait.scan.max(runtime.scan_required)
             && runtime.round.is_none()
@@ -151,7 +170,7 @@ impl Engine {
             && !runtime
                 .fetches
                 .values()
-                .any(|fetch| FolderRuntime::fetch_busy(fetch, reachable))
+                .any(|fetch| FolderRuntime::fetch_busy(fetch, &members))
     }
 
     /// A scan of `folder` covering requests up to `upto` finished, with these files changing

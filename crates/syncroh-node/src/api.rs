@@ -40,7 +40,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -116,6 +116,9 @@ pub enum Command {
     },
     /// Re-reads `syncroh.toml`, as SIGHUP does.
     Reload,
+    /// Waits for `Node::sync_once`: a scan of every folder, a pull from every connected peer,
+    /// and the work they lead to.
+    Sync,
 }
 
 pub type Response = Result<Reply, ApiError>;
@@ -186,6 +189,10 @@ pub enum Reply {
     },
     Reloaded(ReloadSummary),
     Done,
+    /// What [`Command::Sync`] left: files still changing, as (folder, path).
+    Synced {
+        still_changing: Vec<(String, String)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,7 +232,7 @@ pub struct DeviceRow {
 pub struct FolderRow {
     pub id: String,
     pub path: PathBuf,
-    /// `running`, `paused: <reason>` or `failed: <reason>`.
+    /// `running`, `paused: <reason>`, `stopped: <reason>` or `failed: <reason>`.
     pub state: String,
     pub busy: bool,
     pub pending_fetches: usize,
@@ -233,6 +240,17 @@ pub struct FolderRow {
     pub not_scanned: usize,
     /// Other devices the spec shares the folder with.
     pub shared_with: Vec<String>,
+    /// Deletes the delete guard holds until `folder resume`.
+    pub held_deletes: PathSample,
+    /// This device's edits the policy refuses (receive-only, say), kept local and unsent.
+    pub unsent: PathSample,
+}
+
+/// A count of paths and the first few of them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PathSample {
+    pub count: usize,
+    pub sample: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -347,6 +365,14 @@ pub enum ClientError {
         #[source]
         source: io::Error,
     },
+    /// The path is too long for a Unix socket address (`SUN_LEN`), so no daemon can listen
+    /// there.
+    #[error("the socket path {path} cannot be used; choose a shorter --socket")]
+    UnusableSocketPath {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("talking to the daemon at {path}")]
     Io {
         path: PathBuf,
@@ -373,6 +399,10 @@ pub fn call(socket: &Path, command: Command) -> Result<Reply, ClientError> {
     };
     let mut stream = UnixStream::connect(socket).map_err(|source| match source.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ClientError::NotRunning {
+            path: socket.to_owned(),
+            source,
+        },
+        io::ErrorKind::InvalidInput => ClientError::UnusableSocketPath {
             path: socket.to_owned(),
             source,
         },

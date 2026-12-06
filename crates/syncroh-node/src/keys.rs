@@ -17,7 +17,10 @@
 //! Both use the same format: the line `syncroh-device-seed 1`, then the seed as 64 lowercase
 //! hex digits on the next line. A key file must be a regular file (a symlink to one is fine)
 //! owned by this user or root that only its owner may read or write; anything else is
-//! refused, as ssh does.
+//! refused, as ssh does. One exception: a systemd credential (`LoadCredential=`), which
+//! systemd shows as mode 0440 (an ACL grants the service's user read access) inside
+//! `$CREDENTIALS_DIRECTORY`, a directory only the service can reach; its rules are all in
+//! `allow_systemd_credential`.
 //!
 //! The backend and the device fingerprint are recorded in the index store at first start.
 //! Later starts must use the same backend kind and find the key there: a missing key is a hard
@@ -70,6 +73,8 @@ pub enum KeyError {
     WrongOwner { path: PathBuf, uid: u32 },
     #[error("{path} is not a regular file")]
     NotAFile { path: PathBuf },
+    #[error("{path} is in $CREDENTIALS_DIRECTORY but cannot be trusted as a credential: {reason}")]
+    CredentialRefused { path: PathBuf, reason: &'static str },
     #[error("{path} is not a syncroh device key file")]
     BadFormat { path: PathBuf },
     #[error(
@@ -257,8 +262,17 @@ pub fn write_key_file(path: &Path, seed: &Seed) -> Result<(), KeyError> {
     crate::files::sync_parent(path).map_err(io_error)
 }
 
-/// Reads a key file after checking that only its owner may access it.
+/// Reads a key file after checking that only its owner may access it, or that it is a
+/// systemd credential in `$CREDENTIALS_DIRECTORY` (see the module docs).
 pub fn read_key_file(path: &Path) -> Result<Seed, KeyError> {
+    let credentials = std::env::var_os(CREDENTIALS_DIRECTORY).map(PathBuf::from);
+    read_key_file_with(path, credentials.as_deref())
+}
+
+/// The environment variable in which systemd names a service's credentials directory.
+pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
+
+fn read_key_file_with(path: &Path, credentials: Option<&Path>) -> Result<Seed, KeyError> {
     let io_error = |source| KeyError::Io {
         path: path.to_owned(),
         source,
@@ -272,7 +286,7 @@ pub fn read_key_file(path: &Path) -> Result<Seed, KeyError> {
             path: path.to_owned(),
         });
     }
-    check_owner_only(path, &meta)?;
+    check_owner_only(path, &meta, credentials)?;
     let mut text = Zeroizing::new(Vec::with_capacity(MAX_FILE_LEN as usize));
     (&mut file)
         .take(MAX_FILE_LEN + 1)
@@ -323,9 +337,14 @@ fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// The file must belong to this user (or root) and be closed to group and others.
+/// The file must belong to this user (or root) and be closed to group and others, unless
+/// [`allow_systemd_credential`] accepts it.
 #[cfg(unix)]
-fn check_owner_only(path: &Path, meta: &fs::Metadata) -> Result<(), KeyError> {
+fn check_owner_only(
+    path: &Path,
+    meta: &fs::Metadata,
+    credentials: Option<&Path>,
+) -> Result<(), KeyError> {
     let (uid, mode) = crate::files::owner_and_mode(meta);
     if uid != crate::files::effective_uid() && uid != 0 {
         return Err(KeyError::WrongOwner {
@@ -333,17 +352,79 @@ fn check_owner_only(path: &Path, meta: &fs::Metadata) -> Result<(), KeyError> {
             uid,
         });
     }
-    if mode & 0o077 != 0 {
-        return Err(KeyError::LoosePermissions {
-            path: path.to_owned(),
-            mode,
-        });
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    allow_systemd_credential(path, meta, credentials)
+}
+
+/// The one exception to owner-only key files (decision 25), for systemd's `LoadCredential=`:
+/// systemd copies a credential as a root-owned file of mode 0400 into a per-unit directory
+/// made 0700 then read-only (0500), and grants the service's user read access with ACL
+/// entries, which show in the group bits (0440 and 0550); without ACL support it hands both to
+/// the user instead (`src/core/exec-credential.c`). So a file may have group read here when
+/// all of these hold, else it is refused:
+///
+/// - its path, resolved once, lies below `$CREDENTIALS_DIRECTORY`, resolved once;
+/// - that directory belongs to this user or root, group and others cannot write it, and
+///   others have no access to it;
+/// - the resolved path is the very file that was opened (device and inode);
+/// - only its owner may write it, and others have no access.
+///
+/// Removing this function and its call (and the `$CREDENTIALS_DIRECTORY` lookup in
+/// [`read_key_file`]) restores owner-only key files everywhere.
+#[cfg(unix)]
+fn allow_systemd_credential(
+    path: &Path,
+    opened: &fs::Metadata,
+    credentials: Option<&Path>,
+) -> Result<(), KeyError> {
+    use std::os::unix::fs::MetadataExt;
+    let (_, mode) = crate::files::owner_and_mode(opened);
+    let loose = || KeyError::LoosePermissions {
+        path: path.to_owned(),
+        mode,
+    };
+    let Some(dir) = credentials else {
+        return Err(loose());
+    };
+    let (Ok(resolved), Ok(dir)) = (fs::canonicalize(path), fs::canonicalize(dir)) else {
+        return Err(loose());
+    };
+    if resolved == dir || !resolved.starts_with(&dir) {
+        return Err(loose());
+    }
+    let refuse = |reason| KeyError::CredentialRefused {
+        path: path.to_owned(),
+        reason,
+    };
+    let dir_meta = fs::metadata(&dir).map_err(|_| refuse("the directory cannot be read"))?;
+    let (dir_uid, dir_mode) = crate::files::owner_and_mode(&dir_meta);
+    if !dir_meta.is_dir() {
+        return Err(refuse("$CREDENTIALS_DIRECTORY is not a directory"));
+    }
+    if dir_uid != crate::files::effective_uid() && dir_uid != 0 {
+        return Err(refuse("the directory belongs to another user"));
+    }
+    if dir_mode & 0o027 != 0 {
+        return Err(refuse(
+            "group may write the directory, or others may access it",
+        ));
+    }
+    let found = fs::metadata(&resolved).map_err(|_| refuse("the file cannot be read"))?;
+    if (found.dev(), found.ino()) != (opened.dev(), opened.ino()) {
+        return Err(refuse("the file changed while it was opened"));
+    }
+    if mode & 0o027 != 0 {
+        return Err(refuse(
+            "only its owner may write it and only owner and group read it",
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_: &Path, _: &fs::Metadata) -> Result<(), KeyError> {
+fn check_owner_only(_: &Path, _: &fs::Metadata, _: Option<&Path>) -> Result<(), KeyError> {
     Err(KeyError::Unsupported)
 }
 
@@ -363,4 +444,71 @@ fn create_owner_only(_: &Path) -> io::Result<fs::File> {
         io::ErrorKind::Unsupported,
         "key files need Unix permissions",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A key file as systemd's `LoadCredential=` makes it: mode 0440 in the credentials
+    /// directory. It is accepted there and nowhere else, and only while the directory is closed
+    /// to writers other than its owner.
+    #[test]
+    fn systemd_credentials_may_be_group_readable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let credentials = dir.path().join("credentials");
+        fs::create_dir(&credentials).unwrap();
+        let seed = Seed::from_bytes(&[5; 32]);
+        let key = credentials.join("device-key");
+        write_key_file(&key, &seed).unwrap();
+        chmod(&key, 0o440);
+        chmod(&credentials, 0o500);
+
+        let read = read_key_file_with(&key, Some(&credentials)).unwrap();
+        assert_eq!(read.as_bytes(), seed.as_bytes());
+
+        let error = read_key_file_with(&key, None).err().unwrap();
+        assert!(
+            matches!(error, KeyError::LoosePermissions { mode: 0o440, .. }),
+            "{error:?}"
+        );
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let error = read_key_file_with(&key, Some(&elsewhere)).err().unwrap();
+        assert!(
+            matches!(error, KeyError::LoosePermissions { .. }),
+            "{error:?}"
+        );
+
+        // A symlink from outside that resolves into the directory is the credential itself.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert!(read_key_file_with(&link, Some(&credentials)).is_ok());
+
+        chmod(&credentials, 0o770);
+        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
+        assert!(
+            matches!(error, KeyError::CredentialRefused { .. }),
+            "{error:?}"
+        );
+        chmod(&credentials, 0o700);
+
+        chmod(&key, 0o444);
+        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
+        assert!(
+            matches!(error, KeyError::CredentialRefused { .. }),
+            "{error:?}"
+        );
+        chmod(&key, 0o460);
+        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
+        assert!(
+            matches!(error, KeyError::CredentialRefused { .. }),
+            "{error:?}"
+        );
+    }
 }

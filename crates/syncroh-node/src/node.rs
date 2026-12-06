@@ -16,6 +16,7 @@ mod admin;
 mod commands;
 mod control;
 mod folder;
+mod locator;
 mod peers;
 mod run;
 mod scans;
@@ -182,6 +183,33 @@ pub struct FolderStatus {
     pub not_scanned: Vec<NfcPath>,
     /// The latest planner reports, oldest first.
     pub reports: Vec<StatusEvent>,
+    /// Deletes the delete guard holds until `syncroh folder resume`.
+    pub held_deletes: Detail,
+    /// This device's changes the policy refused (a receive-only device's edits, say), which
+    /// stay local and unsent (decision 47).
+    pub unsent: Detail,
+}
+
+/// How many paths are in some state, and the first [`Detail::SAMPLE`] of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Detail {
+    pub count: usize,
+    pub sample: Vec<NfcPath>,
+}
+
+impl Detail {
+    pub const SAMPLE: usize = 10;
+
+    pub(crate) fn of<'a>(paths: impl Iterator<Item = &'a NfcPath>) -> Detail {
+        let mut detail = Detail::default();
+        for path in paths {
+            if detail.sample.len() < Detail::SAMPLE {
+                detail.sample.push(path.clone());
+            }
+            detail.count += 1;
+        }
+        detail
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,7 +275,7 @@ impl Node {
         let key = Arc::new(keys.signing_key()?);
         let device = key.public().fingerprint();
         let root = config.cluster_root;
-        let locator = run::Locator::default();
+        let locator = locator::Locator::default();
         let (transport, events) = {
             let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
             let endpoint = endpoint.clone();

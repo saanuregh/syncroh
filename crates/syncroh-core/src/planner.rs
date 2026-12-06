@@ -353,6 +353,16 @@ impl Planner {
         self.index.get(path)
     }
 
+    /// Paths whose delete, local or incoming, the delete guard holds until confirmed.
+    pub fn held_deletes(&self) -> impl Iterator<Item = &NfcPath> {
+        self.held.keys()
+    }
+
+    /// Paths of this device's changes the policy refused, which stay local (decision 47).
+    pub fn unsent(&self) -> impl Iterator<Item = &NfcPath> {
+        self.unsent.keys()
+    }
+
     /// The content hash and path of every file the index holds as present on this device,
     /// without copying the index, for serving block requests.
     pub fn content_paths(&self) -> impl Iterator<Item = ([u8; 32], &NfcPath)> {

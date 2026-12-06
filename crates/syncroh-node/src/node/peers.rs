@@ -8,7 +8,11 @@
 //! A peer may briefly have two sessions (both sides dialed); the transport keeps one and
 //! closes the other, so the node keeps every handle it got, watches each for closing, and uses
 //! the newest open one. A peer counts as gone when its last handle closes; it is dialed again
-//! with a growing pause.
+//! with a growing pause. A handle closed because another session took its place (on either
+//! side) starts a handover instead: the replacing session may reach the node after the old one
+//! closed, so for [`HANDOVER_GRACE`] the peer keeps its queued requests and pull rounds, is not
+//! dialed, and is not reported gone. A session arriving in that time continues as a later
+//! link; otherwise the peer is gone then.
 //!
 //! A session answers one batch request at a time, so requests to a peer are queued per peer
 //! and the next goes out when `BatchesDone` arrives. Each request is built when it is sent,
@@ -37,12 +41,16 @@ use crate::transport::{Session, SessionError};
 
 const FIRST_REDIAL: Duration = Duration::from_secs(1);
 const MAX_REDIAL: Duration = Duration::from_secs(60);
+/// How long a peer whose session was replaced waits for the replacing one; within setup's
+/// own deadline, since the replacing session is past setup or close to it.
+const HANDOVER_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Peers {
     peers: BTreeMap<Fingerprint, PeerState>,
     pub(super) dialing: BTreeSet<Fingerprint>,
     next_link: u64,
+    next_handover: u64,
 }
 
 struct PeerState {
@@ -52,6 +60,8 @@ struct PeerState {
     in_flight: Option<(String, u64)>,
     queue: VecDeque<String>,
     redial_after: Duration,
+    /// Set while the last link was replaced and the replacing session is awaited.
+    handover: Option<u64>,
 }
 
 impl Default for PeerState {
@@ -61,7 +71,15 @@ impl Default for PeerState {
             in_flight: None,
             queue: VecDeque::new(),
             redial_after: FIRST_REDIAL,
+            handover: None,
         }
+    }
+}
+
+impl PeerState {
+    /// Connected, or handing over to a replacing session.
+    fn reachable(&self) -> bool {
+        !self.links.is_empty() || self.handover.is_some()
     }
 }
 
@@ -93,6 +111,24 @@ impl Peers {
             .collect()
     }
 
+    /// Members of `folder` that are connected or handing over to a new session: the peers a
+    /// waiting fetch may still get its content from, for whether it keeps the folder busy.
+    pub(super) fn reachable_members(
+        &self,
+        spec: &EffectiveSpec,
+        folder: &str,
+        me: &Fingerprint,
+    ) -> Vec<Fingerprint> {
+        let Some(members) = spec.folders.get(folder).map(|entry| &entry.members) else {
+            return Vec::new();
+        };
+        self.peers
+            .iter()
+            .filter(|(peer, state)| *peer != me && state.reachable() && members.contains(peer))
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+
     pub(super) fn forget_folder(&mut self, folder: &str) {
         for state in self.peers.values_mut() {
             state.queue.retain(|queued| queued != folder);
@@ -117,12 +153,12 @@ impl Engine {
             return;
         }
         for peer in self.wanted_peers() {
-            let connected = self
+            let reachable = self
                 .peers
                 .peers
                 .get(&peer)
-                .is_some_and(|state| !state.links.is_empty());
-            if connected || !self.peers.dialing.insert(peer) {
+                .is_some_and(PeerState::reachable);
+            if reachable || !self.peers.dialing.insert(peer) {
                 continue;
             }
             let (transport, internal) = (self.transport.clone(), self.internal.clone());
@@ -145,12 +181,12 @@ impl Engine {
     }
 
     pub(super) fn redial(&mut self, peer: Fingerprint) {
-        let connected = self
+        let reachable = self
             .peers
             .peers
             .get(&peer)
-            .is_some_and(|state| !state.links.is_empty());
-        if !connected {
+            .is_some_and(PeerState::reachable);
+        if !reachable {
             self.dial_missing();
         }
     }
@@ -175,66 +211,141 @@ impl Engine {
             return;
         }
         let peer = session.peer();
+        if session.is_closed() {
+            // Closed before it got here: a replaced one's successor comes on its own; for any
+            // other, the peer is dialed again unless another session is up.
+            debug!(%peer, "ignoring a session that closed before it was used");
+            let reachable = self
+                .peers
+                .peers
+                .get(&peer)
+                .is_some_and(PeerState::reachable);
+            if !reachable && !session.replaced() {
+                self.schedule_redial(peer);
+            }
+            return;
+        }
         let session = Arc::new(session);
         self.peers.next_link += 1;
         let link = self.peers.next_link;
         let state = self.peers.peers.entry(peer).or_default();
-        let first = state.links.is_empty();
+        let first = !state.reachable();
+        state.handover = None;
         state.links.push((link, session.clone()));
         state.redial_after = FIRST_REDIAL;
         let internal = self.internal.clone();
         tokio::spawn(async move {
             session.closed().await;
-            let _ = internal.send(Internal::LinkClosed { peer, link });
+            let replaced = session.replaced();
+            let _ = internal.send(Internal::LinkClosed {
+                peer,
+                link,
+                replaced,
+            });
         });
         if first {
-            self.on_peer_up(peer);
+            self.start_pulls_from(peer);
+            self.retry_fetches_with(peer);
         } else {
             self.pump_requests(peer);
+            for folder in self.folders_shared_with(&peer) {
+                self.pump_fetches(&folder);
+            }
         }
     }
 
-    /// Asks a newly connected peer for every shared folder's batches and lets waiting fetches
-    /// try it.
-    fn on_peer_up(&mut self, peer: Fingerprint) {
-        let shared: Vec<String> = self
-            .folders
+    /// Folders this device runs that `peer` is a member of.
+    fn folders_shared_with(&self, peer: &Fingerprint) -> Vec<String> {
+        self.folders
             .keys()
             .filter(|id| {
                 self.spec
                     .folders
                     .get(*id)
-                    .is_some_and(|folder| folder.members.contains(&peer))
+                    .is_some_and(|folder| folder.members.contains(peer))
             })
             .cloned()
-            .collect();
-        for folder in shared {
+            .collect()
+    }
+
+    /// Asks a newly connected peer for every shared folder's batches.
+    fn start_pulls_from(&mut self, peer: Fingerprint) {
+        for folder in self.folders_shared_with(&peer) {
+            self.start_pull(&folder, Some(peer));
+        }
+    }
+
+    /// A peer's first session is a new chance for each waiting fetch it has not answered "not
+    /// found": their failure counts and pauses start over, and they may try it at once. Later
+    /// links (a replaced session, both sides dialing) reset nothing, so a flapping link does
+    /// not keep `sync_once` waiting.
+    fn retry_fetches_with(&mut self, peer: Fingerprint) {
+        for folder in self.folders_shared_with(&peer) {
             if let Some(runtime) = self.folders.get_mut(&folder) {
                 for fetch in runtime.fetches.values_mut() {
-                    fetch.failures = 0;
+                    if !fetch.not_found.contains(&peer) {
+                        fetch.failures = 0;
+                        fetch.retry_at = None;
+                    }
                 }
             }
-            self.start_pull(&folder, Some(peer));
             self.pump_fetches(&folder);
         }
     }
 
-    pub(super) fn on_link_closed(&mut self, peer: Fingerprint, link: u64) {
+    pub(super) fn on_link_closed(&mut self, peer: Fingerprint, link: u64, replaced: bool) {
         let Some(state) = self.peers.peers.get_mut(&peer) else {
             return;
         };
+        let known = state.links.len();
         state.links.retain(|(id, _)| *id != link);
+        if state.links.len() == known {
+            return;
+        }
         let lost_request = state
             .in_flight
             .take_if(|(_, on_link)| *on_link == link)
             .map(|(folder, _)| folder);
-        if !state.links.is_empty() {
+        if !state.links.is_empty() || replaced {
             if let Some(folder) = lost_request {
                 state.queue.push_front(folder);
+            }
+            if state.links.is_empty() {
+                self.peers.next_handover += 1;
+                let token = self.peers.next_handover;
+                let state = self.peers.peers.entry(peer).or_default();
+                state.handover = Some(token);
+                debug!(%peer, "session replaced; waiting for the one that replaced it");
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(HANDOVER_GRACE).await;
+                    let _ = internal.send(Internal::HandoverExpired { peer, token });
+                });
+                return;
             }
             self.pump_requests(peer);
             return;
         }
+        self.peer_gone(peer, lost_request);
+    }
+
+    /// No session replaced the one that closed in time: the peer is gone.
+    pub(super) fn on_handover_expired(&mut self, peer: Fingerprint, token: u64) {
+        let Some(state) = self.peers.peers.get_mut(&peer) else {
+            return;
+        };
+        if state.handover != Some(token) || !state.links.is_empty() {
+            return;
+        }
+        state.handover = None;
+        debug!(%peer, "no session replaced the closed one");
+        self.peer_gone(peer, None);
+    }
+
+    fn peer_gone(&mut self, peer: Fingerprint, lost_request: Option<String>) {
+        let Some(state) = self.peers.peers.get_mut(&peer) else {
+            return;
+        };
         debug!(%peer, "peer gone");
         let mut abandoned: Vec<String> = state.queue.drain(..).collect();
         abandoned.extend(lost_request);
@@ -257,6 +368,14 @@ impl Engine {
             self.peer_left_round(&folder, peer);
         }
         self.schedule_redial(peer);
+    }
+
+    /// Every folder asks every connected member for batches (the periodic pull).
+    pub(super) fn pull_all(&mut self) {
+        let folders: Vec<String> = self.folders.keys().cloned().collect();
+        for folder in folders {
+            self.start_pull(&folder, None);
+        }
     }
 
     /// Asks connected members of `folder` (or only `only`) for batches, as one round.
@@ -344,14 +463,12 @@ impl Engine {
                     return;
                 }
                 Err(error) => {
-                    // The link is closing; its watcher requeues or abandons the request.
+                    // The link is closing: drop it now, which sends the request on another
+                    // link or starts a handover; its watcher then finds it gone.
                     debug!(%peer, %error, "batch request not sent");
                     state.queue.push_front(folder);
-                    state.links.retain(|(id, _)| *id != link);
-                    if state.links.is_empty() {
-                        self.on_link_closed(peer, link);
-                        return;
-                    }
+                    self.on_link_closed(peer, link, session.replaced());
+                    return;
                 }
             }
         }

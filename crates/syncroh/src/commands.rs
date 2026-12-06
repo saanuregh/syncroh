@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use syncroh_node::api::{
-    Command, DeviceKey, FolderRow, ReloadSummary, Reply, TrashRow, fingerprint_text,
+    Command, DeviceKey, FolderRow, PathSample, ReloadSummary, Reply, TrashRow, fingerprint_text,
 };
 use syncroh_node::config::Config;
 use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
@@ -20,7 +20,7 @@ use crate::cli::{AdminCommand, ConflictCommand, DeviceCommand, FolderCommand, Tr
 use crate::client::{expect_done, request, try_request, unexpected};
 use crate::paths::Paths;
 
-pub fn status(paths: &Paths) -> Result<()> {
+pub fn status(paths: &Paths, verbose: bool) -> Result<()> {
     let Reply::Status(status) = request(paths, Command::Status)? else {
         bail!("the daemon sent an unexpected answer to status");
     };
@@ -40,6 +40,9 @@ pub fn status(paths: &Paths) -> Result<()> {
     }
     for folder in &status.folders {
         out!("{}", folder_line(folder));
+        if verbose {
+            folder_details(folder);
+        }
     }
     if status.cluster_changes_conflict {
         out!("warning: cluster changes conflict; an admin must apply a merged spec");
@@ -101,6 +104,20 @@ pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Waits until the daemon has scanned every folder, pulled from every connected peer and
+/// finished the work that led to; lists files that kept changing meanwhile.
+pub fn sync(paths: &Paths) -> Result<()> {
+    let reply = request(paths, Command::Sync)?;
+    let Reply::Synced { still_changing } = reply else {
+        return Err(unexpected(reply));
+    };
+    for (folder, path) in &still_changing {
+        out!("still changing: {folder} {path}");
+    }
+    out!("synced");
+    Ok(())
 }
 
 /// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
@@ -210,12 +227,52 @@ fn folder_line(folder: &FolderRow) -> String {
         ("pending", folder.pending_fetches),
         ("conflicts", folder.conflicts),
         ("not-scanned", folder.not_scanned),
+        ("held-deletes", folder.held_deletes.count),
+        ("not-sent", folder.unsent.count),
     ] {
         if count > 0 {
             line += &format!(" {label}={count}");
         }
     }
     line
+}
+
+/// `status -v`: what the counts on a folder's line stand for, and the first paths of each.
+fn folder_details(folder: &FolderRow) {
+    let held = &folder.held_deletes;
+    if held.count > 0 {
+        out!(
+            "  {} delete{} held by the delete guard; confirm with `syncroh folder resume {}`",
+            held.count,
+            plural(held.count),
+            folder.id
+        );
+        sample_lines(held);
+    }
+    let unsent = &folder.unsent;
+    if unsent.count > 0 {
+        out!(
+            "  {} local edit{} not sent: this device may not write {} (receive-only or a policy \
+             rule)",
+            unsent.count,
+            plural(unsent.count),
+            if unsent.count == 1 { "it" } else { "them" }
+        );
+        sample_lines(unsent);
+    }
+}
+
+fn sample_lines(paths: &PathSample) {
+    for path in &paths.sample {
+        out!("    {path}");
+    }
+    if paths.count > paths.sample.len() {
+        out!("    and {} more", paths.count - paths.sample.len());
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
 }
 
 fn reloaded(reply: Reply) -> Result<()> {

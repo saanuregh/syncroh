@@ -387,6 +387,19 @@ impl FolderHandle {
         Ok(found.is_some())
     }
 
+    /// The name on disk and the metadata of the regular file at `path`, if there is one
+    /// spelled that way.
+    pub(crate) fn file_disk_entry(
+        &self,
+        path: &NfcPath,
+    ) -> Result<Option<(Vec<u8>, Meta)>, StorageError> {
+        let found = names::lookup(self, path)?;
+        Ok(found
+            .meta
+            .filter(|meta| !found.alias && meta.kind == EntryKind::File)
+            .map(|meta| (found.raw, meta)))
+    }
+
     /// Reads `len` bytes at `offset` from the file at `path`, without following symlinks.
     /// Returns fewer bytes at the end of the file.
     pub fn read_range(

@@ -31,8 +31,8 @@ pub use syncroh_node::syncroh_core::planner::{BatchRequest, BlockRequest, ScanSc
 pub use syncroh_node::syncroh_core::spec::{ClusterSpec, SpecFile, SpecFiles, parse_spec_dir};
 pub use syncroh_node::transfer::{Fetched, TransferError};
 pub use syncroh_node::transport::{
-    ContentLocator, Session, SessionError, SessionEvent, Transport, close_code, crypto_provider,
-    quic_transport_config,
+    ContentLocator, ContentPlace, Located, Session, SessionError, SessionEvent, Transport,
+    close_code, crypto_provider, quic_transport_config,
 };
 pub use tempfile::TempDir;
 pub use tokio::sync::mpsc;
@@ -157,7 +157,7 @@ pub struct Node {
     pub events: mpsc::Receiver<SessionEvent>,
     pub store: Arc<Store>,
     pub folder: FolderHandle,
-    paths: Arc<Mutex<HashMap<[u8; 32], NfcPath>>>,
+    paths: Arc<Mutex<HashMap<[u8; 32], ContentPlace>>>,
 }
 
 pub async fn endpoint(secret: &SecretKey) -> Endpoint {
@@ -183,12 +183,13 @@ pub async fn node(device: &Device, root: Fingerprint, entries: &[Entry]) -> Node
     let folder = LocalFs::new()
         .open_folder(&folder_root, FolderSettings::default())
         .unwrap();
-    let paths: Arc<Mutex<HashMap<[u8; 32], NfcPath>>> = Arc::default();
+    let paths: Arc<Mutex<HashMap<[u8; 32], ContentPlace>>> = Arc::default();
     let lookup = paths.clone();
     let content: ContentLocator = Arc::new(move |folder_id, content| {
         (folder_id == "photos")
             .then(|| lookup.lock().unwrap().get(content).cloned())
             .flatten()
+            .map(Located::At)
     });
     let (transport, events) = Transport::new(
         endpoint(&device.secret).await,
@@ -217,7 +218,18 @@ impl Node {
         scan(&self.folder, &ScanScope::Full, &ScanOptions::new(&rules)).unwrap();
         let content = *blake3::hash(bytes).as_bytes();
         let path = NfcPath::parse(name).unwrap();
-        self.paths.lock().unwrap().insert(content, path.clone());
+        let mtime = std::fs::metadata(self.folder.root().join(name))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let place = ContentPlace {
+            path: path.clone(),
+            size: bytes.len() as u64,
+            mtime_ns: mtime.as_nanos() as i64,
+        };
+        self.paths.lock().unwrap().insert(content, place);
         BlockRequest {
             path,
             content,

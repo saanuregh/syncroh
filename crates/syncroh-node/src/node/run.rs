@@ -8,10 +8,11 @@
 //! result from a blocking or network task), feeds the planners, and drains the planner events
 //! that handling queued. Between messages it checks whether `sync_once` callers can be
 //! answered and whether a stop can finish. Dirty folder states are saved once a second, before
-//! every `SendBatch` (with the batches), and when the loop stops.
+//! every `SendBatch` (with the batches), and when the loop stops. Every [`PULL_EVERY`] each
+//! folder pulls from every connected member.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use syncroh_core::crypto::{Fingerprint, SigningKey};
@@ -25,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::control::Control;
 use super::folder::FolderRuntime;
+use super::locator::Locator;
 use super::peers::Peers;
 use super::scans::{ScanOrigin, ScanOutput};
 use super::sync::SyncWaiter;
@@ -32,11 +34,18 @@ use crate::config::Config;
 use crate::keys::KeyBackend;
 use crate::scan::WatchSettings;
 use crate::storage::{StepOutcome, StorageError};
-use crate::store::Store;
-use crate::transport::{ContentLocator, Session, SessionError, SessionEvent, Transport};
+use crate::store::{BatchOutcome, Store};
+use crate::transport::{ContentPlace, Session, SessionError, SessionEvent, Transport};
 
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 const PURGE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Every folder pulls from every connected member this often, a safety net for batches that
+/// neither a push nor a relay brought: a relay skipped for a full queue, or batches another
+/// device pulled, which it does not relay.
+const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The first and the longest pause between rounds of enrollment dials.
+const FIRST_ENROLL_REDIAL: Duration = Duration::from_secs(1);
+const MAX_ENROLL_REDIAL: Duration = Duration::from_secs(60);
 
 /// Results from tasks the loop started. `generation` tells a folder's current run from one
 /// that was stopped or restarted since; results for an old run are dropped.
@@ -52,6 +61,8 @@ pub(super) enum Internal {
         generation: u64,
         path: NfcPath,
         planned_copy: bool,
+        /// The content a replace step puts at the path, and where.
+        content: Option<([u8; 32], ContentPlace)>,
         outcome: Result<StepOutcome, StorageError>,
     },
     FetchFailed {
@@ -60,6 +71,8 @@ pub(super) enum Internal {
         content: [u8; 32],
         peer: Fingerprint,
         error: String,
+        /// The peer answered that it does not hold the content.
+        not_found: bool,
     },
     /// A scan request made outside the planner.
     Rescan {
@@ -73,12 +86,21 @@ pub(super) enum Internal {
         peer: Fingerprint,
         outcome: Result<Session, SessionError>,
     },
-    Accepted(Session),
+    /// A session from an accept or an enrollment dial.
+    Session(Session),
     LinkClosed {
         peer: Fingerprint,
         link: u64,
+        /// Another session with the peer took this one's place.
+        replaced: bool,
+    },
+    HandoverExpired {
+        peer: Fingerprint,
+        token: u64,
     },
     Redial(Fingerprint),
+    /// A `sync_once` call's wait for dials is over; the loop checks its callers.
+    DialWaitOver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,47 +113,6 @@ pub(super) enum RescanKind {
     FailedRetry,
     /// A restored trash entry.
     Restored,
-}
-
-/// Content paths by folder for the transport's [`ContentLocator`], rebuilt from the planner
-/// whenever a folder's state is saved.
-#[derive(Clone, Default)]
-pub(super) struct Locator(Arc<RwLock<ContentPaths>>);
-
-/// Per folder, the path of each content hash.
-type ContentPaths = HashMap<String, HashMap<[u8; 32], NfcPath>>;
-
-impl Locator {
-    pub(super) fn lookup(&self) -> ContentLocator {
-        let map = self.0.clone();
-        Arc::new(move |folder, content| {
-            map.read()
-                .ok()?
-                .get(folder)
-                .and_then(|paths| paths.get(content))
-                .cloned()
-        })
-    }
-
-    /// Replaces the folder's paths with `Planner::content_paths`.
-    pub(super) fn set<'a>(
-        &self,
-        folder: &str,
-        paths: impl Iterator<Item = ([u8; 32], &'a NfcPath)>,
-    ) {
-        let paths = paths
-            .map(|(content, path)| (content, path.clone()))
-            .collect();
-        if let Ok(mut map) = self.0.write() {
-            map.insert(folder.to_owned(), paths);
-        }
-    }
-
-    pub(super) fn remove(&self, folder: &str) {
-        if let Ok(mut map) = self.0.write() {
-            map.remove(folder);
-        }
-    }
 }
 
 pub(super) struct EngineParts {
@@ -165,7 +146,10 @@ pub(super) struct Engine {
     /// False until the device holds a membership log; no folder runs before.
     pub(super) enrolled: bool,
     pub(super) stopping: Option<oneshot::Sender<()>>,
-    pub(super) fetch_retry_scheduled: bool,
+    /// When the next `RetryFetches` is due, if one is scheduled.
+    pub(super) fetch_retry_at: Option<tokio::time::Instant>,
+    /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
+    enroll_dials: Option<JoinHandle<()>>,
 }
 
 /// The planners' clock: Unix time.
@@ -199,7 +183,8 @@ impl Engine {
             sync_waiters: Vec::new(),
             enrolled: false,
             stopping: None,
-            fetch_retry_scheduled: false,
+            fetch_retry_at: None,
+            enroll_dials: None,
         };
         engine.enrolled = engine.transport.is_enrolled();
         if !engine.enrolled {
@@ -239,11 +224,15 @@ impl Engine {
             return;
         };
         let accept = self.spawn_accept();
+        self.enroll_dials = self.spawn_enroll_dials();
         self.dial_missing();
         let mut save = tokio::time::interval(SAVE_EVERY);
         save.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut purge = tokio::time::interval(PURGE_EVERY);
         purge.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut pull =
+            tokio::time::interval_at(tokio::time::Instant::now() + PULL_EVERY, PULL_EVERY);
+        pull.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut control_open = true;
         loop {
             self.drain_pending().await;
@@ -264,9 +253,52 @@ impl Engine {
                 Some(message) = internal.recv() => self.on_internal(message).await,
                 _ = save.tick() => self.save_dirty().await,
                 _ = purge.tick() => self.purge_trash(),
+                _ = pull.tick() => self.pull_all(),
             }
         }
         accept.abort();
+        self.stop_enroll_dials();
+    }
+
+    /// While unenrolled, dials each `[network.addresses]` entry in turn to be enrolled by the
+    /// member there (`transport::enroll`), in rounds with a pause that doubles up to
+    /// [`MAX_ENROLL_REDIAL`], until a dial succeeds or the device is enrolled otherwise. This
+    /// reaches a member that cannot dial this device, as behind a stateful firewall.
+    fn spawn_enroll_dials(&self) -> Option<JoinHandle<()>> {
+        let addresses = self.config.network.addresses.clone();
+        if self.enrolled || addresses.is_empty() {
+            return None;
+        }
+        let (transport, internal) = (self.transport.clone(), self.internal.clone());
+        Some(tokio::spawn(async move {
+            let mut pause = FIRST_ENROLL_REDIAL;
+            loop {
+                for addr in &addresses {
+                    if transport.is_enrolled() {
+                        return;
+                    }
+                    match transport.connect_enrolling(addr.clone()).await {
+                        Ok(session) => {
+                            let _ = internal.send(Internal::Session(session));
+                            return;
+                        }
+                        Err(error) => debug!(
+                            endpoint = %addr.id,
+                            error = %crate::text::error_chain(&error),
+                            "enrollment dial failed"
+                        ),
+                    }
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(MAX_ENROLL_REDIAL);
+            }
+        }))
+    }
+
+    fn stop_enroll_dials(&mut self) {
+        if let Some(task) = self.enroll_dials.take() {
+            task.abort();
+        }
     }
 
     fn spawn_accept(&self) -> JoinHandle<()> {
@@ -277,7 +309,7 @@ impl Engine {
                 tokio::spawn(async move {
                     match incoming.establish().await {
                         Ok(session) => {
-                            let _ = internal.send(Internal::Accepted(session));
+                            let _ = internal.send(Internal::Session(session));
                         }
                         Err(error) => debug!(%error, "incoming connection refused"),
                     }
@@ -312,9 +344,22 @@ impl Engine {
                 debug!(%peer, reason, "peer disconnected");
             }
             SessionEvent::LogChanged { spec } => self.spec_changed(spec).await,
-            SessionEvent::RemoteBatch { batch, .. } => {
+            SessionEvent::RemoteBatch {
+                peer,
+                batch,
+                stored,
+                pushed,
+            } => {
+                self.batch_arrived(&batch);
                 let folder = batch.folder.clone();
+                // Relayed after the planner took it in, so the content it asks for is marked
+                // as being fetched before any peer that hears of it can ask this device.
+                let relay = pushed && stored == BatchOutcome::New && batch.author != self.me;
+                let relayed = relay.then(|| batch.clone());
                 self.feed(&folder, Event::RemoteBatch(batch)).await;
+                if let Some(batch) = relayed {
+                    self.relay(&batch, peer);
+                }
             }
             SessionEvent::BatchesDone {
                 peer,
@@ -343,10 +388,15 @@ impl Engine {
                 generation,
                 path,
                 planned_copy,
+                content,
                 outcome,
             } => {
-                self.on_stepped(&folder, generation, path, planned_copy, outcome)
-                    .await;
+                let step = super::commands::StepDone {
+                    path,
+                    planned_copy,
+                    content,
+                };
+                self.on_stepped(&folder, generation, step, outcome).await;
             }
             Internal::FetchFailed {
                 folder,
@@ -354,7 +404,15 @@ impl Engine {
                 content,
                 peer,
                 error,
-            } => self.on_fetch_failed(&folder, generation, content, peer, &error),
+                not_found,
+            } => {
+                let failure = super::commands::FetchFailure {
+                    peer,
+                    error,
+                    not_found,
+                };
+                self.on_fetch_failed(&folder, generation, content, failure);
+            }
             Internal::Rescan {
                 folder,
                 generation,
@@ -362,16 +420,22 @@ impl Engine {
                 kind,
             } => self.on_rescan(&folder, generation, scope, kind),
             Internal::RetryFetches => {
-                self.fetch_retry_scheduled = false;
+                self.fetch_retry_at = None;
                 let folders: Vec<String> = self.folders.keys().cloned().collect();
                 for folder in folders {
                     self.pump_fetches(&folder);
                 }
             }
             Internal::Dialed { peer, outcome } => self.on_dialed(peer, outcome),
-            Internal::Accepted(session) => self.on_session(session),
-            Internal::LinkClosed { peer, link } => self.on_link_closed(peer, link),
+            Internal::Session(session) => self.on_session(session),
+            Internal::LinkClosed {
+                peer,
+                link,
+                replaced,
+            } => self.on_link_closed(peer, link, replaced),
+            Internal::HandoverExpired { peer, token } => self.on_handover_expired(peer, token),
             Internal::Redial(peer) => self.redial(peer),
+            Internal::DialWaitOver => {}
         }
     }
 
@@ -425,6 +489,7 @@ impl Engine {
         accept: &JoinHandle<()>,
     ) {
         accept.abort();
+        self.stop_enroll_dials();
         self.sync_waiters.clear();
         for runtime in self.folders.values_mut() {
             runtime.stop_watching();

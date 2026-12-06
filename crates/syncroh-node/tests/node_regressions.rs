@@ -217,6 +217,51 @@ async fn unenrolled_node_is_enrolled_by_an_admin_then_syncs() {
     node_n.stop().await.unwrap();
 }
 
+/// Only the unenrolled device knows where the admin is (its `[network.addresses]`), as behind
+/// a stateful firewall with relays off: it dials the admin with the enrolling dialer's hello,
+/// is enrolled, and syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unenrolled_node_dials_the_admin_to_enroll() {
+    let (a, n) = (Device::new("a", 83), Device::new("n", 84));
+    let cluster = Cluster::with_admins(
+        1,
+        &[a.member(), n.member()],
+        &[("photos", &["a", "n"])],
+        &[("a", &a)],
+    );
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    let node_a = a.start(&cluster).await.unwrap();
+    let port = node_a
+        .endpoint()
+        .addr()
+        .ip_addrs()
+        .find(|addr| addr.is_ipv4())
+        .expect("a binds an IPv4 address")
+        .port();
+    let text = n.config_text(&cluster.root_fp(), &["photos"], "")
+        + &format!(
+            "\n[network.addresses]\n{:?} = [\"127.0.0.1:{port}\"]\n",
+            node_a.endpoint_id().to_string()
+        );
+    std::fs::write(n.config_path(), text).unwrap();
+    let node_n = n.launch().await.unwrap();
+    wait_until_enrolled(&node_n).await;
+    assert_eq!(
+        node_n.log().await.unwrap().head(),
+        node_a.log().await.unwrap().head()
+    );
+
+    a.write("photos", "welcome.txt", b"hello new device");
+    sync(&node_a).await;
+    sync(&node_n).await;
+    assert_eq!(
+        n.read("photos", "welcome.txt").as_deref(),
+        Some(&b"hello new device"[..])
+    );
+    node_a.stop().await.unwrap();
+    node_n.stop().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enrollment_with_a_log_from_another_root_is_refused() {
     let n = Device::without_key("n", 0);
@@ -262,6 +307,66 @@ async fn enrollment_with_a_log_that_omits_this_device_is_refused() {
     assert_eq!(code, Some(close_code::NOT_ENROLLED));
     assert!(node_n.log().await.is_err(), "nothing was stored");
     node_n.stop().await.unwrap();
+}
+
+/// B and C know only A's address, a star: B's edit reaches C through A, which relays B's
+/// batch (decision 51) and serves the content it fetched itself. C neither reconnects nor
+/// pulls after the edit, so only the relay can bring it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_cross_a_star_through_the_hub() {
+    let (a, b, c) = (
+        Device::new("a", 71),
+        Device::new("b", 72),
+        Device::new("c", 73),
+    );
+    let cluster = Cluster::new(&[&a, &b, &c], &[("docs", &[&a, &b, &c])]);
+    for device in [&a, &b, &c] {
+        device.write_config(&cluster.root_fp(), &["docs"]);
+    }
+    let node_a = a.start(&cluster).await.unwrap();
+    let node_b = b.start(&cluster).await.unwrap();
+    let node_c = c.start(&cluster).await.unwrap();
+    introduce(&a, &node_a, &b, &node_b);
+    introduce(&a, &node_a, &c, &node_c);
+    for node in [&node_b, &node_c] {
+        wait_until_connected(node, &a.fp()).await;
+        sync(node).await;
+    }
+
+    b.write("docs", "from-b.txt", b"written on b");
+    sync(&node_b).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while c.read("docs", "from-b.txt").as_deref() != Some(&b"written on b"[..]) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "b's edit did not reach c through a"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let peers = node_c.status().await.unwrap().peers;
+    assert!(
+        peers.iter().all(|peer| peer.device != b.fp()),
+        "c met b directly"
+    );
+
+    for node in [node_a, node_b, node_c] {
+        node.stop().await.unwrap();
+    }
+}
+
+async fn wait_until_connected(node: &Node, peer: &Fingerprint) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let peers = node.status().await.unwrap().peers;
+        if peers.iter().any(|connected| connected.device == *peer) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not connected in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 async fn wait_until_enrolled(node: &Node) {

@@ -1,7 +1,7 @@
 # NixOS module `services.syncroh`: one system daemon (`syncroh --system run`) with a generated,
 # read-only syncroh.toml. A read-only config is managed: CLI commands that would edit it refuse,
-# so folders and network settings change here only. The CLI talks to the daemon as the service
-# user only (root included is refused), for example `sudo -u syncroh syncroh --system status`.
+# so folders and network settings change here only. The daemon answers its own user only (root
+# included), so the `syncroh` command installed here runs the CLI as that user with `--system`.
 {
   config,
   lib,
@@ -11,6 +11,23 @@
 let
   cfg = config.services.syncroh;
   inherit (lib) mkOption types;
+
+  credentialPath = "/run/credentials/syncroh.service/device-key";
+  keyFileSetting = if cfg.keyFileViaCredential then credentialPath else cfg.keyFile;
+
+  # `syncroh` for admins: the daemon only answers its own user, so run as that user with the
+  # system paths. Root switches with runuser; the service user runs it directly.
+  adminWrapper = pkgs.writeShellScriptBin "syncroh" ''
+    real=${lib.getExe' cfg.package "syncroh"}
+    if [ "$(${pkgs.coreutils}/bin/id -un)" = ${lib.escapeShellArg cfg.user} ]; then
+      exec "$real" --system "$@"
+    fi
+    if [ "$(${pkgs.coreutils}/bin/id -u)" != 0 ]; then
+      echo "syncroh: run as root (sudo syncroh ...) or as ${cfg.user}" >&2
+      exit 1
+    fi
+    exec ${pkgs.util-linux}/bin/runuser -u ${lib.escapeShellArg cfg.user} -- "$real" --system "$@"
+  '';
 
   dropNulls = lib.filterAttrs (_: value: value != null);
 
@@ -43,7 +60,7 @@ let
     device = {
       name = cfg.deviceName;
     }
-    // lib.optionalAttrs (cfg.keyFile != null) { key_file = cfg.keyFile; };
+    // lib.optionalAttrs (cfg.keyFile != null) { key_file = keyFileSetting; };
     cluster.root = cfg.clusterRoot;
     network = networkSettings;
     folder = folderSettings;
@@ -148,11 +165,23 @@ in
       example = "/run/agenix/syncroh-key";
       description = ''
         Absolute path of a device key written by `syncroh device keygen`, for example from sops
-        or agenix. It must be owned by the service user with mode 0600 (agenix:
-        `owner = "syncroh"`), and must not be a Nix path, which would copy it into the
-        world-readable store. When null, the daemon creates a key in its state directory on
+        or agenix, with mode 0600. It must not be a Nix path, which would copy it into the
+        world-readable store. See `keyFileViaCredential` for who must own it. When null, the daemon creates a key in its state directory on
         first start. The key backend is recorded at first start; switching between the two
         later is refused.
+      '';
+    };
+
+    keyFileViaCredential = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Pass `keyFile` to the daemon as a systemd credential (`LoadCredential`), so the file
+        may stay owned by root, as sops-nix and agenix create it by default. The credential
+        exists only while the service runs, so `syncroh init` with the service stopped needs
+        `--config` pointing at a copy of syncroh.toml whose `key_file` names a copy of the key
+        owned by the service user. When false, the daemon reads `keyFile` directly, and it
+        must be owned by the service user.
       '';
     };
 
@@ -220,7 +249,7 @@ in
     ];
 
     environment.etc."syncroh/syncroh.toml".source = configFile;
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [ adminWrapper ];
 
     users.users = lib.mkIf (cfg.user == "syncroh") {
       syncroh = {
@@ -278,6 +307,9 @@ in
         StateDirectoryMode = "0700";
         RuntimeDirectory = "syncroh";
         RuntimeDirectoryMode = "0700";
+        LoadCredential = lib.optional (
+          cfg.keyFile != null && cfg.keyFileViaCredential
+        ) "device-key:${cfg.keyFile}";
         UMask = "0077";
 
         ProtectSystem = "strict";

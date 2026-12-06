@@ -146,8 +146,8 @@ impl Engine {
             .folders
             .iter()
             .map(|(id, runtime)| {
-                let reachable = self.peers.connected_members(&self.spec, id, &self.me);
-                runtime.status(!reachable.is_empty())
+                let members = self.peers.reachable_members(&self.spec, id, &self.me);
+                runtime.status(&members)
             })
             .collect();
         NodeStatus {

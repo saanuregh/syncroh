@@ -359,3 +359,64 @@ fn open_socket_directory_is_refused() {
     assert!(refused.contains("open to other users"), "stderr: {refused}");
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
 }
+
+/// `device key` reads a key file that systemd's `LoadCredential=` made group-readable (mode
+/// 0440) when it lies in `$CREDENTIALS_DIRECTORY`, refuses it anywhere else, and falls back to
+/// reading the key itself when the socket path is too long for a Unix socket.
+#[test]
+fn device_key_reads_systemd_credentials_and_long_socket_paths() {
+    let device = Device::new("s");
+    let credentials = device.path("credentials");
+    fs::create_dir(&credentials).unwrap();
+    let key = credentials.join("device-key");
+    let keygen = device.ok(&["device", "keygen", key.to_str().unwrap(), "--name", "s"]);
+    let fingerprint = quoted(&keygen, "fingerprint");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o440)).unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o500)).unwrap();
+    device.write_config(Some(&key), &[], Some(&fingerprint));
+
+    let refused = device.fails(&["device", "key"]);
+    assert!(
+        refused.contains("may be read or written by others"),
+        "{refused}"
+    );
+    let output = device
+        .command(&["device", "key"])
+        .env("CREDENTIALS_DIRECTORY", &credentials)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        quoted(&String::from_utf8(output.stdout).unwrap(), "fingerprint"),
+        fingerprint
+    );
+
+    let long_socket = device.path(&format!("{}/api.sock", "s".repeat(120)));
+    let output = Command_::new(binary())
+        .arg("--config")
+        .arg(device.config_path())
+        .arg("--state-dir")
+        .arg(device.path("state"))
+        .arg("--socket")
+        .arg(&long_socket)
+        .args(["device", "key"])
+        .env("CREDENTIALS_DIRECTORY", &credentials)
+        .env("HOME", device.path("home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        quoted(&String::from_utf8(output.stdout).unwrap(), "fingerprint"),
+        fingerprint
+    );
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+}

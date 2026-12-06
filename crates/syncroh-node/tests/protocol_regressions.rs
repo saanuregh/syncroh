@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Regressions from the task 11 review: membership enforced for the life of a session, one
-//! batch request in flight, one session per device.
+//! batch request in flight, one session per device; and from the product fix pass: outboard
+//! rebuilds only for the recorded file.
 
 mod protocol_support;
 
@@ -111,6 +112,9 @@ async fn new_session_replaces_old() {
         matches!(&closed, ConnectionError::LocallyClosed)
             || close_code_from(closed) == Some(close_code::REPLACED)
     );
+    // Whichever side closed it, the node can tell the device is still reachable.
+    assert!(first.replaced());
+    assert!(!second.replaced());
 
     // The second session works. Whether a saw the first one end before or after the second
     // was registered, its events leave b connected.
@@ -129,4 +133,64 @@ async fn new_session_replaces_old() {
         }
     }
     assert!(connected >= 1, "b reported as disconnected");
+}
+
+/// A served file whose outboard is missing gets one rebuilt from the file, but only while the
+/// file still has its record's size and mtime and holds the content; a stale file is refused
+/// as not found and leaves no outboard behind for whatever it holds now.
+#[tokio::test]
+async fn missing_outboards_are_rebuilt_only_for_the_recorded_file() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let node_b = node(&b, root, &entries).await;
+    let request = node_a.share("photo.jpg", &vec![7u8; 300_000]);
+    let outboard = |content: &[u8; 32]| {
+        let hex: String = content.iter().map(|byte| format!("{byte:02x}")).collect();
+        node_a.folder.root().join(".syncroh/outboard").join(hex)
+    };
+    std::fs::remove_file(outboard(&request.content)).unwrap();
+
+    let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    session.request_blocks("photos", &request).await.unwrap();
+    assert!(outboard(&request.content).exists(), "rebuilt from the file");
+
+    // Same size and mtime as the record, other bytes: hashed once, refused, nothing stored.
+    std::fs::remove_file(outboard(&request.content)).unwrap();
+    let file = node_a.folder.root().join("photo.jpg");
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let other = vec![8u8; 300_000];
+    std::fs::write(&file, &other).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    for _ in 0..2 {
+        let refused = session.request_blocks("photos", &request).await;
+        assert!(
+            matches!(
+                refused,
+                Err(TransferError::Refused(BlocksRefusal::NotFound))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(!outboard(&request.content).exists());
+    assert!(!outboard(blake3::hash(&other).as_bytes()).exists());
+
+    // Another size: refused without hashing.
+    std::fs::write(&file, b"short").unwrap();
+    let refused = session.request_blocks("photos", &request).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TransferError::Refused(BlocksRefusal::NotFound))
+        ),
+        "{refused:?}"
+    );
+    assert!(!outboard(blake3::hash(b"short").as_bytes()).exists());
 }

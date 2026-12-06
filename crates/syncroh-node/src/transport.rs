@@ -13,8 +13,8 @@
 //! Membership is enforced for the life of a session, not only at setup: whenever the log gains
 //! entries (from any peer or [`Transport::reload_log`]), every session gets the new heads, and
 //! sessions with peers the spec no longer lists are closed (decision 50). There is at most one
-//! session per device; a new one replaces the old. A device without a log yet accepts only an
-//! enrollment connection from a member (`enroll.rs`).
+//! session per device; a new one replaces the old. A device without a log yet takes part only
+//! in enrollment connections with a member, accepted or dialed (`enroll.rs`).
 //!
 //! # Driver contract
 //!
@@ -141,10 +141,29 @@ pub fn require_device_kx_group(conn: &Connection) -> Result<(), KxGroupError> {
     }
 }
 
-/// The path of verified content inside a folder, to serve block requests. Called on the async
+/// Where verified content is inside a folder, to serve block requests. Called on the async
 /// runtime, so it must answer from memory. The transport reads the path only in the folder
 /// registered under the same id ([`Transport::add_folder`]).
-pub type ContentLocator = Arc<dyn Fn(&str, &[u8; 32]) -> Option<NfcPath> + Send + Sync>;
+pub type ContentLocator = Arc<dyn Fn(&str, &[u8; 32]) -> Option<Located> + Send + Sync>;
+
+/// A [`ContentLocator`]'s answer for content the folder knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Located {
+    At(ContentPlace),
+    /// The device is fetching it itself; a peer asking hears
+    /// [`BlocksRefusal::Fetching`](crate::protocol::BlocksRefusal::Fetching).
+    Fetching,
+}
+
+/// A file the index holds with some content: its path, and the size and mtime its record
+/// gives, so a server can tell a file that changed since from one whose outboard is only
+/// missing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContentPlace {
+    pub path: NfcPath,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
 
 /// What sessions report to the caller, in the order they happened per session.
 #[derive(Debug)]
@@ -163,6 +182,9 @@ pub enum SessionEvent {
         peer: Fingerprint,
         batch: SignedBatch,
         stored: BatchOutcome,
+        /// Sent unasked ([`crate::protocol::Message::PushedBatch`]) rather than as an answer
+        /// to this side's batch request.
+        pushed: bool,
     },
     /// `peer` finished answering a batch request (for `Event::PullDone`).
     BatchesDone {
@@ -380,26 +402,38 @@ impl Transport {
         device: &Fingerprint,
         addr: EndpointAddr,
     ) -> Result<Session, SessionError> {
-        let deadline = Instant::now() + SETUP_TIMEOUT;
         if self.spec_endpoint(device)? != addr.id {
             return Err(SessionError::WrongEndpoint {
                 device: *device,
                 found: addr.id,
             });
         }
+        self.dial(addr, Some(*device)).await
+    }
+
+    /// While the device holds no log, dials `addr` (one of `[network.addresses]`) to be
+    /// enrolled by the member there (`enroll.rs`): on success the log is stored and the
+    /// session is live. Refused once the device is enrolled.
+    pub async fn connect_enrolling(&self, addr: EndpointAddr) -> Result<Session, SessionError> {
+        if self.is_enrolled() {
+            return Err(SessionError::Unexpected("the device is enrolled already"));
+        }
+        self.dial(addr, None).await
+    }
+
+    /// Connects to `addr` and runs the dialer's setup, all within one [`SETUP_TIMEOUT`].
+    async fn dial(
+        &self,
+        addr: EndpointAddr,
+        expected: Option<Fingerprint>,
+    ) -> Result<Session, SessionError> {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
         let dial = self.shared.endpoint.connect(addr, ALPN);
         let conn = tokio::time::timeout_at(deadline, dial)
             .await
             .map_err(SessionError::Timeout)?
             .map_err(SessionError::Connect)?;
-        session::establish(
-            self.shared.clone(),
-            conn,
-            Role::Dialer,
-            Some(*device),
-            deadline,
-        )
-        .await
+        session::establish(self.shared.clone(), conn, Role::Dialer, expected, deadline).await
     }
 
     /// The next incoming connection; `None` once the endpoint is closed. Run

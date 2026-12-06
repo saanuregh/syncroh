@@ -29,7 +29,7 @@ use tracing::{info, warn};
 
 use super::run::{Engine, Internal, RescanKind};
 use super::scans::{CachedHash, KnownMap};
-use super::{FolderState, FolderStatus};
+use super::{Detail, FolderState, FolderStatus};
 use crate::config::FolderConfig;
 use crate::scan::{FolderWatcher, IgnoreRules, KnownFile};
 use crate::storage::{FolderHandle, FolderSettings, LocalFs, Storage, StorageError};
@@ -41,11 +41,29 @@ const MAX_REPORTS: usize = 100;
 pub(super) struct Fetch {
     pub(super) request: BlockRequest,
     pub(super) running: bool,
+    /// Failed attempts since the fetch began or a peer last connected.
     pub(super) failures: u32,
-    pub(super) tried: BTreeSet<syncroh_core::crypto::Fingerprint>,
+    /// Attempts started, which number the entries of `asked`.
+    pub(super) attempts: u64,
+    /// The attempt that last asked each peer, so retries go to the peer asked longest ago.
+    pub(super) asked: BTreeMap<syncroh_core::crypto::Fingerprint, u64>,
+    /// No attempt before this; set after a failure, cleared when a peer connects.
+    pub(super) retry_at: Option<tokio::time::Instant>,
+    /// Peers that answered they do not hold the content. A fetch every connected member
+    /// answered so waits for a new batch for its path or a peer not in this set.
+    pub(super) not_found: BTreeSet<syncroh_core::crypto::Fingerprint>,
 }
 
-/// After this many failed attempts a fetch waits for a peer to connect again.
+impl Fetch {
+    /// Whether some connected member may still have the content.
+    pub(super) fn has_candidate(&self, members: &[syncroh_core::crypto::Fingerprint]) -> bool {
+        members.iter().any(|peer| !self.not_found.contains(peer))
+    }
+}
+
+/// After this many failed attempts a fetch no longer holds the folder busy, so `sync_once`
+/// stops waiting for it; it keeps retrying, with a growing pause, while a connected member
+/// may hold the content.
 pub(super) const MAX_FETCH_ATTEMPTS: u32 = 5;
 
 /// Batch requests to peers since the planner asked; answered with `Event::PullDone`.
@@ -180,13 +198,14 @@ impl FolderRuntime {
         self.reports.push_back(event);
     }
 
-    /// A fetch holds the folder busy while it runs, or while it can be retried and some peer
-    /// that shares the folder is connected.
-    pub(super) fn fetch_busy(fetch: &Fetch, reachable: bool) -> bool {
-        fetch.running || (reachable && fetch.failures < MAX_FETCH_ATTEMPTS)
+    /// A fetch holds the folder busy while it runs, or while it has failed fewer than
+    /// [`MAX_FETCH_ATTEMPTS`] times and a reachable member (`members`: connected, or handing
+    /// over to a new session) may hold the content.
+    pub(super) fn fetch_busy(fetch: &Fetch, members: &[syncroh_core::crypto::Fingerprint]) -> bool {
+        fetch.running || (fetch.failures < MAX_FETCH_ATTEMPTS && fetch.has_candidate(members))
     }
 
-    pub(super) fn is_idle(&self, reachable: bool) -> bool {
+    pub(super) fn is_idle(&self, members: &[syncroh_core::crypto::Fingerprint]) -> bool {
         !self.scan_running
             && self.scan_queue.is_empty()
             && self.delayed_rescans == 0
@@ -195,19 +214,29 @@ impl FolderRuntime {
             && !self
                 .fetches
                 .values()
-                .any(|fetch| Self::fetch_busy(fetch, reachable))
+                .any(|fetch| Self::fetch_busy(fetch, members))
     }
 
-    pub(super) fn status(&self, reachable: bool) -> FolderStatus {
+    pub(super) fn status(&self, members: &[syncroh_core::crypto::Fingerprint]) -> FolderStatus {
         FolderStatus {
             id: self.config.id.clone(),
             path: self.root(),
             state: self.state(),
-            busy: !self.is_idle(reachable),
+            busy: !self.is_idle(members),
             pending_fetches: self.fetches.len(),
             conflicts: self.conflicts.clone(),
             not_scanned: self.not_scanned.iter().cloned().collect(),
             reports: self.reports.iter().cloned().collect(),
+            held_deletes: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.held_deletes()))
+                .unwrap_or_default(),
+            unsent: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.unsent()))
+                .unwrap_or_default(),
         }
     }
 }
@@ -259,7 +288,7 @@ impl Engine {
             }
         }
         if let Some(planner) = &runtime.planner {
-            self.locator.set(&id, planner.content_paths());
+            self.locator.set(&id, planner);
         }
         self.folders.insert(id.clone(), runtime);
         self.execute(&id, commands).await;
@@ -395,6 +424,7 @@ impl Engine {
         runtime.stop_watching();
         runtime.scan_queue.clear();
         runtime.fetches.clear();
+        self.locator.clear_fetching(id);
         self.finish_retiring().await;
     }
 
@@ -470,7 +500,7 @@ impl Engine {
             return;
         };
         let state = planner.state();
-        self.locator.set(id, planner.content_paths());
+        self.locator.set(id, planner);
         let (store, folder) = (self.store.clone(), id.to_owned());
         if let Err(error) = blocking(move || store.save_folder_state(&folder, &state)).await {
             warn!(folder = id, %error, "saving the folder state failed");

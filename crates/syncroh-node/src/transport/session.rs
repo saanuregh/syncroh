@@ -9,7 +9,10 @@
 //!    dialing, to the device asked for).
 //! 3. Hello: the dialer opens the control stream and sends its hello; the acceptor verifies it
 //!    and answers with its own, so it reveals nothing to an unproven peer. Each side checks
-//!    the hello key against the spec fingerprint and the transcript signature.
+//!    the hello key against the spec fingerprint and the transcript signature. An acceptor
+//!    whose check of a listed dialer's signature fails tries the enrolling dialer's variant
+//!    transcript (`protocol::hello`); the setup then goes on unchanged, and the dialer, which
+//!    has no log, asks for all of it (`enroll.rs`).
 //! 4. Log: heads, then missing entries, verified and stored before anything else
 //!    (`log_sync.rs`); then the session is registered, which checks membership again against
 //!    the updated spec and replaces an older session with the same device.
@@ -36,8 +39,8 @@ use tokio::time::Instant;
 use super::log_sync;
 use super::{SessionError, SessionEvent, Shared, close_code};
 use crate::protocol::{
-    EXPORTER_LABEL, FrameError, Hello, Message, Party, Role, Transcript, read_frame, sign_hello,
-    verify_hello, write_frame,
+    EXPORTER_LABEL, FrameError, Hello, HelloError, Message, Party, Role, Transcript, read_frame,
+    sign_hello, verify_enrolling_hello, verify_hello, write_frame,
 };
 use crate::transfer::{self, Fetched, TransferError};
 
@@ -46,6 +49,9 @@ use crate::transfer::{self, Fetched, TransferError};
 const CONTROL_CAPACITY: usize = 256;
 /// Answers this side streams (batches, log entries); their tasks wait for room.
 const BULK_CAPACITY: usize = 16;
+/// Other authors' batches this side relays, written after the control queue; a full queue
+/// skips the relay instead of closing the session.
+const RELAY_CAPACITY: usize = 64;
 
 pub(crate) enum Outgoing {
     Message(Message),
@@ -61,6 +67,7 @@ pub(crate) struct Link {
     pub(crate) endpoint_id: EndpointId,
     pub(crate) role: Role,
     control: mpsc::Sender<Message>,
+    relay: mpsc::Sender<Message>,
     pub(crate) bulk: mpsc::Sender<Outgoing>,
     /// This side sent a batch request and awaits its `BatchesDone`.
     pub(crate) batches_requested: AtomicBool,
@@ -68,6 +75,8 @@ pub(crate) struct Link {
     pub(crate) serving_batches: AtomicBool,
     /// This side is answering the peer's log request.
     pub(crate) serving_log: AtomicBool,
+    /// A newer session with the same device took this one's place (`Shared::register`).
+    pub(crate) replaced: AtomicBool,
 }
 
 impl Link {
@@ -79,6 +88,16 @@ impl Link {
                 close_with(&self.conn, &SessionError::Backlogged);
                 Err(SessionError::Backlogged)
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::Closed),
+        }
+    }
+
+    /// Queues a relayed message on its own queue, so relays never take room from this side's
+    /// own messages; returns whether it was queued (false when the queue is full).
+    pub(crate) fn offer(&self, message: Message) -> Result<bool, SessionError> {
+        match self.relay.try_send(message) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::Closed),
         }
     }
@@ -123,16 +142,30 @@ impl Session {
         self.link.peer
     }
 
-    /// Queues a batch (`Command::SendBatch`, or a relayed one) without waiting. Refused when
-    /// the peer may not read the batch's folder.
+    /// Queues a batch (`Command::SendBatch`) without waiting. Refused when the peer may not
+    /// read the batch's folder.
     pub fn send_batch(&self, batch: SignedBatch) -> Result<(), SessionError> {
-        if !self.shared.may_read(&self.link.peer, &batch.folder) {
-            return Err(SessionError::NotPermitted {
-                peer: self.link.peer,
-                folder: batch.folder,
-            });
+        self.check_readable(&batch)?;
+        self.link.push(Message::PushedBatch(batch))
+    }
+
+    /// Queues another author's batch to pass on (decision 51) without waiting, on a queue of
+    /// its own written after this side's own messages. Unlike [`Session::send_batch`] a full
+    /// queue skips it rather than closing the session; returns whether it was queued. Refused when the peer may not read the batch's
+    /// folder.
+    pub fn relay_batch(&self, batch: SignedBatch) -> Result<bool, SessionError> {
+        self.check_readable(&batch)?;
+        self.link.offer(Message::PushedBatch(batch))
+    }
+
+    fn check_readable(&self, batch: &SignedBatch) -> Result<(), SessionError> {
+        if self.shared.may_read(&self.link.peer, &batch.folder) {
+            return Ok(());
         }
-        self.link.push(Message::Batch(batch))
+        Err(SessionError::NotPermitted {
+            peer: self.link.peer,
+            folder: batch.folder.clone(),
+        })
     }
 
     /// Asks the peer for batches (`Command::RequestBatches`) without waiting. They arrive as
@@ -177,6 +210,24 @@ impl Session {
     pub async fn closed(&self) -> ConnectionError {
         self.link.conn.closed().await
     }
+
+    pub fn is_closed(&self) -> bool {
+        self.link.conn.close_reason().is_some()
+    }
+
+    /// Whether the session ended because another session with the same device took its place,
+    /// on this side or the peer's: the device is still reachable over that other session, or
+    /// soon will be.
+    pub fn replaced(&self) -> bool {
+        if self.link.replaced.load(Ordering::Acquire) {
+            return true;
+        }
+        matches!(
+            self.link.conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(close))
+                if close.error_code == VarInt::from_u32(close_code::REPLACED)
+        )
+    }
 }
 
 /// Runs steps 1 to 4 by `deadline`; on failure closes the connection with the error's code
@@ -203,8 +254,11 @@ async fn setup(
     expected: Option<Fingerprint>,
 ) -> Result<Session, SessionError> {
     super::require_device_kx_group(conn)?;
-    if role == Role::Acceptor && !shared.enrolled() {
-        return super::enroll::accept(shared, conn).await;
+    if !shared.enrolled() {
+        return match role {
+            Role::Acceptor => super::enroll::accept(shared, conn).await,
+            Role::Dialer => super::enroll::dial(shared, conn).await,
+        };
     }
     let peer_id = conn.remote_id();
     let peer = shared
@@ -249,7 +303,15 @@ async fn setup(
         write_frame(&mut send, &Message::Hello(hello.clone())).await?;
     }
     let theirs = read_hello(&mut recv).await?;
-    let peer_key = verify_hello(&theirs, &transcript, role.other())?;
+    let peer_key = match verify_hello(&theirs, &transcript, role.other()) {
+        Ok(key) => key,
+        // The dialer may be a listed device that holds no log yet (`enroll.rs`). `peer` came
+        // from the spec, so the spec lists its fingerprint with this EndpointId.
+        Err(error @ HelloError::BadSignature(_)) if role == Role::Acceptor => {
+            verify_enrolling_hello(&theirs, &transcript).map_err(|_| error)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     if role == Role::Acceptor {
         write_frame(&mut send, &Message::Hello(hello)).await?;
     }
@@ -294,7 +356,7 @@ pub(super) fn start_link(
     role: Role,
     send: SendStream,
 ) -> Arc<Link> {
-    let (control, bulk) = spawn_writer(conn.clone(), send);
+    let (control, relay, bulk) = spawn_writer(conn.clone(), send);
     Arc::new(Link {
         id: shared.next_link_id(),
         conn: conn.clone(),
@@ -302,10 +364,12 @@ pub(super) fn start_link(
         endpoint_id: conn.remote_id(),
         role,
         control,
+        relay,
         bulk,
         batches_requested: AtomicBool::new(false),
         serving_batches: AtomicBool::new(false),
         serving_log: AtomicBool::new(false),
+        replaced: AtomicBool::new(false),
     })
 }
 
@@ -342,18 +406,24 @@ pub(super) fn close_with(conn: &Connection, error: &SessionError) {
 }
 
 /// Writes queued messages to the control stream: the caller's control queue first, then
-/// answers. Each queue keeps its own order.
+/// relays, then answers. Each queue keeps its own order.
 fn spawn_writer(
     conn: Connection,
     mut send: SendStream,
-) -> (mpsc::Sender<Message>, mpsc::Sender<Outgoing>) {
+) -> (
+    mpsc::Sender<Message>,
+    mpsc::Sender<Message>,
+    mpsc::Sender<Outgoing>,
+) {
     let (control, mut control_queue) = mpsc::channel::<Message>(CONTROL_CAPACITY);
+    let (relay, mut relay_queue) = mpsc::channel::<Message>(RELAY_CAPACITY);
     let (bulk, mut bulk_queue) = mpsc::channel::<Outgoing>(BULK_CAPACITY);
     tokio::spawn(async move {
         loop {
             let next = tokio::select! {
                 biased;
                 Some(message) = control_queue.recv() => Outgoing::Message(message),
+                Some(message) = relay_queue.recv() => Outgoing::Message(message),
                 Some(item) = bulk_queue.recv() => item,
                 else => break,
             };
@@ -373,5 +443,5 @@ fn spawn_writer(
         }
         let _ = send.finish();
     });
-    (control, bulk)
+    (control, relay, bulk)
 }

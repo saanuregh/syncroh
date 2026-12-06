@@ -104,7 +104,8 @@ async fn handle(
             });
             Ok(())
         }
-        Message::Batch(batch) => receive_batch(shared, link.peer, batch).await,
+        Message::Batch(batch) => receive_batch(shared, link.peer, batch, false).await,
+        Message::PushedBatch(batch) => receive_batch(shared, link.peer, batch, true).await,
         Message::BatchesDone { folder, denied } => {
             if !link.batches_requested.swap(false, Ordering::AcqRel) {
                 return Err(SessionError::Unexpected("batches done without a request"));
@@ -202,6 +203,7 @@ async fn receive_batch(
     shared: &Arc<Shared>,
     peer: Fingerprint,
     batch: SignedBatch,
+    pushed: bool,
 ) -> Result<(), SessionError> {
     if !shared.may_read(&peer, &batch.folder) {
         warn!(%peer, folder = batch.folder, "dropped a batch for a folder the peer may not read");
@@ -221,6 +223,7 @@ async fn receive_batch(
             peer,
             batch,
             stored,
+            pushed,
         })
         .await;
     Ok(())

@@ -24,35 +24,21 @@ let
   };
   words = pkgs.lib.concatStringsSep " " (pkgs.lib.replicate 23 "abandon" ++ [ "art" ]);
 
-  # Sends one UDP datagram from `port` to a peer through a raw socket, while the daemon holds
-  # that port. Conntrack records it as outbound, as a relay-coordinated hole punch would.
-  punch = pkgs.writers.writePython3Bin "punch" { } ''
-    import socket
-    import struct
-    import sys
-
-    peer, port = sys.argv[1], int(sys.argv[2])
-    payload = b"punch"
-    header = struct.pack("!HHHH", port, port, 8 + len(payload), 0)
-    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
-    raw.sendto(header + payload, (peer, 0))
-  '';
-
   syncrohNode =
-    name: peer:
+    name: peer: viaCredential:
     { nodes, lib, ... }:
     {
       imports = [ module ];
       environment.etc."syncroh-test/device-key" = {
         text = "syncroh-device-seed 1\n${lib.strings.replicate 32 devices.${name}.seed}\n";
         mode = "0600";
-        user = "syncroh";
-        group = "syncroh";
+        # Through a credential the key stays root's; read directly it must be the daemon's.
+        user = if viaCredential then "root" else "syncroh";
+        group = if viaCredential then "root" else "syncroh";
       };
       environment.systemPackages = [
         pkgs.socat
         pkgs.conntrack-tools
-        punch
       ];
       networking.firewall.enable = true;
       services.syncroh = {
@@ -60,6 +46,7 @@ let
         deviceName = name;
         clusterRoot = root;
         keyFile = "/etc/syncroh-test/device-key";
+        keyFileViaCredential = viaCredential;
         folders.shared.path = "/srv/shared";
         network = {
           relays = "none";
@@ -77,8 +64,8 @@ pkgs.testers.runNixOSTest {
   name = "syncroh-two-nodes";
 
   nodes = {
-    node1 = syncrohNode "node1" "node2";
-    node2 = syncrohNode "node2" "node1";
+    node1 = syncrohNode "node1" "node2" false;
+    node2 = syncrohNode "node2" "node1" true;
     opened =
       { ... }:
       {
@@ -106,7 +93,7 @@ pkgs.testers.runNixOSTest {
       import shlex
 
       def cli(machine, args, check=True):
-          command = "runuser -u syncroh -- syncroh --system " + args
+          command = "syncroh " + args
           return machine.succeed(command) if check else machine.fail(command)
 
       def write(machine, name, text):
@@ -114,10 +101,8 @@ pkgs.testers.runNixOSTest {
               "runuser -u syncroh -- sh -c " + shlex.quote(f"printf %s {shlex.quote(text)} > /srv/shared/{name}")
           )
 
-      def expect_file(machine, name, text, punch_to=None):
+      def expect_file(machine, name, text):
           check = f"test \"$(cat /srv/shared/{name})\" = {shlex.quote(text)}"
-          if punch_to:
-              check = f"punch {punch_to} ${toString port}; " + check
           machine.wait_until_succeeds(check, timeout=180)
 
       start_all()
@@ -136,9 +121,17 @@ pkgs.testers.runNixOSTest {
 
       with subtest("config is managed and the CLI needs the service user"):
           node1.succeed("test ! -w /etc/syncroh/syncroh.toml")
-          out = node1.fail("runuser -u syncroh -- syncroh --system folder add other /srv/other 2>&1")
+          out = node1.fail("syncroh folder add other /srv/other 2>&1")
           assert "managed declaratively" in out, out
-          node1.fail("syncroh --system status")
+          # Root itself is refused by the daemon; the wrapper switches to the service user.
+          node1.fail("${nodes.node1.services.syncroh.package}/bin/syncroh --system status")
+          # The wrapper also works for the service user itself.
+          node1.succeed("runuser -u syncroh -- syncroh status")
+
+      with subtest("node2 reads its root-owned key through a systemd credential"):
+          assert node2.succeed("stat -c '%a %U' /etc/syncroh-test/device-key").strip() == "600 root"
+          assert "device-key" in node2.succeed("systemctl cat syncroh | grep LoadCredential")
+          assert "/run/credentials/syncroh.service/device-key" in node2.succeed("cat /etc/syncroh/syncroh.toml")
 
       with subtest("a key created in the state directory without keyFile"):
           assert opened.succeed("stat -c '%a %U' /var/lib/syncroh/device.key").strip() == "600 syncroh"
@@ -169,11 +162,11 @@ pkgs.testers.runNixOSTest {
           print(cli(node1, "cluster diff /tmp/spec"))
           print(cli(node1, "cluster apply /tmp/spec"))
 
-      with subtest("first sync, node1 to node2, through both firewalls"):
-          # node2 is unenrolled, so it never dials; node1's packets reach it only once node2
-          # has sent one packet out from the same port (the hole punch a relay coordinates).
+      with subtest("enrollment and first sync through both firewalls"):
+          # node2 is unenrolled and dials node1's configured address itself, so each side's
+          # outbound packets open its own stateful firewall; no port is open.
           write(node1, "from-node1.txt", "hello from node1")
-          expect_file(node2, "from-node1.txt", "hello from node1", punch_to="${ip "node1"}")
+          expect_file(node2, "from-node1.txt", "hello from node1")
 
       with subtest("after a restart both sides dial and punch through on their own"):
           for machine in (node1, node2):

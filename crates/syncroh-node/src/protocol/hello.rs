@@ -11,7 +11,7 @@
 //! | --- | --- |
 //! | 16 | `syncroh/hello/v1` |
 //! | 32 | exporter, label `syncroh/1`, empty context |
-//! | 1 | signer role: 1 dialer, 2 acceptor |
+//! | 1 | signer role: 1 dialer, 2 acceptor, 3 enrolling dialer |
 //! | 32 | dialer EndpointId |
 //! | 32 | acceptor EndpointId |
 //! | 48 | dialer device fingerprint |
@@ -21,6 +21,26 @@
 //! Every field has a fixed size, so the layout needs no length prefixes. Parties are ordered by
 //! role rather than as "self" and "peer", so both sides build the same bytes except the role:
 //! a signature reflected back to its signer, or replayed with the endpoints swapped, fails.
+//!
+//! # The enrolling dialer's variant
+//!
+//! A device without a membership log that dials a member to enroll itself (`transport::
+//! enroll`) cannot know the acceptor's device fingerprint, which only the log holds. It signs
+//! the same layout with role byte 3 and 48 zero bytes as the acceptor fingerprint; every other
+//! field is as above, so the signature still binds this TLS session (exporter), both
+//! EndpointIds as TLS authenticated them, its own fingerprint and the pinned root. The
+//! acceptor answers with a normal role-2 hello, which the dialer checks against the key it
+//! presents and later against the log.
+//!
+//! - Cross-role confusion: the role byte differs from both normal roles, so a variant
+//!   signature never verifies as a normal dialer's or acceptor's hello, nor a normal one as the
+//!   variant; and no honest party signs a zero acceptor fingerprint in a normal transcript.
+//! - Reflection: an acceptor never signs role 3, and the dialer accepts only a role-2 answer,
+//!   so neither side's signature can be sent back as the other's.
+//! - Replay: the exporter is unique to the TLS session, as for normal hellos.
+//! - What it gives up: the dialer's signature does not name the acceptor's device key, only its
+//!   EndpointId. The acceptor is tied to its key by its own hello, and the dialer requires the
+//!   verified log to list that key's fingerprint with that EndpointId.
 
 use syncroh_core::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey, sha384, verify};
 
@@ -35,6 +55,9 @@ pub enum Role {
     Dialer,
     Acceptor,
 }
+
+/// The role byte of the enrolling dialer's variant transcript.
+const ENROLLING_DIALER: u8 = 3;
 
 impl Role {
     fn byte(self) -> u8 {
@@ -78,14 +101,24 @@ impl Transcript {
 
     /// SHA-384 of the layout in the module docs, as signed by `signer`.
     pub fn digest(&self, signer: Role) -> [u8; 48] {
+        self.digest_with(signer.byte(), &self.acceptor.device)
+    }
+
+    /// SHA-384 of the enrolling dialer's variant: role byte 3 and a zero acceptor fingerprint;
+    /// `self.acceptor.device` is ignored.
+    pub fn enrolling_digest(&self) -> [u8; 48] {
+        self.digest_with(ENROLLING_DIALER, &Fingerprint::from_bytes([0; 48]))
+    }
+
+    fn digest_with(&self, role: u8, acceptor_device: &Fingerprint) -> [u8; 48] {
         sha384(&[
             TRANSCRIPT_TAG,
             &self.exporter,
-            &[signer.byte()],
+            &[role],
             &self.dialer.endpoint_id,
             &self.acceptor.endpoint_id,
             self.dialer.device.as_bytes(),
-            self.acceptor.device.as_bytes(),
+            acceptor_device.as_bytes(),
             self.root.as_bytes(),
         ])
     }
@@ -118,6 +151,32 @@ pub fn sign_hello(
     })
 }
 
+/// The hello of an enrolling dialer: its key and its signature over the variant transcript.
+pub fn sign_enrolling_hello(
+    key: &SigningKey,
+    transcript: &Transcript,
+) -> Result<Hello, CryptoError> {
+    let signature = key.sign(SIGNATURE_DOMAIN, &transcript.enrolling_digest())?;
+    Ok(Hello {
+        protocol: PROTOCOL_VERSION,
+        device_key: key.public(),
+        transcript_sig: signature,
+    })
+}
+
+/// Checks an enrolling dialer's hello: the version, that its key is the dialer the transcript
+/// names, and the signature over the variant transcript. Returns the verified key.
+pub fn verify_enrolling_hello(
+    hello: &Hello,
+    transcript: &Transcript,
+) -> Result<PublicKey, HelloError> {
+    check_hello(
+        hello,
+        &transcript.dialer.device,
+        &transcript.enrolling_digest(),
+    )
+}
+
 /// Checks a hello sent by `signer`: the version, that its key is the device the transcript
 /// names for that role, and the signature. Returns the verified key.
 pub fn verify_hello(
@@ -125,23 +184,88 @@ pub fn verify_hello(
     transcript: &Transcript,
     signer: Role,
 ) -> Result<PublicKey, HelloError> {
+    check_hello(
+        hello,
+        &transcript.party(signer).device,
+        &transcript.digest(signer),
+    )
+}
+
+fn check_hello(
+    hello: &Hello,
+    expected: &Fingerprint,
+    digest: &[u8; 48],
+) -> Result<PublicKey, HelloError> {
     if hello.protocol != PROTOCOL_VERSION {
         return Err(HelloError::Version(hello.protocol));
     }
     let key = &hello.device_key;
-    let expected = transcript.party(signer).device;
-    if key.fingerprint() != expected {
+    if key.fingerprint() != *expected {
         return Err(HelloError::WrongDevice {
-            expected,
+            expected: *expected,
             found: key.fingerprint(),
         });
     }
-    verify(
-        key,
-        SIGNATURE_DOMAIN,
-        &transcript.digest(signer),
-        &hello.transcript_sig,
-    )
-    .map_err(HelloError::BadSignature)?;
+    verify(key, SIGNATURE_DOMAIN, digest, &hello.transcript_sig)
+        .map_err(HelloError::BadSignature)?;
     Ok(key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use syncroh_core::crypto::Seed;
+
+    use super::*;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_seed(&Seed::from_bytes(&[seed; 32]), "device").unwrap()
+    }
+
+    /// A variant hello verifies only as the variant, and a normal one never as the variant,
+    /// in either role or with the real or the zero acceptor fingerprint.
+    #[test]
+    fn enrolling_and_normal_hellos_do_not_cross() {
+        let (dialer, acceptor) = (key(1), key(2));
+        let transcript = Transcript {
+            exporter: [9; 32],
+            dialer: Party {
+                endpoint_id: [1; 32],
+                device: dialer.public().fingerprint(),
+            },
+            acceptor: Party {
+                endpoint_id: [2; 32],
+                device: acceptor.public().fingerprint(),
+            },
+            root: key(3).public().fingerprint(),
+        };
+        let zeroed = Transcript {
+            acceptor: Party {
+                device: Fingerprint::from_bytes([0; 48]),
+                ..transcript.acceptor
+            },
+            ..transcript
+        };
+
+        let enrolling = sign_enrolling_hello(&dialer, &transcript).unwrap();
+        assert!(verify_enrolling_hello(&enrolling, &transcript).is_ok());
+        assert!(verify_enrolling_hello(&enrolling, &zeroed).is_ok());
+        for candidate in [&transcript, &zeroed] {
+            for role in [Role::Dialer, Role::Acceptor] {
+                assert!(verify_hello(&enrolling, candidate, role).is_err());
+            }
+        }
+
+        for (signer, role) in [(&dialer, Role::Dialer), (&acceptor, Role::Acceptor)] {
+            for candidate in [&transcript, &zeroed] {
+                let normal = sign_hello(signer, candidate, role).unwrap();
+                assert!(verify_enrolling_hello(&normal, &transcript).is_err());
+            }
+        }
+
+        let other_session = Transcript {
+            exporter: [8; 32],
+            ..transcript
+        };
+        assert!(verify_enrolling_hello(&enrolling, &other_session).is_err());
+    }
 }

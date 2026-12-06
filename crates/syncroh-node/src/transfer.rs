@@ -20,7 +20,7 @@
 //! connection) asks only for the rest. Progress is kept in memory: after a restart the
 //! transfer starts over, and `clean_temp` removes the old part file a day later.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -37,9 +37,9 @@ use tokio::time::error::Elapsed;
 use tracing::debug;
 
 use crate::protocol::{BlocksRefusal, FrameError, Message, read_frame, write_frame};
-use crate::scan::{CHUNK_GROUP_LOG, load_outboard};
+use crate::scan::{CHUNK_GROUP_LOG, FileVersion, Rebuilt, load_or_rebuild_outboard};
 use crate::storage::{FolderHandle, StorageError, TempFile};
-use crate::transport::{Shared, blocking};
+use crate::transport::{ContentPlace, Located, Shared, blocking};
 
 /// BLAKE3 chunks (1 KiB) per [`Message::Blocks`] frame: 1 MiB, 16 chunk groups.
 pub const PIECE_CHUNKS: u64 = 1024;
@@ -60,8 +60,8 @@ pub struct Fetched {
 pub enum TransferError {
     #[error("no folder is registered as {0:?}")]
     UnknownFolder(String),
-    #[error("the peer refused")]
-    Refused(#[from] BlocksRefusal),
+    #[error("the peer refused: {0}")]
+    Refused(BlocksRefusal),
     #[error("a fetch of this content into this folder is already running")]
     Busy,
     #[error("the peer sent data that does not verify")]
@@ -91,25 +91,52 @@ type ContentKey = (String, [u8; 32]);
 type LoadedOutboards = HashMap<ContentKey, Weak<PostOrderMemOutboard>>;
 
 /// Outboards being served, shared by concurrent streams for the same content so each is held
-/// once; dropped with the last stream.
+/// once; dropped with the last stream. Also the file versions whose rebuild found other
+/// content, so a stale record is not hashed again for every request.
 #[derive(Default)]
 pub(crate) struct OutboardCache {
     loaded: Mutex<LoadedOutboards>,
+    failed: Arc<Mutex<FailedRebuilds>>,
 }
 
+/// Failed rebuilds remembered at most; the set starts over beyond this.
+const MAX_FAILED_REBUILDS: usize = 4096;
+
 impl OutboardCache {
+    /// The outboard for `content`, which the index holds at `place` in the folder, building
+    /// it from the file when none is stored (see [`load_or_rebuild_outboard`]).
     async fn get(
         &self,
         folder_id: &str,
         folder: &FolderHandle,
+        place: &ContentPlace,
         content: [u8; 32],
     ) -> Result<Option<Arc<PostOrderMemOutboard>>, StorageError> {
         let key = (folder_id.to_owned(), content);
         if let Some(outboard) = self.lock().get(&key).and_then(Weak::upgrade) {
             return Ok(Some(outboard));
         }
-        let loader = folder.clone();
-        let Some(outboard) = blocking(move || load_outboard(&loader, &content)).await? else {
+        let expected = FileVersion {
+            path: place.path.clone(),
+            size: place.size,
+            mtime_ns: place.mtime_ns,
+        };
+        let (loader, failed, failed_key) = (folder.clone(), self.failed.clone(), key.clone());
+        let load = move || {
+            let known_bad = |version: &FileVersion| {
+                lock_failed(&failed).contains(&(failed_key.clone(), version.clone()))
+            };
+            let rebuilt = load_or_rebuild_outboard(&loader, &expected, &content, &known_bad)?;
+            if let Rebuilt::Mismatch(version) = &rebuilt {
+                let mut failed = lock_failed(&failed);
+                if failed.len() >= MAX_FAILED_REBUILDS {
+                    failed.clear();
+                }
+                failed.insert((failed_key, version.clone()));
+            }
+            Ok::<_, StorageError>(rebuilt)
+        };
+        let Rebuilt::Outboard(outboard) = blocking(load).await? else {
             return Ok(None);
         };
         let outboard = Arc::new(outboard);
@@ -122,6 +149,12 @@ impl OutboardCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, LoadedOutboards> {
         self.loaded.lock().expect("outboard cache lock poisoned")
     }
+}
+
+type FailedRebuilds = HashSet<(ContentKey, FileVersion)>;
+
+fn lock_failed(failed: &Mutex<FailedRebuilds>) -> std::sync::MutexGuard<'_, FailedRebuilds> {
+    failed.lock().expect("failed rebuild lock poisoned")
 }
 
 /// Interrupted fetches by (folder id, content).
@@ -279,7 +312,7 @@ async fn fetch_round(
                 result?;
             }
             Some(Message::BlocksEnd) => return Ok(temp),
-            Some(Message::BlocksRefused(refusal)) => return Err(refusal.into()),
+            Some(Message::BlocksRefused(refusal)) => return Err(TransferError::Refused(refusal)),
             Some(_) => return Err(TransferError::Unexpected("expected blocks")),
             None => return Err(TransferError::Incomplete),
         }
@@ -359,7 +392,10 @@ pub(crate) async fn serve(
     };
     let end = match outcome {
         Ok(()) => Message::BlocksEnd,
-        Err(ServeError::Refuse(refusal)) => Message::BlocksRefused(refusal),
+        Err(ServeError::Refuse(refusal)) => {
+            debug!(%peer, %refusal, "refused a block request");
+            Message::BlocksRefused(refusal)
+        }
         Err(ServeError::Stream(error)) => {
             debug!(%peer, %error, "block stream failed");
             let _ = send.reset(VarInt::from_u32(0));
@@ -384,12 +420,14 @@ async fn stream_blocks(
         return Err(Refuse(BlocksRefusal::Denied));
     }
     let requested = ranges_from_wire(ranges).ok_or(Refuse(BlocksRefusal::BadRequest))?;
-    let (folder, path) = shared
-        .locate(folder_id, &content)
-        .ok_or(Refuse(BlocksRefusal::NotFound))?;
+    let (folder, place) = match shared.locate(folder_id, &content) {
+        Some((folder, Located::At(place))) => (folder, place),
+        Some((_, Located::Fetching)) => return Err(Refuse(BlocksRefusal::Fetching)),
+        None => return Err(Refuse(BlocksRefusal::NotFound)),
+    };
     let outboard = shared
         .outboards
-        .get(folder_id, &folder, content)
+        .get(folder_id, &folder, &place, content)
         .await
         .map_err(|error| {
             debug!(%error, "loading an outboard to serve");
@@ -399,7 +437,10 @@ async fn stream_blocks(
     let chunks = outboard.tree.chunks();
     let wanted =
         round_up_to_chunks_groups(requested, block_size()) & ChunkRanges::from(ChunkNum(0)..chunks);
-    let file = Arc::new(FolderFile { folder, path });
+    let file = Arc::new(FolderFile {
+        folder,
+        path: place.path,
+    });
     let mut start = 0;
     while start < chunks.0 {
         let end = start.saturating_add(PIECE_CHUNKS).min(chunks.0);

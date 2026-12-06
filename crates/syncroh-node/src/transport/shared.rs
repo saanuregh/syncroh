@@ -18,14 +18,13 @@ use iroh::EndpointId;
 use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
 use syncroh_core::log::{Accepted, Entry, Log, LogHash};
-use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
 use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::session::Link;
-use super::{ContentLocator, SessionError, SessionEvent, close_code};
+use super::{ContentLocator, Located, SessionError, SessionEvent, close_code};
 use crate::protocol::{Message, Role};
 use crate::storage::FolderHandle;
 use crate::store::Store;
@@ -172,8 +171,8 @@ impl Shared {
         lock(&self.folders).get(id).cloned()
     }
 
-    /// The registered folder `id` and the path of `content` in it.
-    pub(crate) fn locate(&self, id: &str, content: &[u8; 32]) -> Option<(FolderHandle, NfcPath)> {
+    /// The registered folder `id` and what it knows of `content`.
+    pub(crate) fn locate(&self, id: &str, content: &[u8; 32]) -> Option<(FolderHandle, Located)> {
         let folder = self.folder(id)?;
         Some((folder, (self.content)(id, content)?))
     }
@@ -354,6 +353,7 @@ impl Shared {
             }
         }
         if let Some(old) = sessions.insert(link.peer, link.clone()) {
+            old.replaced.store(true, Ordering::Release);
             old.conn
                 .close(VarInt::from_u32(close_code::REPLACED), b"replaced");
         }

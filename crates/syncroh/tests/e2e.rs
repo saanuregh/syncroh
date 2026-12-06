@@ -10,13 +10,9 @@ mod cli_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use cli_support::*;
-
-/// How long a test watches for something that must not arrive, after a later change from the
-/// same sender did arrive.
-const SETTLE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Options {
@@ -145,24 +141,42 @@ fn has(device: &Device, relative: &str, text: &str) -> bool {
     fs::read(file(device, relative)).is_ok_and(|bytes| bytes == text.as_bytes())
 }
 
+/// `syncroh sync`: the device has scanned, pulled from every connected peer and finished
+/// the steps and fetches that led to.
+fn sync(device: &Device) {
+    let out = device.ok(&["sync"]);
+    assert!(out.ends_with("synced\n"), "{} sync: {out}", device.name);
+}
+
+/// Syncs `sender`, then each receiver, which then holds whatever `sender` sent it.
+fn sync_from(sender: &Device, receivers: &[&Device]) {
+    sync(sender);
+    for receiver in receivers {
+        sync(receiver);
+    }
+}
+
+fn assert_has(device: &Device, relative: &str, text: &str) {
+    assert!(
+        has(device, relative, text),
+        "{} lacks {relative} = {text:?}",
+        device.name
+    );
+}
+
+fn assert_absent(device: &Device, relative: &str) {
+    assert!(
+        !file(device, relative).exists(),
+        "{relative} reached {}",
+        device.name
+    );
+}
+
 fn wait_for(device: &Device, relative: &str, text: &str) {
     wait_until(
         &format!("{} has {relative} = {text:?}", device.name),
         || has(device, relative, text),
     );
-}
-
-/// Watches for [`SETTLE`] that `relative` never appears on `device`.
-fn stays_absent(device: &Device, relative: &str) {
-    let deadline = Instant::now() + SETTLE;
-    while Instant::now() < deadline {
-        assert!(
-            !file(device, relative).exists(),
-            "{relative} reached {}",
-            device.name
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// The names of the conflict copies of `stem` at the folder root.
@@ -215,14 +229,16 @@ fn headless_enrollment_through_cluster_toml() {
 fn two_way_sync() {
     let trio = Trio::start(Options::default());
     write(trio.a(), "from-a.txt", "written on a");
-    wait_for(trio.b(), "from-a.txt", "written on a");
-    wait_for(trio.c(), "from-a.txt", "written on a");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    assert_has(trio.b(), "from-a.txt", "written on a");
+    assert_has(trio.c(), "from-a.txt", "written on a");
 
     write(trio.c(), "from-a.txt", "edited on c");
     write(trio.c(), "sub/from-c.txt", "written on c");
+    sync_from(trio.c(), &[trio.a(), trio.b()]);
     for device in [trio.a(), trio.b()] {
-        wait_for(device, "from-a.txt", "edited on c");
-        wait_for(device, "sub/from-c.txt", "written on c");
+        assert_has(device, "from-a.txt", "edited on c");
+        assert_has(device, "sub/from-c.txt", "written on c");
     }
 }
 
@@ -230,12 +246,12 @@ fn two_way_sync() {
 /// newer edit and one conflict copy of B's, under the same deterministic name (decisions 3, 58,
 /// 64).
 #[test]
-#[ignore = "bug: after a restart a fetch can stall for good (about 1 in 6 runs): retries all go to one peer that refuses, and nothing retries after the give-up"]
 fn concurrent_edits_make_one_conflict_copy() {
     let mut trio = Trio::start(Options::default());
     write(trio.a(), "notes.txt", "base");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
     for device in &trio.devices[1..] {
-        wait_for(device, "notes.txt", "base");
+        assert_has(device, "notes.txt", "base");
     }
 
     trio.daemons[1].take().unwrap().stop();
@@ -243,7 +259,8 @@ fn concurrent_edits_make_one_conflict_copy() {
     set_mtime(&file(trio.b(), "notes.txt"), Duration::from_secs(120));
     write(trio.a(), "notes.txt", "a's newer edit, the winner");
     set_mtime(&file(trio.a(), "notes.txt"), Duration::from_secs(60));
-    wait_for(trio.c(), "notes.txt", "a's newer edit, the winner");
+    sync_from(trio.a(), &[trio.c()]);
+    assert_has(trio.c(), "notes.txt", "a's newer edit, the winner");
     trio.daemons[1] = Some(trio.b().start());
 
     for device in &trio.devices {
@@ -278,20 +295,30 @@ fn delete_guard_pauses_until_resume() {
     for name in &names {
         write(trio.a(), name, name);
     }
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
     for device in &trio.devices[1..] {
         for name in &names {
-            wait_for(device, name, name);
+            assert_has(device, name, name);
         }
     }
 
     for name in &names[1..] {
         fs::remove_file(file(trio.a(), name)).unwrap();
     }
-    wait_until("a's folder is paused by the delete guard", || {
-        trio.a()
-            .ok(&["folder", "list"])
-            .contains("folder docs paused: DeleteGuard")
-    });
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    let list = trio.a().ok(&["folder", "list"]);
+    assert!(
+        list.contains("folder docs paused: the delete guard holds local deletes")
+            && list.contains(" held-deletes=5"),
+        "{list}"
+    );
+    let status = trio.a().ok(&["status", "-v"]);
+    assert!(
+        status.contains(
+            "5 deletes held by the delete guard; confirm with `syncroh folder resume docs`"
+        ),
+        "{status}"
+    );
     for device in &trio.devices[1..] {
         for name in &names {
             assert!(has(device, name, name), "{name} left {}", device.name);
@@ -299,11 +326,12 @@ fn delete_guard_pauses_until_resume() {
     }
 
     trio.a().ok(&["folder", "resume", "docs"]);
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
     for device in &trio.devices[1..] {
-        wait_until(&format!("the deletes reach {}", device.name), || {
-            names[1..].iter().all(|name| !file(device, name).exists())
-        });
-        assert!(has(device, &names[0], &names[0]));
+        for name in &names[1..] {
+            assert_absent(device, name);
+        }
+        assert_has(device, &names[0], &names[0]);
     }
     assert!(
         trio.a()
@@ -321,19 +349,28 @@ fn receive_only_edits_are_not_accepted() {
         ..Options::default()
     });
     write(trio.a(), "shared.txt", "from a");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
     for device in &trio.devices[1..] {
-        wait_for(device, "shared.txt", "from a");
+        assert_has(device, "shared.txt", "from a");
     }
 
     write(trio.c(), "shared.txt", "changed on c");
     write(trio.c(), "new-on-c.txt", "made on c");
+    sync(trio.c());
     write(trio.a(), "later.txt", "a's later edit");
-    wait_for(trio.b(), "later.txt", "a's later edit");
-    wait_for(trio.c(), "later.txt", "a's later edit");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    assert_has(trio.b(), "later.txt", "a's later edit");
+    assert_has(trio.c(), "later.txt", "a's later edit");
     for device in [trio.a(), trio.b()] {
-        stays_absent(device, "new-on-c.txt");
+        assert_absent(device, "new-on-c.txt");
         assert!(has(device, "shared.txt", "from a"), "on {}", device.name);
     }
+    let status = trio.c().ok(&["status", "-v"]);
+    assert!(status.contains(" not-sent=2"), "{status}");
+    assert!(
+        status.contains("2 local edits not sent: this device may not write them"),
+        "{status}"
+    );
 }
 
 /// After the admin removes B, B's later edits reach neither A nor C, and A refuses B's
@@ -342,8 +379,9 @@ fn receive_only_edits_are_not_accepted() {
 fn revoked_device_is_refused() {
     let trio = Trio::start(Options::default());
     write(trio.a(), "before.txt", "before");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
     for device in &trio.devices[1..] {
-        wait_for(device, "before.txt", "before");
+        assert_has(device, "before.txt", "before");
     }
 
     trio.a().ok(&["device", "remove", "b"]);
@@ -360,13 +398,15 @@ fn revoked_device_is_refused() {
     });
 
     write(trio.b(), "after.txt", "b after removal");
+    sync(trio.b());
     write(trio.a(), "marker.txt", "a after removal");
-    wait_for(trio.c(), "marker.txt", "a after removal");
+    sync_from(trio.a(), &[trio.c()]);
+    assert_has(trio.c(), "marker.txt", "a after removal");
     wait_until("a refuses b's connection", || {
         trio.daemon(0).log().contains("incoming connection refused")
     });
     for device in [trio.a(), trio.c()] {
-        stays_absent(device, "after.txt");
+        assert_absent(device, "after.txt");
     }
 }
 
@@ -384,10 +424,9 @@ fn user_forbid_policy_is_enforced() {
     });
     write(trio.b(), "secret/plan.txt", "b's secret");
     write(trio.b(), "public.txt", "b's public note");
+    sync_from(trio.b(), &[trio.a(), trio.c()]);
     for device in [trio.a(), trio.c()] {
-        wait_for(device, "public.txt", "b's public note");
-    }
-    for device in [trio.a(), trio.c()] {
-        stays_absent(device, "secret/plan.txt");
+        assert_has(device, "public.txt", "b's public note");
+        assert_absent(device, "secret/plan.txt");
     }
 }

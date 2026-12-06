@@ -51,13 +51,15 @@ impl Read for Source<'_> {
     }
 }
 
-/// Hashes the file at `raw`, stores its outboard, and checks with a fresh `lstat` that the
-/// inode at the path is still the one hashed, unchanged.
+/// Hashes the file at `raw`, stores its outboard (only if the content is `expected`, when
+/// given), and checks with a fresh `lstat` that the inode at the path is still the one hashed,
+/// unchanged.
 pub(crate) fn hash_file(
     folder: &FolderHandle,
     raw: &[u8],
     path: &NfcPath,
     progress: &dyn Fn(&NfcPath, u64),
+    expected: Option<&[u8; 32]>,
 ) -> Outcome {
     let reader = match folder.backend().open_read(raw) {
         Ok(reader) => reader,
@@ -92,7 +94,9 @@ pub(crate) fn hash_file(
         Err(error) => return Outcome::Failed(error.into_storage("stat", &display(raw))),
     }
     let content = *root.as_bytes();
-    if let Err(error) = folder.save_outboard(&content, &outboard) {
+    if expected.is_none_or(|expected| *expected == content)
+        && let Err(error) = folder.save_outboard(&content, &outboard)
+    {
         return Outcome::Failed(error);
     }
     Outcome::Hashed {
@@ -125,4 +129,61 @@ pub fn load_outboard(
         tree,
         data: data.to_vec(),
     }))
+}
+
+/// A file as found on disk where some content was expected.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileVersion {
+    pub path: NfcPath,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// What [`load_or_rebuild_outboard`] found.
+pub enum Rebuilt {
+    Outboard(PostOrderMemOutboard),
+    /// No file there, a file whose size or mtime is not the record's, a version that failed
+    /// before, or one that changed while hashed.
+    Absent,
+    /// This version of the file holds other content; nothing was stored.
+    Mismatch(FileVersion),
+}
+
+/// The stored outboard for `content`, or else one built by hashing the file the index holds it
+/// in (`expected`, its record's path, size and mtime), stored only if the file holds
+/// `content`. Outboards come from scans, so content a step has just put in place has none
+/// until the watcher's scan runs; serving must not wait for it. The file is hashed only when
+/// its size and mtime are the record's (within the folder's mtime tolerance) and `failed` does
+/// not know this version, so a changed file is never hashed for nothing.
+pub fn load_or_rebuild_outboard(
+    folder: &FolderHandle,
+    expected: &FileVersion,
+    content: &[u8; 32],
+    failed: &dyn Fn(&FileVersion) -> bool,
+) -> Result<Rebuilt, StorageError> {
+    if let Some(outboard) = load_outboard(folder, content)? {
+        return Ok(Rebuilt::Outboard(outboard));
+    }
+    let Some((raw, meta)) = folder.file_disk_entry(&expected.path)? else {
+        return Ok(Rebuilt::Absent);
+    };
+    let found = FileVersion {
+        path: expected.path.clone(),
+        size: meta.size,
+        mtime_ns: meta.mtime_ns,
+    };
+    let same_mtime = meta.mtime_ns.abs_diff(expected.mtime_ns) <= folder.tolerance().unsigned_abs();
+    if meta.size != expected.size || !same_mtime || failed(&found) {
+        return Ok(Rebuilt::Absent);
+    }
+    match hash_file(folder, &raw, &expected.path, &|_, _| {}, Some(content)) {
+        Outcome::Hashed {
+            content: hashed, ..
+        } if hashed == *content => {
+            Ok(load_outboard(folder, content)?.map_or(Rebuilt::Absent, Rebuilt::Outboard))
+        }
+        Outcome::Hashed { .. } => Ok(Rebuilt::Mismatch(found)),
+        Outcome::Changed => Ok(Rebuilt::Absent),
+        Outcome::Failed(error) => Err(error),
+    }
 }

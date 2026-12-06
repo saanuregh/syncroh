@@ -127,13 +127,31 @@ fn full_scan_drops_outboards_of_gone_content() {
     assert!(outboard(b"kept") && outboard(b"gone"));
 
     fs::remove_file(root.path().join("gone.txt")).unwrap();
+    let outboard_file = |bytes: &[u8]| {
+        root.path()
+            .join(".syncroh/outboard")
+            .join(hex(&hash(bytes)))
+    };
+    // Written long before the next scan, as an outboard of content deleted since would be.
+    fs::File::options()
+        .write(true)
+        .open(outboard_file(b"gone"))
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(T1 as u64),
+        )
+        .unwrap();
     let rules = IgnoreRules::new(&[]).unwrap();
     let scope = ScanScope::Paths(vec![path("gone.txt")]);
     scan(&folder, &scope, &ScanOptions::new(&rules)).unwrap();
     assert!(outboard(b"gone"), "only a full scan knows all content");
+    // An outboard written as the scan starts, as a step that puts content in place behind the
+    // scan's listing writes one, is kept.
+    folder.save_outboard(&hash(b"fresh"), b"any").unwrap();
     scan_full(&folder);
     assert!(outboard(b"kept"));
     assert!(!outboard(b"gone"));
+    assert!(outboard_file(b"fresh").exists());
 }
 
 fn hex(bytes: &[u8; 32]) -> String {

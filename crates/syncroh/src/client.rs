@@ -14,11 +14,12 @@ pub fn request(paths: &Paths, command: Command) -> Result<Reply> {
     Ok(api::call(&paths.socket, command)?)
 }
 
-/// Like [`request`], but tells the caller when no daemon runs.
+/// Like [`request`], but tells the caller when no daemon runs, or none can at that socket
+/// path.
 pub fn try_request(paths: &Paths, command: Command) -> Result<Option<Reply>> {
     match api::call(&paths.socket, command) {
         Ok(reply) => Ok(Some(reply)),
-        Err(ClientError::NotRunning { .. }) => Ok(None),
+        Err(ClientError::NotRunning { .. } | ClientError::UnusableSocketPath { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

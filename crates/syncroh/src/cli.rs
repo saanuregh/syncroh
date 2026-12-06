@@ -57,7 +57,13 @@ pub enum Command {
     /// Run the daemon: sync folders and serve the local API
     Run,
     /// Show this device, its peers and folders
-    Status,
+    Status {
+        /// Also list each folder's held deletes and unsent local edits in detail
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Scan every folder, pull from every connected peer, and wait until that work is done
+    Sync,
     #[command(subcommand)]
     Device(DeviceCommand),
     #[command(subcommand)]

@@ -23,7 +23,10 @@ use syncroh_core::index::SignedBatch;
 use syncroh_core::log::LogHash;
 use syncroh_core::planner::BatchRequest;
 
-pub use hello::{HelloError, Party, Role, Transcript, sign_hello, verify_hello};
+pub use hello::{
+    HelloError, Party, Role, Transcript, sign_enrolling_hello, sign_hello, verify_enrolling_hello,
+    verify_hello,
+};
 
 /// The ALPN of this protocol version; a later `syncroh/2` node offers both.
 pub const ALPN: &[u8] = b"syncroh/1";
@@ -61,7 +64,7 @@ pub enum Message {
     LogEnd,
     /// At most one in flight per session: the next only after [`Message::BatchesDone`].
     RequestBatches(BatchRequest),
-    /// One signed batch: an answer to [`Message::RequestBatches`] or a pushed new batch.
+    /// One signed batch answering a [`Message::RequestBatches`].
     Batch(SignedBatch),
     /// The answer to a [`Message::RequestBatches`] is complete; `denied` when the requester may
     /// not read the folder, or lost the right while it was answered.
@@ -83,14 +86,17 @@ pub enum Message {
     },
     BlocksEnd,
     BlocksRefused(BlocksRefusal),
+    /// One signed batch sent unasked: the sender's own new batch, or another author's that it
+    /// relays (decision 51). Only these are relayed further; answers to a request are not.
+    PushedBatch(SignedBatch),
 }
 
 /// The size limit of the message whose encoding starts with `tag`. Unknown tags get the
 /// smallest limit; decoding then rejects them.
 pub fn frame_limit(tag: u8) -> usize {
     match tag {
-        3 | 6 | 9 => MAX_FRAME, // LogEntries, Batch, Blocks
-        2 | 5 => MEDIUM_FRAME,  // LogRequest, RequestBatches
+        3 | 6 | 9 | 12 => MAX_FRAME, // LogEntries, Batch, Blocks, PushedBatch
+        2 | 5 => MEDIUM_FRAME,       // LogRequest, RequestBatches
         _ => SMALL_FRAME,
     }
 }
@@ -106,6 +112,9 @@ pub enum BlocksRefusal {
     Unavailable,
     #[error("the request was malformed")]
     BadRequest,
+    /// The peer is fetching this content itself; ask again later.
+    #[error("the peer is still fetching this content")]
+    Fetching,
 }
 
 /// The per-connection proof of the device key (decision 9).
@@ -245,8 +254,10 @@ mod tests {
             let body = postcard::to_allocvec(&message).unwrap();
             assert_eq!(frame_limit(body[0]), limit, "{message:?}");
         }
-        // Hello is tag 0 and Batch tag 6; both need keys to build, so only their tags are checked.
+        // Hello is tag 0, Batch tag 6 and PushedBatch tag 12; they need keys to build, so only
+        // their tags are checked.
         assert_eq!(frame_limit(0), SMALL_FRAME);
         assert_eq!(frame_limit(6), MAX_FRAME);
+        assert_eq!(frame_limit(12), MAX_FRAME);
     }
 }

@@ -189,18 +189,19 @@ impl FolderHandle {
         Ok(removed)
     }
 
-    /// Removes stored outboards for content `keep` rejects.
+    /// Removes stored outboards that `keep`, given the content and the outboard's mtime,
+    /// rejects.
     pub(crate) fn retain_outboards(
         &self,
-        keep: impl Fn(&[u8; 32]) -> bool,
+        keep: impl Fn(&[u8; 32], i64) -> bool,
     ) -> Result<(), StorageError> {
         let entries = self
             .backend
             .list(OUTBOARD_DIR)
             .map_err(|error| error.into_storage("list", ".syncroh/outboard"))?;
-        for (name, _) in entries {
+        for (name, meta) in entries {
             let content = std::str::from_utf8(&name).ok().and_then(parse_hex32);
-            if content.is_some_and(|content| !keep(&content)) {
+            if content.is_some_and(|content| !keep(&content, meta.mtime_ns)) {
                 let raw = join(OUTBOARD_DIR, &name);
                 match self.backend.remove(&raw) {
                     Ok(()) | Err(FsError::NotFound) => {}

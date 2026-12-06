@@ -9,16 +9,19 @@
 
 use std::path::Path;
 
+use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
+use syncroh_core::planner::PauseReason;
 use syncroh_core::spec::{ClusterSpec, FolderEntry};
 
 use super::{
     ApiError, ClusterStatusReply, Command, ConflictRow, DeviceHeadRow, DeviceKey, DeviceRow,
-    FolderRow, PAGE_BYTES, ReloadSummary, Reply, StatusReply, TrashRow, fingerprint_text,
+    FolderRow, PAGE_BYTES, PathSample, ReloadSummary, Reply, StatusReply, TrashRow,
+    fingerprint_text,
 };
 use crate::config::{Config, FolderConfig};
-use crate::node::{FolderState, Node, NodeError, NodeStatus, ReloadOutcome};
+use crate::node::{Detail, FolderState, Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
 use crate::transport::blocking;
@@ -77,6 +80,16 @@ pub(super) async fn handle(node: &Node, config_path: &Path, command: Command) ->
             })
         }
         Command::Reload => reloaded(node.reload().await),
+        Command::Sync => {
+            let report = node.sync_once().await.map_err(failed)?;
+            Ok(Reply::Synced {
+                still_changing: report
+                    .still_changing
+                    .into_iter()
+                    .map(|(folder, path)| (folder, path.to_string()))
+                    .collect(),
+            })
+        }
     }
 }
 
@@ -170,15 +183,35 @@ async fn folder_rows_of(
                 conflicts: copies.iter().filter(|(id, _)| *id == folder.id).count(),
                 not_scanned: folder.not_scanned.len(),
                 shared_with,
+                held_deletes: path_sample(&folder.held_deletes),
+                unsent: path_sample(&folder.unsent),
             }
         })
         .collect())
 }
 
+fn path_sample(detail: &Detail) -> PathSample {
+    PathSample {
+        count: detail.count,
+        sample: detail.sample.iter().map(ToString::to_string).collect(),
+    }
+}
+
 fn folder_state(state: &FolderState) -> String {
     match state {
         FolderState::Running => "running".to_owned(),
-        FolderState::Paused(reason) => format!("paused: {reason:?}"),
+        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Local)) => {
+            "paused: the delete guard holds local deletes".to_owned()
+        }
+        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Incoming)) => {
+            "paused: the delete guard holds incoming deletes".to_owned()
+        }
+        FolderState::Paused(PauseReason::MarkerMissing) => {
+            "paused: the .syncroh marker is missing".to_owned()
+        }
+        FolderState::Paused(PauseReason::ClonedIdentity) => {
+            "stopped: another device signs with this device's identity".to_owned()
+        }
         FolderState::Failed(reason) => format!("failed: {reason}"),
     }
 }

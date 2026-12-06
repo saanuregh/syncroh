@@ -23,7 +23,7 @@ use syncroh_core::planner::{ScanResult, ScanScope, ScannedFile};
 
 use crate::storage::{EntryKind, FolderHandle, FsError, MARKER, Meta, StorageError, display, join};
 
-pub use hash::{CHUNK_GROUP_LOG, load_outboard};
+pub use hash::{CHUNK_GROUP_LOG, FileVersion, Rebuilt, load_or_rebuild_outboard, load_outboard};
 pub use ignore_rules::{IgnoreError, IgnoreRules};
 pub use watch::{FolderWatcher, WatchError, WatchSettings};
 
@@ -117,6 +117,7 @@ pub fn scan(
     options: &ScanOptions<'_>,
 ) -> Result<ScanReport, StorageError> {
     folder.check_marker()?;
+    let started_ns = unix_now_ns();
     let mut walk = Walk {
         folder,
         ignore: options.ignore,
@@ -172,7 +173,7 @@ pub fn scan(
     report.result.found.sort_by(|a, b| a.path.cmp(&b.path));
     fill_unknown(&mut report);
     if *scope == ScanScope::Full {
-        drop_unused_outboards(folder, &report)?;
+        drop_unused_outboards(folder, &report, started_ns)?;
     }
     Ok(report)
 }
@@ -197,17 +198,36 @@ fn fill_unknown(report: &mut ScanReport) {
     unknown.dedup();
 }
 
+/// Outboards written this close before a full scan started still count as written during it,
+/// for filesystems with coarse timestamps.
+const OUTBOARD_MTIME_SLACK_NS: i64 = 2_000_000_000;
+
 /// After a full scan, removes outboards for content no file in the folder holds. Outboards
-/// are derived data: one removed while a file with that content was unhashed or unseen is
-/// rebuilt by the next scan that hashes it, and a transfer serving it meanwhile retries.
-fn drop_unused_outboards(folder: &FolderHandle, report: &ScanReport) -> Result<(), StorageError> {
+/// written since the scan started are kept: a step may have put that content in place after
+/// the scan listed the folder (the transfer's own rebuild would cover it, at the cost of a
+/// hash). Outboards are derived data: one removed while a file with that content was unhashed
+/// or unseen is rebuilt by the next scan that hashes it, or when a peer asks for it.
+fn drop_unused_outboards(
+    folder: &FolderHandle,
+    report: &ScanReport,
+    started_ns: i64,
+) -> Result<(), StorageError> {
     let present: BTreeSet<[u8; 32]> = report
         .result
         .found
         .iter()
         .filter_map(|file| file.content)
         .collect();
-    folder.retain_outboards(|content| present.contains(content))
+    let fresh_from = started_ns.saturating_sub(OUTBOARD_MTIME_SLACK_NS);
+    folder.retain_outboards(|content, mtime_ns| present.contains(content) || mtime_ns >= fresh_from)
+}
+
+fn unix_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        })
 }
 
 /// The entries a scope path names: every on-disk spelling of it, so twins are both seen.
@@ -372,7 +392,7 @@ fn describe(
                     file.content = Some(known.content);
                     report.hashed.push((file.path.clone(), known));
                 }
-                _ => match hash::hash_file(folder, &raw, &file.path, options.progress) {
+                _ => match hash::hash_file(folder, &raw, &file.path, options.progress, None) {
                     hash::Outcome::Hashed { content, meta } => {
                         file.size = meta.size;
                         file.mtime_ns = meta.mtime_ns;
