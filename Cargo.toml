@@ -42,7 +42,6 @@ rustix = "=1.1.6"
 thiserror = "=2.0.21"
 anyhow = "=1.0.105"
 directories = "=6.0.0"
-time = "=0.3.55"
 proptest = "=1.12.0"
 tempfile = "=3.27.0"
 
