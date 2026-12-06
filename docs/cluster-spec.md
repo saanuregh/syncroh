@@ -137,7 +137,8 @@ two branches, every device:
 - allows a request only when the policy files of every branch allow it,
 - refuses new cluster changes except revocations and the merge.
 
-`syncroh cluster status` reports "cluster changes conflict". To resolve it, an admin that is still
+`syncroh status` warns "cluster changes conflict", and `syncroh cluster status` lists each
+"conflicting head". To resolve it, an admin that is still
 an admin on both branches (or the root) applies a merged spec. An admin revoked on either branch
 cannot sign the merge. An admin certificate the root added on only one branch survives the merge.
 

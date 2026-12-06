@@ -191,13 +191,24 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Message>, FrameE
     if len > limit {
         return Err(FrameError::TooLarge { len, limit });
     }
-    let mut body = vec![0u8; len];
-    body[0] = tag[0];
-    recv.read_exact(&mut body[1..]).await.map_err(read_error)?;
+    // Grown as bytes arrive, so a header announcing a large frame costs nothing until the
+    // peer actually sends that much.
+    let mut body = Vec::with_capacity(len.min(READ_STEP));
+    body.push(tag[0]);
+    while body.len() < len {
+        let start = body.len();
+        body.resize(start + (len - start).min(READ_STEP), 0);
+        recv.read_exact(&mut body[start..])
+            .await
+            .map_err(read_error)?;
+    }
     postcard::from_bytes(&body)
         .map(Some)
         .map_err(FrameError::Decode)
 }
+
+/// How much more of a frame body is allocated at a time.
+const READ_STEP: usize = 64 * 1024;
 
 fn read_error(error: ReadExactError) -> FrameError {
     match error {

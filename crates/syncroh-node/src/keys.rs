@@ -297,6 +297,31 @@ fn read_key_file_with(path: &Path, credentials: Option<&Path>) -> Result<Seed, K
     })
 }
 
+/// Reads a secret that is not a device key, such as the recovery words of `--words-file`,
+/// with the key file's checks but no credential exception: a regular file, opened without
+/// blocking (so a FIFO cannot hang the read), owned by this user or root, and closed to group
+/// and others. Reads at most `max_len` bytes.
+pub fn read_owner_only_file(path: &Path, max_len: u64) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let io_error = |source| KeyError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = open_nonblocking(path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(KeyError::NotAFile {
+            path: path.to_owned(),
+        });
+    }
+    check_owner_only(path, &meta, None)?;
+    let mut data = Zeroizing::new(Vec::new());
+    (&mut file)
+        .take(max_len)
+        .read_to_end(&mut data)
+        .map_err(io_error)?;
+    Ok(data)
+}
+
 fn parse_key_file(text: &[u8]) -> Option<Seed> {
     let rest = text.strip_prefix(HEADER.as_bytes())?.strip_prefix(b"\n")?;
     let digits = rest.strip_suffix(b"\n").unwrap_or(rest);

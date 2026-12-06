@@ -5,14 +5,28 @@
 //! The invariants, each returning every break it finds.
 
 use crate::fs::Node;
+use crate::limits::{behind_unfillable_gap, unpublishable_result};
 use crate::planner_support::*;
 use crate::sim::Sim;
-use syncroh_core::index::{LocalState, VectorOrder};
+use syncroh_core::conflict::{conflict_copy_name, resolve};
+use syncroh_core::index::{IndexEntry, LocalState, VectorOrder};
 
 /// After draining: every node holds the same record for every path, nothing is left pending,
-/// and each disk matches its index for live paths. A record waiting for content no folder
-/// holds can never land; it must be content a user destroyed, and it stands in for the index
-/// record of a node that has none, so every node still agrees on the path.
+/// and each disk matches its index for live paths. A record waiting for content no node
+/// serves can never land; it must be content a user destroyed. The node stopped asking for it
+/// once every member answered that the content is gone, and the records behind it at that
+/// path, or at a directory above it that waits for its children, wait for it (decision for
+/// C5). So all of them stand for what the node would hold once merged: merged with its index
+/// record, as devices that could never hold the content (such as one where its name clashes)
+/// store it, in an order that does not depend on which arrived first ([`merge_in_any_order`]).
+/// The same holds for records a node holds unmerged at a name it cannot create (decision 68,
+/// [`cannot_create`]): they merge into its record and do not count as pending. Paths where an author that lost write access published are left out
+/// ([`Sim::revoked_at`]).
+///
+/// Two known limits are left out too, each defined in [`crate::limits`]: a device that cannot
+/// publish its merged result (plan decisions 67 and 68, [`unpublishable_result`]), and
+/// vectors behind a batch gap no live store can fill (plan decision 69,
+/// [`behind_unfillable_gap`]).
 pub fn converged(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     let states: Vec<PlannerState> = sim.nodes.iter().map(|node| node.planner.state()).collect();
@@ -21,7 +35,7 @@ pub fn converged(sim: &Sim) -> Vec<String> {
             && record.kind == Kind::File
             && record
                 .content
-                .is_some_and(|content| !sim.nodes.iter().any(|node| node.fs.holds(&content)))
+                .is_some_and(|content| !sim.nodes.iter().any(|node| node.serves(&content)))
     };
     let user_destroyed = |record: &FileRecord| {
         record.content.is_some_and(|content| {
@@ -41,38 +55,58 @@ pub fn converged(sim: &Sim) -> Vec<String> {
                 .map(|record| record.path.clone()),
         );
     }
-    for path in &paths {
-        let records: Vec<Option<&FileRecord>> = states
+    for path in paths.iter().filter(|path| !sim.revoked_at(path)) {
+        let records: Vec<Option<FileRecord>> = states
             .iter()
             .map(|state| {
-                let indexed = state
+                let entry = state
                     .entries
                     .iter()
-                    .find(|entry| &entry.record.path == path)
-                    .map(|entry| &entry.record);
-                indexed.or_else(|| {
-                    state
-                        .pending
-                        .iter()
-                        .find(|record| &record.path == path && unavailable(record))
-                })
+                    .find(|entry| &entry.record.path == path);
+                let indexed = entry.map(|entry| &entry.record);
+                let blocked = state
+                    .pending
+                    .iter()
+                    .any(|record| within(&record.path, path) && unavailable(record));
+                if !blocked && !entry.is_some_and(cannot_create) {
+                    return indexed.cloned();
+                }
+                let stuck = state.pending.iter().filter(|record| &record.path == path);
+                merge_in_any_order(indexed.into_iter().chain(stuck).collect())
             })
             .collect();
-        if records.iter().any(|record| *record != records[0]) {
+        if records.iter().any(|record| *record != records[0])
+            && !unpublishable_result(sim, &states, path, &records)
+            && !behind_unfillable_gap(sim, &records)
+        {
             let summary: Vec<String> = sim
                 .nodes
                 .iter()
                 .zip(&records)
-                .map(|(node, record)| format!("{}: {}", node.name, describe(*record)))
+                .map(|(node, record)| format!("{}: {}", node.name, describe(record.as_ref())))
                 .collect();
             broken.push(format!("{path} differs: {}", summary.join("; ")));
         }
     }
     for (node, state) in sim.nodes.iter().zip(&states) {
+        let lost: Vec<&NfcPath> = state
+            .pending
+            .iter()
+            .filter(|record| unavailable(record) && user_destroyed(record))
+            .map(|record| &record.path)
+            .collect();
+        let held: BTreeSet<&NfcPath> = state
+            .entries
+            .iter()
+            .filter(|entry| cannot_create(entry))
+            .map(|entry| &entry.record.path)
+            .collect();
         let pending: Vec<&FileRecord> = state
             .pending
             .iter()
-            .filter(|record| !(unavailable(record) && user_destroyed(record)))
+            .filter(|record| !lost.iter().any(|path| within(path, &record.path)))
+            .filter(|record| !held.contains(&record.path))
+            .filter(|record| !sim.revoked_at(&record.path))
             .collect();
         if !pending.is_empty() {
             let pending: Vec<String> = pending.iter().map(|r| describe(Some(r))).collect();
@@ -81,18 +115,65 @@ pub fn converged(sim: &Sim) -> Vec<String> {
         if let Some(reason) = node.paused {
             broken.push(format!("{}: folder still paused: {reason:?}", node.name));
         }
-        broken.extend(disk_matches_index(node.name, &node.fs, state));
+        broken.extend(disk_matches_index(sim, node.name, &node.fs, state));
     }
     broken
 }
 
-fn disk_matches_index(name: &str, fs: &crate::fs::FakeFs, state: &PlannerState) -> Vec<String> {
+/// The record a node holds once `records` merged, whatever order they arrived in: records
+/// another one supersedes drop out, and the rest merge in a fixed order.
+fn merge_in_any_order(records: Vec<&FileRecord>) -> Option<FileRecord> {
+    let mut latest: Vec<&FileRecord> = records
+        .iter()
+        .filter(|record| {
+            !records
+                .iter()
+                .any(|other| record.version.compare(&other.version) == VectorOrder::Lesser)
+        })
+        .copied()
+        .collect();
+    latest.sort_by_cached_key(|record| format!("{record:?}"));
+    latest.dedup();
+    let mut latest = latest.into_iter();
+    let first = latest.next()?.clone();
+    Some(latest.fold(first, |current, next| {
+        resolve(&current, next, DEFAULT_MTIME_TOLERANCE_NS)
+            .record(next.clone())
+            .unwrap_or(current)
+    }))
+}
+
+/// A name this device cannot create: the records it holds unmerged there wait for a record
+/// that supersedes them (decision 68), so they stand for what it would hold once merged.
+fn cannot_create(entry: &IndexEntry) -> bool {
+    matches!(entry.local, LocalState::Invalid(_))
+}
+
+/// `path` is `dir` or inside it.
+fn within(path: &NfcPath, dir: &NfcPath) -> bool {
+    path.as_str()
+        .strip_prefix(dir.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Paths where an author that lost write access published are left out, as above: the
+/// device that merged under the revoking spec may hold a record of another kind than its disk.
+fn disk_matches_index(
+    sim: &Sim,
+    name: &str,
+    fs: &crate::fs::FakeFs,
+    state: &PlannerState,
+) -> Vec<String> {
     let mut broken = Vec::new();
     let unsent: BTreeSet<&NfcPath> = state.unsent.iter().map(|record| &record.path).collect();
     for entry in &state.entries {
         let record = &entry.record;
         let path = &record.path;
-        if record.deleted || entry.local != LocalState::Present || unsent.contains(path) {
+        if record.deleted
+            || entry.local != LocalState::Present
+            || unsent.contains(path)
+            || sim.revoked_at(path)
+        {
             continue;
         }
         let ok = match (fs.file(path.as_str()), record.kind) {
@@ -127,7 +208,7 @@ fn disk_matches_index(name: &str, fs: &crate::fs::FakeFs, state: &PlannerState) 
         let live = state.entries.iter().any(|entry| {
             entry.record.path == path && !entry.record.deleted && entry.local == LocalState::Present
         });
-        if !live && !unsent.contains(&path) {
+        if !live && !unsent.contains(&path) && !sim.revoked_at(&path) {
             broken.push(format!(
                 "{name}: {path} on disk ({node:?}) has no live record"
             ));
@@ -137,16 +218,23 @@ fn disk_matches_index(name: &str, fs: &crate::fs::FakeFs, state: &PlannerState) 
 }
 
 /// Every live file version a device published is still in some folder, unless a later
-/// published record for its path includes its content change (it was seen and replaced or
-/// deleted). The content vector, not the full one, since a metadata-only change loses to a
-/// concurrent delete by design (decision 53).
+/// published content change for its path includes its content change, or that of another
+/// record with the same bytes at that path (it was seen and replaced or deleted). A content
+/// change is a user's edit or delete, whose content vector is its whole vector; a resolution
+/// (decision 64) merges concurrent records and so includes the loser's vector without
+/// replacing it, since the loser must survive as a conflict copy. The content vector of the
+/// published record, not its full one, since a metadata-only change loses to a concurrent
+/// delete by design (decision 53).
 ///
-/// Content a user destroyed is exempt only when every folder that ever held it lost it to
-/// its own user, and no trash holds it: then no device could have kept it. Content in a trash
-/// counts as lost unless a later record supersedes it.
+/// Content a user destroyed is exempt when no trash holds it under the record's path or its
+/// conflict copy name. The fake folder loses content only to a user or to a trash, so content
+/// that is in no folder and in no such trash went to a user, or to a trash under another path
+/// whose own record is checked on its own. Content in a trash counts as lost unless a later
+/// record supersedes it. Paths where an author that lost write access during the run
+/// published are left out ([`Sim::revoked_at`]).
 ///
-/// Weak spot: once a later edit includes a conflict's merged vector, a loser that was
-/// dropped instead of copied counts as replaced.
+/// Weak spot: once a user edits a path after a conflict, the edit includes the loser's
+/// vector, so a loser that was dropped instead of copied counts as replaced.
 pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     for record in &sim.published {
@@ -157,26 +245,38 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
             continue;
         };
         let in_a_folder = sim.nodes.iter().any(|node| node.fs.holds(&content));
-        let mut holders = sim
-            .nodes
-            .iter()
-            .filter(|node| node.fs.ever_held.contains(&content))
-            .peekable();
+        let copy_name = conflict_copy_name(record);
         let in_trash = sim.nodes.iter().any(|node| {
-            node.fs
-                .trash
-                .iter()
-                .any(|(_, old)| matches!(old, Node::File { content: c, .. } if *c == content))
+            node.fs.trash.iter().any(|(name, old)| {
+                let named = node.fs.same_name(name, record.path.as_str())
+                    || node.fs.same_name(name, copy_name.as_str());
+                named && matches!(old, Node::File { content: c, .. } if *c == content)
+            })
         });
-        let user_destroyed = holders.peek().is_some()
-            && holders.all(|node| node.fs.user_lost.contains(&content))
-            && !in_trash;
+        let user_destroyed = !in_trash
+            && sim
+                .nodes
+                .iter()
+                .any(|node| node.fs.user_lost.contains(&content));
         if user_destroyed {
             continue;
         }
+        if sim.revoked_at(&record.path) {
+            continue;
+        }
+        // The same bytes at the same path are one version (decision 13), however many
+        // devices published them.
+        let same_bytes: Vec<&FileRecord> = sim
+            .published
+            .iter()
+            .filter(|other| other.path == record.path && other.content == record.content)
+            .collect();
         let superseded = sim.published.iter().any(|later| {
             later.path == record.path
-                && record.content_version.compare(&later.version) == VectorOrder::Lesser
+                && later.content_version == later.version
+                && same_bytes
+                    .iter()
+                    .any(|same| same.content_version.compare(&later.version) == VectorOrder::Lesser)
         });
         if !in_a_folder && !superseded {
             broken.push(format!(

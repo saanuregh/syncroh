@@ -5,17 +5,24 @@
 //! Admitting a signed batch: signature, membership, authorization, counters, sequence
 //! continuity per author and epoch, and the checks for a cloned identity (decision 30).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    COUNTER_AHEAD_LIMIT_SECS, Command, ISSUED_LIMIT, PauseReason, Planner, RejectReason,
-    StatusEvent,
+    COUNTER_AHEAD_LIMIT_SECS, Command, ISSUED_LIMIT, PauseReason, Planner, RefusedBatch,
+    RejectReason, StatusEvent,
 };
-use crate::crypto::sha384;
+use crate::crypto::{Fingerprint, sha384};
 use crate::index::{FileRecord, SignedBatch};
+use crate::paths::NfcPath;
 
 /// How many record digests per author and epoch are kept to compare relayed batches.
 const RECEIVED_WINDOW: usize = 1024;
+
+/// How many refused batches are remembered. One entry per author, epoch, path and kind of
+/// change, so an honest author stays far below it; past it newer refusals are not
+/// remembered, and fetched again only when an earlier one of the same author and epoch is.
+const REFUSED_LIMIT: usize = 4096;
 
 fn digest(record: &FileRecord) -> [u8; 48] {
     let bytes = postcard::to_allocvec(record).unwrap_or_default();
@@ -52,7 +59,8 @@ impl Planner {
             reject(&batch, reason, out);
             return;
         }
-        if batch.author == self.me && batch.epoch > self.config.epoch && self.resyncing() {
+        if batch.author == self.me && batch.epoch > self.config.epoch && self.pulling_after_reset()
+        {
             self.adopt_epoch_above(batch.epoch, out);
         }
         if batch.author == self.me && batch.epoch >= self.config.epoch {
@@ -67,14 +75,21 @@ impl Planner {
             Ok(skip) => skip,
             Err(reason) => {
                 match reason {
-                    RejectReason::SequenceGap { .. } => {
-                        out.push(Command::RequestBatches(self.batch_request()));
+                    RejectReason::SequenceGap { expected, .. } => {
+                        let key = (batch.author, batch.epoch);
+                        if self.gap_requests.insert(key, expected) != Some(expected) {
+                            out.push(Command::RequestBatches(self.batch_request()));
+                        }
                     }
                     // Step past a contiguous refused batch, so the author's later batches are
                     // still judged on their own instead of all failing as gaps.
-                    RejectReason::Unauthorized { .. } | RejectReason::CounterTooFarAhead { .. }
-                        if self.continuity(&batch).is_ok() =>
-                    {
+                    RejectReason::Unauthorized { ref path, deleted } => {
+                        if let Ok(skip) = self.continuity(&batch) {
+                            self.remember_refused(&batch, skip, path, deleted);
+                            self.advance(&batch);
+                        }
+                    }
+                    RejectReason::CounterTooFarAhead { .. } if self.continuity(&batch).is_ok() => {
                         self.advance(&batch);
                     }
                     RejectReason::ClonedIdentity { .. } => {
@@ -89,7 +104,7 @@ impl Planner {
         self.advance(&batch);
         self.remember_received(&batch);
         let records = batch.records.into_iter().skip(skip).collect();
-        self.merge_remote(now, records, true, out);
+        self.merge_remote(now, records, out);
     }
 
     /// Signature and folder are already checked.
@@ -151,7 +166,75 @@ impl Planner {
         Ok(seen.min(batch.records.len()))
     }
 
-    /// Never moves an author's progress in an epoch backwards.
+    /// Remembers a refused batch that holds records not yet received, from its first such
+    /// record, keeping the earliest per author, epoch, path and kind of change.
+    fn remember_refused(
+        &mut self,
+        batch: &SignedBatch,
+        skip: usize,
+        path: &NfcPath,
+        deleted: bool,
+    ) {
+        let Some(first) = batch.records.get(skip) else {
+            return;
+        };
+        let same = |refused: &&mut RefusedBatch| {
+            refused.author == batch.author
+                && refused.epoch == batch.epoch
+                && &refused.path == path
+                && refused.deleted == deleted
+        };
+        if let Some(known) = self.refused.iter_mut().find(same) {
+            known.first_seq = known.first_seq.min(first.sequence);
+        } else if self.refused.len() < REFUSED_LIMIT {
+            self.refused.push(RefusedBatch {
+                author: batch.author,
+                epoch: batch.epoch,
+                first_seq: first.sequence,
+                path: path.clone(),
+                deleted,
+            });
+        }
+    }
+
+    /// After a spec change, rewinds each author's progress to the first refused batch the
+    /// policy now allows and asks for the batches again. Records carry their versions, so the
+    /// batches accepted after it merge a second time without changing anything; one refused
+    /// again is remembered again.
+    pub(super) fn refetch_refused(&mut self, out: &mut Vec<Command>) {
+        let mut rewind: BTreeMap<(Fingerprint, u64), u64> = BTreeMap::new();
+        for refused in &self.refused {
+            if self.devices.contains(&refused.author)
+                && self.allowed(&refused.author, &refused.path, refused.deleted)
+            {
+                let at = rewind
+                    .entry((refused.author, refused.epoch))
+                    .or_insert(refused.first_seq);
+                *at = (*at).min(refused.first_seq);
+            }
+        }
+        if rewind.is_empty() {
+            return;
+        }
+        self.refused.retain(|refused| {
+            rewind
+                .get(&(refused.author, refused.epoch))
+                .is_none_or(|&at| refused.first_seq < at)
+        });
+        for ((author, epoch), at) in rewind {
+            if let Some(next) = self
+                .progress
+                .get_mut(&author)
+                .and_then(|epochs| epochs.get_mut(&epoch))
+            {
+                *next = (*next).min(at);
+            }
+        }
+        out.push(Command::RequestBatches(self.batch_request()));
+    }
+
+    /// Never moves an author's progress in an epoch backwards; only
+    /// [`Planner::refetch_refused`] does.
     fn advance(&mut self, batch: &SignedBatch) {
         let count = u64::try_from(batch.records.len()).unwrap_or(u64::MAX);
         let end = batch.first_seq.saturating_add(count);

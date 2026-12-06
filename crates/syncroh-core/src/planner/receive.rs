@@ -7,11 +7,15 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use super::unmerged::awaits_holding;
 use super::{Command, Held, Phase, Planner, Step};
 use crate::conflict::{self, Resolution, same_payload};
 use crate::guard::DeleteSource;
 use crate::ignore::{IncomingRoute, route_incoming};
-use crate::index::{FileRecord, LocalState};
+use crate::index::{FileRecord, LocalState, VectorOrder};
+
+/// How many records per path a resync remembers.
+const KNOWN_RECORDS_LIMIT: usize = 64;
 use crate::paths::NfcPath;
 
 /// Whether merging `remote` into `local` is a resolution this device publishes (decision 64):
@@ -25,21 +29,20 @@ pub(super) fn publishes(local: &FileRecord, remote: &FileRecord, resolution: &Re
 }
 
 impl Planner {
-    /// Merges admitted remote records. `check_guard` is false only for deletes the user already
-    /// confirmed.
+    /// Merges admitted remote records; their deletes count for the guard.
     pub(super) fn merge_remote(
         &mut self,
         now: Duration,
         records: Vec<FileRecord>,
-        check_guard: bool,
         out: &mut Vec<Command>,
     ) {
         let running = self.phase == Phase::Running;
         let mut steps = Vec::new();
         let mut planned = BTreeSet::new();
+        let mut cancelled = Vec::new();
         for remote in records {
             let path = remote.path.clone();
-            self.note_known_content(&remote);
+            self.note_known_record(&remote);
             let Some((remote, combined)) = self.combine_with_waiting_step(remote) else {
                 continue;
             };
@@ -48,6 +51,9 @@ impl Planner {
                 waiting.extend(failed.records);
                 waiting.push(remote);
                 continue;
+            }
+            if !planned.contains(&path) {
+                self.supersede_fetch(&remote, &mut cancelled);
             }
             let entry = self.index.get(&path).cloned();
             let present = entry
@@ -90,7 +96,15 @@ impl Planner {
             }
             // Not on disk here: keep the resolved record and touch nothing. Only a device that
             // holds the winner publishes a resolution (decision 64), so nobody is asked for
-            // content its publisher never had.
+            // content its publisher never had. A conflict at a path this device will hold
+            // waits unmerged until it does (decision 68).
+            if matches!(resolution, Resolution::Conflict { .. })
+                && !ignored
+                && awaits_holding(&entry)
+            {
+                self.hold_unmerged(remote);
+                continue;
+            }
             let Some(record) = resolution.record(remote) else {
                 continue;
             };
@@ -101,8 +115,8 @@ impl Planner {
             };
             self.store(record, local, entry.disk_name);
         }
-        let guard = check_guard.then_some(DeleteSource::Incoming);
-        self.run_steps(now, steps, guard, out);
+        self.run_steps(now, steps, Some(DeleteSource::Incoming), out);
+        self.cancel_unwanted(cancelled, out);
     }
 
     /// Nothing is in flight at or above `path`, and no step waits there.
@@ -177,16 +191,38 @@ impl Planner {
         })
     }
 
-    /// While resyncing, remembers every live content the cluster had at a path (decision 62).
-    fn note_known_content(&mut self, record: &FileRecord) {
-        if !self.resyncing() || record.deleted {
+    /// While resyncing, remembers the records the cluster had at a path (decision 62), the
+    /// latest [`KNOWN_RECORDS_LIMIT`]; one forgotten makes a local copy a conflict copy
+    /// rather than trash.
+    fn note_known_record(&mut self, record: &FileRecord) {
+        if !self.resync_rules_apply_at(&record.path) {
             return;
         }
-        if let Some(content) = record.content {
-            self.known_contents
-                .entry(record.path.clone())
-                .or_default()
-                .insert(content);
+        let known = self.known_records.entry(record.path.clone()).or_default();
+        if !known.contains(record) {
+            known.push(record.clone());
+            if known.len() > KNOWN_RECORDS_LIMIT {
+                known.remove(0);
+            }
         }
+    }
+
+    /// While resyncing: whether `content` at `path` is a version the cluster had and a user
+    /// then replaced or deleted (a record whose content vector is its whole vector includes
+    /// it), so a local copy of it may go to trash (decision 62). A conflict's loser was
+    /// merged into the winner's vectors, not replaced, so a copy of it is kept.
+    pub(super) fn replaced_version(&self, path: &NfcPath, content: [u8; 32]) -> bool {
+        let Some(known) = self.known_records.get(path) else {
+            return false;
+        };
+        let replaced = |seen: &FileRecord| {
+            known.iter().any(|later| {
+                later.content_version == later.version
+                    && seen.content_version.compare(&later.content_version) == VectorOrder::Lesser
+            })
+        };
+        known
+            .iter()
+            .any(|seen| !seen.deleted && seen.content == Some(content) && replaced(seen))
     }
 }

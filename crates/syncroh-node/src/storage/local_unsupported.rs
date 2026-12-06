@@ -20,6 +20,12 @@ impl LocalFs {
     pub fn without_exchange() -> LocalFs {
         LocalFs
     }
+
+    pub fn create_marker(_root: &Path) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported(
+            "local folders are not supported on this platform yet",
+        ))
+    }
 }
 
 impl Storage for LocalFs {

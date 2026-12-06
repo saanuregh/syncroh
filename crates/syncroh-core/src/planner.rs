@@ -7,7 +7,9 @@
 //!
 //! Disk steps run one at a time per path, and never below a path whose step is in flight.
 //! While a step is in flight, later remote records for that path wait and are merged after
-//! [`Event::Applied`], against the record the step committed. The index changes only when a
+//! [`Event::Applied`], against the record the step committed. A step still only fetching its
+//! content has not touched the disk, so a newer record or a scan that finds the user changed
+//! the path drops it instead ([`Command::CancelFetch`]). The index changes only when a
 //! step completes, so for a present path it describes the disk; the only other beliefs about
 //! the disk are this device's refused changes (`unsent`), deletes the guard holds, and the
 //! directories that hold present entries. After [`Event::ApplyFailed`] the path is rescanned:
@@ -23,13 +25,17 @@
 
 mod admit;
 mod apply;
+mod copies;
+mod fetch;
 mod local;
 mod names;
 mod publish;
 mod receive;
 mod retry;
+mod state;
 mod tree;
 mod types;
+mod unmerged;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -40,9 +46,10 @@ use crate::guard::{DeleteGuard, GuardSettings};
 use crate::ignore::reevaluate;
 use crate::index::{DeviceShort, FileRecord, IndexEntry, LocalState};
 use crate::paths::{NfcPath, Target};
-use crate::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
+use crate::policy::{Action, Authorizer, Decision, Principal, Resource};
 use crate::spec::EffectiveSpec;
 use apply::{Failed, Held, Op, Step};
+use copies::CopyWait;
 pub use types::*;
 
 /// How far past the current Unix time a version counter may be. Counters are
@@ -95,6 +102,9 @@ pub struct Planner {
     ops: BTreeMap<NfcPath, Op>,
     /// Remote records waiting for the step in flight at their path.
     waiting: BTreeMap<NfcPath, Vec<FileRecord>>,
+    /// Conflicting records held unmerged at paths this device does not hold yet; see
+    /// [`unmerged`].
+    unmerged: BTreeMap<NfcPath, Vec<FileRecord>>,
     /// Steps that wait for the tree around them: a step in flight above them, or a directory
     /// that still has live entries below it.
     blocked: BTreeMap<NfcPath, Step>,
@@ -104,12 +114,14 @@ pub struct Planner {
     /// Paths the first scan after an index reset could not hash; each keeps the resync rules
     /// (decision 62) until a scan hashes it.
     resync_paths: BTreeSet<NfcPath>,
-    /// Every content seen per path while resyncing, so a local copy of an older version goes
-    /// to trash instead of becoming a conflict copy (decision 62).
-    known_contents: BTreeMap<NfcPath, BTreeSet<[u8; 32]>>,
+    /// The records seen per path while resyncing, so a local copy of a version a user later
+    /// replaced goes to trash instead of becoming a conflict copy (decision 62).
+    known_records: BTreeMap<NfcPath, Vec<FileRecord>>,
     /// Merged records committed during the current event, published as resolutions before
     /// waiting records merge and when the event's work is done.
     resolutions: Vec<IndexEntry>,
+    /// Conflict copies of remote losers not here yet, by copy path; see [`CopyWait`].
+    copy_waits: BTreeMap<NfcPath, CopyWait>,
     /// The last [`ISSUED_LIMIT`] records this device signed in the current epoch, by
     /// sequence, to tell its own batches from a clone's.
     issued: BTreeMap<u64, FileRecord>,
@@ -128,28 +140,33 @@ pub struct Planner {
     deferred_scans: BTreeSet<NfcPath>,
     /// Paths with a tree conflict, and `pulls_completed` when it was first seen.
     tree_conflicts: BTreeMap<NfcPath, u64>,
+    /// Batches refused because their author could not write a path, in arrival order.
+    refused: Vec<RefusedBatch>,
+    /// Per author and epoch, the sequence a gap last asked peers for. A gap at the same place
+    /// does not ask again: peers that refused a batch never stored it, so their answers can
+    /// hold the same gap, and asking on every answer would never stop.
+    gap_requests: BTreeMap<(Fingerprint, u64), u64>,
+    /// Reports from building the planner, returned by the next [`Planner::handle`].
+    queued_reports: Vec<Command>,
 }
 
 /// How many of its own signed records a planner keeps to recognise a clone.
 pub const ISSUED_LIMIT: usize = 4096;
 
 impl Planner {
-    /// A planner for a folder with an empty index, waiting for its first full scan.
-    pub fn new(
-        config: PlannerConfig,
-        key: Arc<SigningKey>,
-        spec: &EffectiveSpec,
-    ) -> Result<Planner, PolicyError> {
-        let authorizer = Authorizer::new(spec)?;
+    /// A planner for a folder with an empty index, waiting for its first full scan. A spec
+    /// whose policy does not load leaves the planner denying everything, as
+    /// [`Event::SpecChanged`] does; the first [`Planner::handle`] reports it.
+    pub fn new(config: PlannerConfig, key: Arc<SigningKey>, spec: &EffectiveSpec) -> Planner {
         let me = key.public().fingerprint();
-        let config_folder = config.folder.clone();
-        Ok(Planner {
+        let members = folder_members(spec, &config.folder);
+        let mut planner = Planner {
             guard: DeleteGuard::new(config.guard),
             config,
             key,
             me,
-            authorizer: Some(authorizer),
-            devices: spec.devices.keys().copied().collect(),
+            authorizer: None,
+            devices: BTreeSet::new(),
             phase: Phase::AwaitingScan { resync: false },
             index: BTreeMap::new(),
             unsent: BTreeMap::new(),
@@ -158,129 +175,53 @@ impl Planner {
             held: BTreeMap::new(),
             ops: BTreeMap::new(),
             waiting: BTreeMap::new(),
+            unmerged: BTreeMap::new(),
             blocked: BTreeMap::new(),
             failed: BTreeMap::new(),
             stuck: BTreeSet::new(),
             resync_paths: BTreeSet::new(),
-            known_contents: BTreeMap::new(),
+            known_records: BTreeMap::new(),
             resolutions: Vec::new(),
+            copy_waits: BTreeMap::new(),
             issued: BTreeMap::new(),
-            members: folder_members(spec, &config_folder),
+            members,
             received: BTreeMap::new(),
             cloned_authors: BTreeSet::new(),
             cloned_identity: false,
             pulls_completed: 0,
             deferred_scans: BTreeSet::new(),
             tree_conflicts: BTreeMap::new(),
-        })
-    }
-
-    /// Rebuilds a planner from saved state. Nothing touches the disk until the returned
-    /// commands are answered: a full rescan, or the rest of an interrupted pull.
-    pub fn restore(
-        mut config: PlannerConfig,
-        key: Arc<SigningKey>,
-        spec: &EffectiveSpec,
-        state: PlannerState,
-    ) -> Result<(Planner, Vec<Command>), PolicyError> {
-        config.epoch = state.epoch;
-        let mut planner = Planner::new(config, key, spec)?;
-        planner.next_seq = state.next_seq;
-        for author in state.progress {
-            planner
-                .progress
-                .entry(author.author)
-                .or_default()
-                .insert(author.progress.epoch, author.progress.next_seq);
-        }
-        for entry in state.entries {
-            planner.index.insert(entry.record.path.clone(), entry);
-        }
-        for record in state.unsent {
-            planner.unsent.insert(record.path.clone(), record);
-        }
-        for record in state.pending {
-            planner
-                .waiting
-                .entry(record.path.clone())
-                .or_default()
-                .push(record);
-        }
-        for record in state.issued {
-            planner.issued.insert(record.sequence, record);
-        }
-        planner.cloned_authors = state
-            .cloned_authors
-            .into_iter()
-            .map(|cloned| cloned.author)
-            .collect();
-        let commands = if state.cloned_identity {
-            planner.phase = Phase::Stopped;
-            planner.cloned_identity = true;
-            vec![Command::PauseFolder(PauseReason::ClonedIdentity)]
-        } else if state.resyncing {
-            planner.phase = Phase::Pulling;
-            vec![Command::RequestBatches(planner.batch_request())]
-        } else {
-            vec![Command::Rescan(ScanScope::Full)]
+            refused: Vec::new(),
+            gap_requests: BTreeMap::new(),
+            queued_reports: Vec::new(),
         };
-        Ok((planner, commands))
+        let mut reports = Vec::new();
+        planner.load_spec(spec, &mut reports);
+        planner.queued_reports = reports;
+        planner
     }
 
-    pub fn state(&self) -> PlannerState {
-        let pending = self
-            .waiting
-            .values()
-            .flatten()
-            .chain(self.failed.values().flat_map(|failed| &failed.records))
-            .chain(self.ops.values().filter_map(|op| op.source.as_ref()))
-            .chain(self.blocked.values().map(|step| &step.source))
-            .chain(self.held.values().filter_map(|held| match held {
-                Held::Remote(step) => Some(&step.source),
-                Held::LocalDelete => None,
-            }))
-            .cloned()
-            .collect();
-        PlannerState {
-            epoch: self.config.epoch,
-            next_seq: self.next_seq,
-            progress: self
-                .progress
-                .iter()
-                .flat_map(|(&author, epochs)| {
-                    epochs.iter().map(move |(&epoch, &next_seq)| AuthorState {
-                        author,
-                        progress: AuthorProgress { epoch, next_seq },
-                    })
-                })
-                .collect(),
-            entries: self.index.values().cloned().collect(),
-            unsent: self.unsent.values().cloned().collect(),
-            pending,
-            resyncing: self.resyncing(),
-            issued: self.issued.values().cloned().collect(),
-            cloned_identity: self.cloned_identity,
-            cloned_authors: self
-                .cloned_authors
-                .iter()
-                .map(|&author| ClonedAuthor { author })
-                .collect(),
-        }
-    }
-
-    /// An index reset is still pulling, waiting for its first scan, or has unhashed paths.
-    fn resyncing(&self) -> bool {
+    /// An index reset is still pulling the cluster's index or waiting for the full scan after
+    /// it. Only then may a batch of this device's own from a newer epoch be its own from
+    /// before the reset (decision 30), and only this survives a restart as `resyncing`.
+    fn pulling_after_reset(&self) -> bool {
         matches!(
             self.phase,
             Phase::Pulling | Phase::AwaitingScan { resync: true }
-        ) || !self.resync_paths.is_empty()
+        )
+    }
+
+    /// The resync rules (decision 62) apply at `path`: during the pull phase everywhere, and
+    /// later at a path no scan has hashed or seen since the reset.
+    fn resync_rules_apply_at(&self, path: &NfcPath) -> bool {
+        self.pulling_after_reset() || self.resync_paths.contains(path)
     }
 
     /// Handles one event and returns the commands to execute. Before executing a
     /// [`Command::SendBatch`] the driver must durably store [`Planner::state`], taken after
     /// this call; see there.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Command> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.queued_reports);
         if self.phase == Phase::Stopped {
             return out;
         }
@@ -375,9 +316,9 @@ impl Planner {
         })
     }
 
-    /// Refused changes the new policy allows are dropped from `unsent` and rescanned, so the
-    /// scan compares the disk with the index again and sends them.
-    fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
+    /// Takes the spec's devices, members and policy. A policy that does not load leaves no
+    /// authorizer, so everything is denied, and is reported.
+    fn load_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
         self.devices = spec.devices.keys().copied().collect();
         self.members = folder_members(spec, &self.config.folder);
         self.cloned_authors.clear();
@@ -390,6 +331,13 @@ impl Planner {
                 None
             }
         };
+    }
+
+    /// Refused changes the new policy allows are dropped from `unsent` and rescanned, so the
+    /// scan compares the disk with the index again and sends them; refused batches it allows
+    /// are fetched again.
+    fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
+        self.load_spec(spec, out);
         let granted: Vec<NfcPath> = self
             .unsent
             .iter()
@@ -402,6 +350,7 @@ impl Planner {
         if self.phase == Phase::Running && !granted.is_empty() {
             out.push(Command::Rescan(ScanScope::Paths(granted)));
         }
+        self.refetch_refused(out);
     }
 
     /// A newly ignored path keeps its record; an un-ignored one is rescanned, so a missing file
@@ -436,12 +385,15 @@ impl Planner {
         self.failed.clear();
         self.stuck.clear();
         self.resync_paths.clear();
-        self.known_contents.clear();
+        self.known_records.clear();
         self.resolutions.clear();
+        self.copy_waits.clear();
         self.issued.clear();
         self.received.clear();
         self.tree_conflicts.clear();
         self.deferred_scans.clear();
+        self.refused.clear();
+        self.gap_requests.clear();
         self.phase = Phase::Pulling;
         out.push(Command::RequestBatches(self.batch_request()));
     }

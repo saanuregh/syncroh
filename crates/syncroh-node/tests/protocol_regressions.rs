@@ -194,3 +194,127 @@ async fn missing_outboards_are_rebuilt_only_for_the_recorded_file() {
     );
     assert!(!outboard(blake3::hash(b"short").as_bytes()).exists());
 }
+
+/// Regression: a batch by an author the policy lets neither write nor delete in the folder
+/// was stored, reported and relayed; it must be dropped before the store.
+#[tokio::test]
+async fn batch_by_an_author_who_may_not_change_the_folder_is_not_stored() {
+    let (a, b, c) = (
+        Device::new("a", 2),
+        Device::new("b", 3),
+        Device::new("c", 4),
+    );
+    // c is in the cluster but not a member of `photos`, so it may not write there.
+    let cluster = Cluster::new(&[&a, &b, &c], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let mut node_b = node(&b, root, &entries).await;
+    let (dial, accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let _b_side = dial.unwrap();
+    let a_side = accept.unwrap();
+
+    let foreign = batch(&c, &root, "photos");
+    let own = batch(&a, &root, "photos");
+    a_side.send_batch(foreign.clone()).unwrap();
+    a_side.send_batch(own.clone()).unwrap();
+    match node_b
+        .event_where(|event| matches!(event, SessionEvent::RemoteBatch { .. }))
+        .await
+    {
+        SessionEvent::RemoteBatch { batch, .. } => assert_eq!(batch, own),
+        _ => unreachable!(),
+    }
+    assert!(
+        node_b
+            .store
+            .batches_from("photos", &c.fp(), foreign.epoch, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Regression: log entries a device took in while setting up a session were pushed only to
+/// sessions registered at that moment, so the session being set up never heard of them.
+/// Three devices set up two sessions at once, many times; the third always converges.
+#[tokio::test]
+async fn log_learned_during_setup_reaches_the_new_session() {
+    let (a, b, c) = (
+        Device::new("a", 2),
+        Device::new("b", 3),
+        Device::new("c", 4),
+    );
+    for _ in 0..5 {
+        let mut cluster = Cluster::new(&[&a, &b, &c], &[("photos", &[&a, &b, &c])]);
+        let old = cluster.entries();
+        cluster.update(&[&a, &b, &c], &[("photos", &[&a, &b, &c]), ("docs", &[&a])]);
+        let root = cluster.root_fp();
+        let node_a = node(&a, root, &cluster.entries()).await;
+        let node_b = node(&b, root, &old).await;
+        let mut node_c = node(&c, root, &old).await;
+        let (c_to_b, b_from_c, b_to_a, a_from_b) = tokio::join!(
+            node_c.connect(&b, &node_b),
+            node_b.accept_one(),
+            node_b.connect(&a, &node_a),
+            node_a.accept_one(),
+        );
+        let _sessions = (
+            c_to_b.unwrap(),
+            b_from_c.unwrap(),
+            b_to_a.unwrap(),
+            a_from_b.unwrap(),
+        );
+        node_c
+            .event_where(|event| {
+                matches!(event, SessionEvent::LogChanged { spec } if spec.folders.contains_key("docs"))
+            })
+            .await;
+        assert_eq!(node_c.store.log_entries().unwrap(), cluster.entries());
+    }
+}
+
+/// A cancelled fetch drops what an interrupted attempt kept: the part file goes, and the next
+/// fetch of the same content starts from the beginning.
+#[tokio::test]
+async fn cancelled_fetch_drops_its_progress_and_part_file() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let node_b = node(&b, root, &entries).await;
+    let bytes: Vec<u8> = (0..4 * MIB as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let request = node_a.share("video.mp4", &bytes);
+    let on_disk = node_a.folder.root().join("video.mp4");
+    let mut damaged = bytes.clone();
+    damaged[2 * MIB + 10] ^= 0xff;
+    std::fs::write(&on_disk, &damaged).unwrap();
+    let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    assert!(session.request_blocks("photos", &request).await.is_err());
+    let tmp = node_b.folder.root().join(".syncroh/tmp");
+    let parts = || {
+        std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("part-")
+            })
+            .count()
+    };
+    assert_eq!(parts(), 1);
+
+    node_b.transport.cancel_fetch("photos", request.content);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while parts() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the part file stayed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(&on_disk, &bytes).unwrap();
+    let fetched = session.request_blocks("photos", &request).await.unwrap();
+    assert_eq!(fetched, Fetched { resumed_from: 0 });
+    assert!(node_b.folder.has_content(&request.content).unwrap());
+}

@@ -9,7 +9,8 @@
 //! secret value.
 //!
 //! A config that is read-only, such as one generated into the Nix store, is managed
-//! declaratively: [`add_folder`], [`remove_folder`] and [`set_cluster_root`] refuse to edit it
+//! declaratively: [`prepare_add_folder`], [`remove_folder`] and [`prepare_cluster_root`] refuse
+//! to edit it
 //! ([`ConfigError::Managed`]). Read-only means no write permission bit is set, or this process
 //! may not write the file (a read-only mount answers `EROFS` even to root). Edits to an
 //! unmanaged file go through `toml_edit`, so comments and layout survive, and replace the file
@@ -21,7 +22,7 @@ use std::io;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
@@ -37,8 +38,7 @@ use crate::transport::Relays;
 mod edit;
 
 pub use edit::{
-    PreparedEdit, add_folder, prepare_add_folder, prepare_cluster_root, prepare_new_config,
-    remove_folder, set_cluster_root,
+    PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_new_config, remove_folder,
 };
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
@@ -325,7 +325,7 @@ impl RawConfig {
             .map(|(id, addrs)| parse_address(id, addrs).map_err(&invalid))
             .collect::<Result<_, _>>()?;
         let mut ids = BTreeSet::new();
-        let mut roots = BTreeSet::new();
+        let mut roots: Vec<(String, PathBuf)> = Vec::new();
         let mut folders = Vec::with_capacity(self.folders.len());
         for folder in self.folders {
             if !valid_folder_id(&folder.id) {
@@ -344,13 +344,19 @@ impl RawConfig {
                     folder.path.display()
                 )));
             }
-            if !roots.insert(folder.path.clone()) {
+            let root = lexical(&folder.path);
+            if let Some((other, _)) = roots
+                .iter()
+                .find(|(_, path)| path.starts_with(&root) || root.starts_with(path))
+            {
                 return Err(invalid(format!(
-                    "folder {:?}: path {} is used by another folder",
+                    "folder {:?}: path {} is, contains or is inside the path of folder {other:?}; \
+                     folders may not nest",
                     folder.id,
                     folder.path.display()
                 )));
             }
+            roots.push((folder.id.clone(), root));
             let guard = folder.delete_guard;
             if !(1..=100).contains(&guard.percent) {
                 return Err(invalid(format!(
@@ -405,6 +411,22 @@ fn parse_address(id: &str, addrs: &[String]) -> Result<EndpointAddr, String> {
     Ok(addrs
         .into_iter()
         .fold(EndpointAddr::new(endpoint), EndpointAddr::with_ip_addr))
+}
+
+/// `path` with `.` dropped and each `..` taking off the component before it, without
+/// reading the filesystem.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The cluster spec's rule for folder ids, so every id the spec can share is configurable.

@@ -203,11 +203,12 @@ impl Sim {
         }
     }
 
-    /// Serves content from a reachable peer's folder.
+    /// Serves content from a reachable peer, as a node serves it: from a path its index lists
+    /// with that content, where the file still holds it.
     pub(crate) fn fetch(&mut self, node: usize, request: BlockRequest) {
         let content = request.content;
         let source = (0..self.nodes.len())
-            .find(|&peer| self.connected(node, peer) && self.nodes[peer].fs.holds(&content));
+            .find(|&peer| self.connected(node, peer) && self.nodes[peer].serves(&content));
         if source.is_some() {
             self.nodes[node].fs.tmp.insert(request.content);
             self.queue_event(
@@ -216,11 +217,37 @@ impl Sim {
                     content: request.content,
                 },
             );
-        } else if self.rng.chance(self.faults.fetch_fail) {
+        } else if !self.nodes.iter().any(|peer| peer.serves(&content))
+            && self.rng.chance(self.faults.fetch_fail)
+        {
+            // Every member would answer that the content is gone.
             self.queue_event(node, Event::ApplyFailed { path: request.path });
         } else {
             self.nodes[node].parked_fetches.push(request);
         }
+    }
+}
+
+impl Sim {
+    /// The driver stops a fetch the planner no longer wants, drops what it fetched, and never
+    /// delivers the `BlocksReady` of that fetch.
+    pub(crate) fn cancel_fetch(&mut self, node: usize, content: [u8; 32]) {
+        let entry = &mut self.nodes[node];
+        entry
+            .parked_fetches
+            .retain(|request| request.content != content);
+        entry.fs.tmp.remove(&content);
+        self.queue.retain(|work| match work {
+            Work::Fetch {
+                node: to, request, ..
+            } => *to != node || request.content != content,
+            Work::Event {
+                node: to,
+                event: Event::BlocksReady { content: ready },
+                ..
+            } => *to != node || *ready != content,
+            _ => true,
+        });
     }
 }
 

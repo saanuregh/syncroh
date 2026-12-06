@@ -83,10 +83,12 @@ device relays them. It can still read the folder.
 - It can write only where it may. Within that, the receiving side keeps what it replaces in
   `.syncroh/trash`, makes conflict copies for concurrent edits, and pauses a folder when deletes
   pass the delete guard threshold until a user confirms (decisions 3, 15, 55, 64).
-- Protocol input is bounded: frame sizes per message type, log entry and batch limits, a few
-  streams per peer and one session per device.
-- Batches are signed by their author and checked with the cluster root before they are stored or
-  relayed.
+- Protocol input is bounded: frame sizes per message type (memory grows only as a frame's
+  bytes arrive), log entry and batch limits, a few streams per peer, one session per device,
+  and a few enrollment setups at once on a device that is not enrolled yet.
+- Batches are signed by their author and checked with the cluster root before they are stored.
+  A batch whose author may neither write nor delete in its folder is dropped unstored, and a
+  batch is relayed only after this device's own checks accepted it.
 
 ### Cloned device identity
 

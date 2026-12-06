@@ -84,10 +84,25 @@ async fn handle(
             ))?;
             intake.apply(shared, entries).await
         }
-        Message::LogEnd => match log_intake.take() {
-            Some(_) => Ok(()),
-            None => Err(SessionError::Unexpected("log end without a request")),
-        },
+        Message::LogEnd => {
+            let Some(intake) = log_intake.take() else {
+                return Err(SessionError::Unexpected("log end without a request"));
+            };
+            // Heads the peer announced while this request was answered were not requested;
+            // ask again, but only after an answer that brought entries, so a peer announcing
+            // heads it never sends cannot keep the exchange going.
+            let trust = shared.trust();
+            let lacking = shared
+                .peer_heads()
+                .get(&link.peer)
+                .is_some_and(|heads| heads.iter().any(|head| !trust.hashes.contains(head)));
+            if lacking && intake.brought_entries() {
+                let have = trust.hashes.iter().copied().collect();
+                link.push(Message::LogRequest { have: Some(have) })?;
+                *log_intake = Some(Intake::default());
+            }
+            Ok(())
+        }
         Message::RequestBatches(request) => {
             if link.serving_batches.swap(true, Ordering::AcqRel) {
                 return Err(SessionError::Unexpected(
@@ -197,8 +212,9 @@ async fn serve_batches(
 }
 
 /// Accepts a batch from a peer that may read its folder, whose signature verifies, by an author
-/// in the spec; stores it to relay later and reports it. A batch for a folder the peer may not
-/// read, or by an unknown author, is dropped; a forged one ends the connection.
+/// in the spec who may write or delete in the folder; stores it to relay later and reports it.
+/// A batch for a folder the peer may not read, or by an unknown author or one who may not
+/// change the folder, is dropped; a forged one ends the connection.
 async fn receive_batch(
     shared: &Arc<Shared>,
     peer: Fingerprint,
@@ -210,10 +226,21 @@ async fn receive_batch(
         return Ok(());
     }
     batch.verify(&shared.root).map_err(SessionError::BadBatch)?;
-    if !shared.trust().spec.devices.contains_key(&batch.author) {
+    let trust = shared.trust();
+    if !trust.spec.devices.contains_key(&batch.author) {
         warn!(%peer, author = %batch.author, "dropped a batch by an author not in the spec");
         return Ok(());
     }
+    if !trust.may_change(&batch.author, &batch.folder) {
+        warn!(
+            %peer,
+            author = %batch.author,
+            folder = batch.folder,
+            "dropped a batch by an author who may not write or delete in the folder"
+        );
+        return Ok(());
+    }
+    drop(trust);
     let stored = {
         let (store, batch) = (shared.store.clone(), batch.clone());
         blocking(move || store.put_batch(&batch)).await?

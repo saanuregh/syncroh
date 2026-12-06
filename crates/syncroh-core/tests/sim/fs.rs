@@ -101,6 +101,18 @@ impl FakeFs {
         }
     }
 
+    /// Flips whether the directory at `path` is listable.
+    pub fn toggle_unreadable(&mut self, path: &str) {
+        let key = self.key(path);
+        if !self.unreadable.remove(&key) {
+            self.unreadable.insert(key);
+        }
+    }
+
+    pub fn all_readable(&mut self) {
+        self.unreadable.clear();
+    }
+
     fn below_unreadable(&self, key: &str) -> bool {
         self.unreadable
             .iter()
@@ -131,6 +143,11 @@ impl FakeFs {
             case_insensitive: self.mode.case_insensitive,
             windows_names: self.mode.windows_names,
         }
+    }
+
+    /// Whether two names are one entry on this filesystem.
+    pub fn same_name(&self, a: &str, b: &str) -> bool {
+        self.key(a) == self.key(b)
     }
 
     fn key(&self, name: &str) -> String {

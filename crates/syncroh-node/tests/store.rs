@@ -539,6 +539,25 @@ fn stored_bytes_are_pinned() {
         .unwrap()
         .value()
         .to_vec();
+    let refused_row = txn
+        .open_table(FOLDER_REFUSED)
+        .unwrap()
+        .get(("photos", 0u64.to_be_bytes().as_slice()))
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
+    let copy_wait_row = txn
+        .open_table(FOLDER_COPY_WAITS)
+        .unwrap()
+        .get((
+            "photos",
+            "b.syncroh-conflict-20231114-221320-0a0b0c0d-01010101.txt".as_bytes(),
+        ))
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
     let batch_row = txn
         .open_table(BATCHES)
         .unwrap()
@@ -558,11 +577,19 @@ fn stored_bytes_are_pinned() {
 
     assert_eq!(
         hex(&state_row),
-        "012a0601000130f997d440d5797c05334a264e3c34e37bd679bd5645890a608c84e8b87d489b65b101577af91dea41f5a8575a3f6135f8"
+        "012a0601000130f997d440d5797c05334a264e3c34e37bd679bd5645890a608c84e8b87d489b65b101577af91dea41f5a8575a3f6135f801010180e2cfaa06001e64"
+    );
+    assert_eq!(
+        hex(&refused_row),
+        "0130f997d440d5797c05334a264e3c34e37bd679bd5645890a608c84e8b87d489b65b101577af91dea41f5a8575a3f6135f80a03086c6f636b65642f7801"
     );
     assert_eq!(
         hex(&entry_row),
         "0105612e7478740000018080d0e2c6bfce972f00000101010101010101010101010101010101010101010101010101010101010101010107010107010007010000"
+    );
+    assert_eq!(
+        hex(&sha384(&[&copy_wait_row])),
+        "570c1f7409b09fec13b08cd2ecfdf2c4c3508deb850d93bdf54b7fe2dd8c03ce72623bb0b47ef4b0179cbc7ddecaa325"
     );
     assert_eq!(
         hex(&sha384(&[&batch_row])),

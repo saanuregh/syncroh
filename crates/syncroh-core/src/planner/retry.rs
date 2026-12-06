@@ -17,7 +17,7 @@ use crate::paths::NfcPath;
 
 /// Drops every record another one in the list supersedes, keeping the first of equal ones, in
 /// order. A superseded record's author's successor already saw it, so merging it adds nothing.
-fn newest(records: Vec<FileRecord>) -> Vec<FileRecord> {
+pub(super) fn newest(records: Vec<FileRecord>) -> Vec<FileRecord> {
     let superseded = |index: usize, record: &FileRecord| {
         records.iter().enumerate().any(|(other_index, other)| {
             match record.version.compare(&other.version) {
@@ -51,6 +51,7 @@ impl Planner {
         if let Some(entry) = op.commit {
             self.commit_step(entry, op.resolution);
         }
+        self.copy_done(path);
         self.stuck.remove(path);
         // A step above or below may have failed only because this one had not run yet.
         let related: Vec<NfcPath> = self
@@ -69,7 +70,8 @@ impl Planner {
             return;
         };
         if op.commit.is_none() {
-            // A conflict copy; its content stays on the device that sent it.
+            // A conflict copy whose content no device holds any more.
+            self.copy_done(&path);
             out.push(Command::Report(StatusEvent::ApplyStuck { path }));
             return;
         }
@@ -153,6 +155,7 @@ impl Planner {
     /// then retries blocked steps. A record for a path whose step waits (blocked or held)
     /// meets that step in `merge_remote`, which replaces it when the record supersedes it.
     pub(super) fn retry_waiting(&mut self, now: Duration, out: &mut Vec<Command>) {
+        self.release_unmerged();
         let paths: Vec<NfcPath> = self
             .waiting
             .keys()
@@ -161,7 +164,7 @@ impl Planner {
             .collect();
         for path in paths {
             if let Some(records) = self.waiting.remove(&path) {
-                self.merge_remote(now, newest(records), true, out);
+                self.merge_remote(now, newest(records), out);
             }
         }
         let paths: Vec<NfcPath> = self

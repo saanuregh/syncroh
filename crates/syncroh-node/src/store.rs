@@ -49,7 +49,7 @@ pub type StoreId = [u8; 16];
 pub enum StoreError {
     #[error(
         "the index store has format version {found}, but this build reads up to version \
-         {supported}; it was left untouched (roll it back with the newer build first)"
+         {supported}; it was left untouched (run the newer build, which wrote it)"
     )]
     NewerFormat { found: u32, supported: u32 },
     #[error("format version {0} is not a version to roll back to")]

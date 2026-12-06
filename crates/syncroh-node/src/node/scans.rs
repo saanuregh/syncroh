@@ -18,8 +18,11 @@ use super::run::{Engine, Internal, RescanKind};
 use crate::scan::{KnownFile, ScanOptions, ScanReport, scan};
 use crate::storage::StorageError;
 
-/// How long a file that changed while it was hashed gets to settle before the next try.
+/// How long a file that changed while it was hashed gets to settle before the next try. The
+/// pause doubles with each try that finds the path still changing, up to
+/// [`MAX_UNHASHED_RETRY`], so a file written for hours is not re-hashed every second.
 const UNHASHED_RETRY: Duration = Duration::from_secs(1);
+const MAX_UNHASHED_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How long a scan that failed waits before it runs again.
 const FAILED_SCAN_RETRY: Duration = Duration::from_secs(30);
 
@@ -155,16 +158,16 @@ impl Engine {
             Ok(output) => {
                 runtime.known = output.known;
                 let report = output.report;
-                if !report.unhashed.is_empty() {
-                    unhashed = report.unhashed.clone();
-                    runtime.delayed_rescans += 1;
-                    self.rescan_later(
-                        folder,
-                        generation,
-                        ScanScope::Paths(report.unhashed),
-                        UNHASHED_RETRY,
-                        RescanKind::UnhashedRetry,
-                    );
+                unhashed = report.unhashed.clone();
+                // A `sync_once` waiting on this scan gets its one retry without the backoff.
+                let urgent = self.sync_waits_on_scan(folder, generation, upto);
+                let runtime = self.folders.get_mut(folder).expect("checked above");
+                let retries = schedule_unhashed(runtime, &report, urgent);
+                runtime.delayed_rescans += retries.len();
+                for (after, paths) in retries {
+                    let kind = RescanKind::UnhashedRetry;
+                    let scope = ScanScope::Paths(paths);
+                    self.rescan_later(folder, generation, scope, after, kind);
                 }
                 let runtime = self.folders.get_mut(folder).expect("checked above");
                 if scope == ScanScope::Full {
@@ -211,6 +214,37 @@ impl Engine {
             });
         });
     }
+}
+
+/// Counts a try for each path the scan found changing while hashed, forgets the tries of
+/// the paths it covered and did hash (or found gone), and groups the retries by their pause.
+fn schedule_unhashed(
+    runtime: &mut super::folder::FolderRuntime,
+    report: &ScanReport,
+    urgent: bool,
+) -> BTreeMap<Duration, Vec<NfcPath>> {
+    let changing: BTreeSet<&NfcPath> = report.unhashed.iter().collect();
+    runtime
+        .unhashed_tries
+        .retain(|path, _| changing.contains(path) || !report.result.covers(path));
+    let mut retries: BTreeMap<Duration, Vec<NfcPath>> = BTreeMap::new();
+    for path in &report.unhashed {
+        let tries = runtime.unhashed_tries.entry(path.clone()).or_insert(0);
+        *tries = tries.saturating_add(1);
+        let after = if urgent {
+            UNHASHED_RETRY
+        } else {
+            unhashed_retry_after(*tries)
+        };
+        retries.entry(after).or_default().push(path.clone());
+    }
+    retries
+}
+
+/// The pause before the next try of a path found changing on `tries` tries in a row.
+fn unhashed_retry_after(tries: u32) -> Duration {
+    let doublings = tries.saturating_sub(1).min(16);
+    (UNHASHED_RETRY * 2u32.pow(doublings)).min(MAX_UNHASHED_RETRY)
 }
 
 /// One scope covering every queued one.
@@ -266,4 +300,18 @@ fn update_known(
         next.insert(path.clone(), *file);
     }
     Arc::new(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhashed_retries_back_off_to_the_cap() {
+        let pauses: Vec<u64> = (1..=11)
+            .map(|tries| unhashed_retry_after(tries).as_secs())
+            .collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+        assert_eq!(unhashed_retry_after(u32::MAX), MAX_UNHASHED_RETRY);
+    }
 }

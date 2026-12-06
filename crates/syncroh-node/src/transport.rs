@@ -192,8 +192,6 @@ pub enum SessionEvent {
         folder: String,
         denied: bool,
     },
-    /// Requested content is verified and complete in the folder's `.syncroh/tmp`.
-    BlocksReady { folder: String, content: [u8; 32] },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -251,6 +249,8 @@ pub enum SessionError {
     Replaced,
     #[error("the peer stopped reading; the session was closed")]
     Backlogged,
+    #[error("too many enrollment setups at once; try again later")]
+    Busy,
     #[error("connection setup timed out")]
     Timeout(#[source] Elapsed),
     #[error("the session is closed")]
@@ -377,6 +377,16 @@ impl Transport {
 
     pub fn remove_folder(&self, id: &str) {
         self.shared.remove_folder(id);
+    }
+
+    /// Drops what an interrupted fetch of `content` into folder `id` kept: its verified ranges
+    /// and its part file. A fetch still running drops both when it ends.
+    pub fn cancel_fetch(&self, id: &str, content: [u8; 32]) {
+        if let Some(name) = self.shared.transfers.cancel(id, content)
+            && let Some(folder) = self.shared.folder(id)
+        {
+            crate::transfer::discard_part_file(folder, name);
+        }
     }
 
     /// Takes in log entries this device stored itself (`cluster apply`): feeds every stored

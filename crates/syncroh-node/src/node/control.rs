@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Calls from the [`super::Node`] handle, answered by the event loop: status, index lookups,
-//! config reloads, applied specs, guard confirmations, trash, sync and stop.
+//! config reloads, applied specs, guard confirmations, folder rebinds, trash, sync and stop.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use super::run::{Engine, Internal, RescanKind, now};
-use super::{NodeError, NodeStatus, PeerStatus, ReloadOutcome, SyncReport};
+use super::{FolderBinding, NodeError, NodeStatus, PeerStatus, ReloadOutcome, SyncReport};
 use crate::config::{Config, FolderConfig};
 use crate::storage::{FolderHandle, TrashEntry, TrashId};
 use crate::transport::blocking;
@@ -32,6 +32,8 @@ pub(super) enum Control {
     ListTrash(String, oneshot::Sender<Result<Vec<TrashEntry>, NodeError>>),
     RestoreTrash(String, TrashId, oneshot::Sender<Result<NfcPath, NodeError>>),
     Conflicts(oneshot::Sender<Vec<(String, NfcPath)>>),
+    Binding(String, oneshot::Sender<Result<FolderBinding, NodeError>>),
+    Rebind(String, oneshot::Sender<Result<(), NodeError>>),
     Stop(oneshot::Sender<()>),
 }
 
@@ -91,6 +93,12 @@ impl Engine {
                     })
                     .collect();
                 let _ = reply.send(copies);
+            }
+            Control::Binding(folder, reply) => {
+                let _ = reply.send(self.folder_binding(&folder).await);
+            }
+            Control::Rebind(folder, reply) => {
+                let _ = reply.send(self.rebind_folder(&folder).await);
             }
             Control::Stop(reply) => self.begin_stop(Some(reply), accept),
         }
@@ -230,7 +238,9 @@ impl Engine {
         outcome
     }
 
-    pub(super) fn purge_trash(&self) {
+    /// The daily upkeep of every open folder: trash past its days, and `.syncroh/tmp`
+    /// entries unchanged for a day (fetches given up on, steps that never finished).
+    pub(super) fn daily_cleanup(&self) {
         for (id, runtime) in &self.folders {
             let Some(handle) = runtime.handle.clone() else {
                 continue;
@@ -238,13 +248,23 @@ impl Engine {
             let (id, keep_days) = (id.clone(), runtime.config.trash_days);
             tokio::spawn(async move {
                 let now_s = now().as_secs();
-                match blocking(move || handle.purge_trash(now_s, keep_days)).await {
+                let (purged, cleaned) = blocking(move || {
+                    (
+                        handle.purge_trash(now_s, keep_days),
+                        handle.clean_temp(now_s),
+                    )
+                })
+                .await;
+                match purged {
                     Ok(outcome) => {
                         for (entry, error) in outcome.failed {
                             warn!(folder = id, %entry, %error, "could not purge a trash entry");
                         }
                     }
                     Err(error) => warn!(folder = id, %error, "trash purge failed"),
+                }
+                if let Err(error) = cleaned {
+                    warn!(folder = id, %error, "cleaning .syncroh/tmp failed");
                 }
             });
         }

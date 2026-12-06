@@ -6,9 +6,10 @@
 //!
 //! A replace of an existing entry, with atomic exchange:
 //! 1. Check the entry against `expected` (stat only) and that a conflict copy name is free.
-//! 2. Prepare the new entry in `.syncroh/tmp` (the content file, whose hash is checked again,
-//!    or a new directory or symlink) with the record's mtime and exec bit; then create
-//!    missing parents.
+//! 2. Prepare the new entry in `.syncroh/tmp` (a private copy of the content file, whose hash
+//!    is checked while copying, or a new directory or symlink) with the record's mtime and
+//!    exec bit; then create missing parents. The content file stays for other steps that put
+//!    the same content at other paths; the node removes it once no step wants it.
 //! 3. Create an unfinished trash entry (see `trash.rs`) and move the new entry to its `data`.
 //! 4. Exchange `data` with the path: the new entry is in place and the old one is in the
 //!    trash in one step.
@@ -155,15 +156,55 @@ struct Prepared {
     raw: Vec<u8>,
     ino: u64,
     dev: u64,
-    /// Verified content stays for a retry; a staged directory or symlink is removed.
-    keep_on_failure: bool,
+}
+
+/// Copies the verified content file `from` to a new private stage file, checking the copy's
+/// size and hash, and syncs it. A copy that does not match is removed, as is a partial one.
+fn stage_content(
+    folder: &FolderHandle,
+    from: &[u8],
+    size: u64,
+    content: &[u8; 32],
+) -> Result<Vec<u8>, StorageError> {
+    let backend = folder.backend();
+    let raw = join(TMP_DIR, format!("stage-{}", unique_suffix()).as_bytes());
+    let reader = backend
+        .open_read(from)
+        .map_err(|error| error.into_storage("open", &display(from)))?;
+    let mut writer = backend
+        .create_new(&raw)
+        .map_err(|error| error.into_storage("create", &display(&raw)))?;
+    let copied = (|| {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; HASH_BUFFER];
+        let mut offset = 0u64;
+        loop {
+            let read = reader.read_at(&mut buffer, offset)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            writer.write_at(offset, &buffer[..read])?;
+            offset += read as u64;
+        }
+        writer.sync()?;
+        Ok::<_, io::Error>((offset, *hasher.finalize().as_bytes()))
+    })();
+    drop(writer);
+    let outcome = match copied {
+        Ok((len, hash)) if len == size && hash == *content => return Ok(raw),
+        Ok(_) => StorageError::ContentMissing { content: *content },
+        Err(source) => io_error("copy", &display(from), source),
+    };
+    let _ = backend.remove(&raw);
+    Err(outcome)
 }
 
 fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, StorageError> {
     let record = &plan.record;
     let backend = folder.backend();
     let path = record.path.as_str();
-    let (raw, keep_on_failure) = match record.kind {
+    let raw = match record.kind {
         Kind::File => {
             let content = record.content.ok_or_else(|| {
                 io_error(
@@ -172,22 +213,23 @@ fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, Storag
                     io::Error::new(io::ErrorKind::InvalidInput, "file record without content"),
                 )
             })?;
-            let raw = content_name(&content);
+            let ready = content_name(&content);
             let meta = backend
-                .lstat(&raw)
-                .map_err(|error| error.into_storage("stat", &display(&raw)))?;
-            // Anything can be written into `.syncroh/tmp`, so the hash is checked again here.
-            let ready = meta
-                .is_some_and(|meta| meta.kind == EntryKind::File && meta.size == record.size)
-                && hash_file(folder, &raw)? == content;
-            if !ready {
+                .lstat(&ready)
+                .map_err(|error| error.into_storage("stat", &display(&ready)))?;
+            if !meta.is_some_and(|meta| meta.kind == EntryKind::File && meta.size == record.size) {
                 return Err(StorageError::ContentMissing { content });
             }
-            backend
+            // Anything can be written into `.syncroh/tmp`, so the copy's hash is checked.
+            let raw = stage_content(folder, &ready, record.size, &content)?;
+            if let Err(error) = backend
                 .set_exec(&raw, record.exec)
                 .and_then(|()| backend.set_mtime(&raw, record.mtime_ns))
-                .map_err(|error| error.into_storage("set metadata", path))?;
-            (raw, true)
+            {
+                let _ = backend.remove(&raw);
+                return Err(error.into_storage("set metadata", path));
+            }
+            raw
         }
         Kind::Dir => {
             let raw = join(TMP_DIR, format!("stage-{}", unique_suffix()).as_bytes());
@@ -195,7 +237,7 @@ fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, Storag
                 .mkdir(&raw)
                 .and_then(|()| backend.set_mtime(&raw, record.mtime_ns))
                 .map_err(|error| error.into_storage("stage directory", path))?;
-            (raw, false)
+            raw
         }
         Kind::Symlink => {
             let target = record.symlink_target.as_deref().unwrap_or_default();
@@ -203,7 +245,7 @@ fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, Storag
             backend
                 .symlink(target.as_bytes(), &raw)
                 .map_err(|error| error.into_storage("stage symlink", path))?;
-            (raw, false)
+            raw
         }
     };
     let meta = backend
@@ -214,7 +256,6 @@ fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, Storag
         raw,
         ino: meta.ino,
         dev: meta.dev,
-        keep_on_failure,
     })
 }
 
@@ -231,8 +272,9 @@ fn holds_prepared(
     Ok(meta.is_some_and(|meta| meta.ino == prepared.ino && meta.dev == prepared.dev))
 }
 
-/// Undoes [`prepare`] after a failed step, given where the prepared entry should be now.
-/// Returns false, touching nothing, when something else is there.
+/// Undoes [`prepare`] after a failed step, given where the prepared entry should be now: it
+/// was staged for this step alone, so it is removed. Returns false, touching nothing, when
+/// something else is there.
 fn unprepare(
     folder: &FolderHandle,
     prepared: &Prepared,
@@ -241,15 +283,10 @@ fn unprepare(
     if !holds_prepared(folder, now_at, prepared)? {
         return Ok(false);
     }
-    let backend = folder.backend();
-    let result = if !prepared.keep_on_failure {
-        backend.remove(now_at)
-    } else if now_at == prepared.raw.as_slice() {
-        Ok(())
-    } else {
-        backend.rename(now_at, &prepared.raw, Rename::Replace)
-    };
-    result.map_err(|error| error.into_storage("undo staging", &display(now_at)))?;
+    folder
+        .backend()
+        .remove(now_at)
+        .map_err(|error| error.into_storage("undo staging", &display(now_at)))?;
     Ok(true)
 }
 

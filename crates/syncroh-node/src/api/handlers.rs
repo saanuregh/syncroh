@@ -7,8 +7,6 @@
 //! `cluster apply` would (decision 20); `admin promote` is composed by the CLI from
 //! `cluster export`, `PrepareAdminApply` and `ClusterApply`, since it needs the root.
 
-use std::path::Path;
-
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
@@ -20,11 +18,10 @@ use super::{
     FolderRow, PAGE_BYTES, PathSample, ReloadSummary, Reply, StatusReply, TrashRow,
     fingerprint_text,
 };
-use crate::config::{Config, FolderConfig};
+use crate::config::FolderConfig;
 use crate::node::{Detail, FolderState, Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
-use crate::transport::blocking;
 
 type Answer = Result<Reply, ApiError>;
 
@@ -32,10 +29,10 @@ fn failed(error: impl std::error::Error + 'static) -> ApiError {
     ApiError::from_error(&error)
 }
 
-pub(super) async fn handle(node: &Node, config_path: &Path, command: Command) -> Answer {
+pub(super) async fn handle(node: &Node, command: Command) -> Answer {
     match command {
-        Command::Status => status(node, config_path).await,
-        Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node, config_path).await?)),
+        Command::Status => status(node).await,
+        Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node))),
         Command::DeviceList => device_list(node).await,
         Command::DeviceRemove { name } => device_remove(node, &name).await,
         Command::FolderAdd { id, path, ignore } => {
@@ -52,6 +49,19 @@ pub(super) async fn handle(node: &Node, config_path: &Path, command: Command) ->
         Command::FolderList => Ok(Reply::Folders(folder_rows(node).await?)),
         Command::FolderRemove { id } => reloaded(node.remove_folder(&id).await),
         Command::FolderShare { id, devices } => folder_share(node, &id, devices).await,
+        Command::FolderBinding { id } => {
+            let binding = node.folder_binding(&id).await.map_err(failed)?;
+            Ok(Reply::Binding {
+                path: binding.path,
+                found: binding
+                    .found
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            })
+        }
+        Command::FolderRebind { id } => {
+            node.rebind_folder(&id).await.map_err(failed)?;
+            Ok(Reply::Done)
+        }
         Command::FolderResume { id } => {
             node.resume_folder(&id).await.map_err(failed)?;
             Ok(Reply::Done)
@@ -116,20 +126,17 @@ async fn node_status(node: &Node) -> Result<NodeStatus, ApiError> {
     node.status().await.map_err(failed)
 }
 
-async fn device_key(node: &Node, config_path: &Path) -> Result<DeviceKey, ApiError> {
-    let path = config_path.to_owned();
-    let config = blocking(move || Config::load(&path))
-        .await
-        .map_err(failed)?;
-    Ok(DeviceKey {
-        name: config.device.name,
+/// From the config the node runs with, so it answers while syncroh.toml is being edited.
+fn device_key(node: &Node) -> DeviceKey {
+    DeviceKey {
+        name: node.device_name().to_owned(),
         fingerprint: fingerprint_text(&node.device()),
         endpoint_id: hex(node.endpoint_id().as_bytes()),
-    })
+    }
 }
 
-async fn status(node: &Node, config_path: &Path) -> Answer {
-    let device = device_key(node, config_path).await?;
+async fn status(node: &Node) -> Answer {
+    let device = device_key(node);
     let status = node_status(node).await?;
     let log = log_if_enrolled(node).await?;
     let folders = folder_rows_of(node, &status, log.as_ref()).await?;
@@ -211,6 +218,12 @@ fn folder_state(state: &FolderState) -> String {
         }
         FolderState::Paused(PauseReason::ClonedIdentity) => {
             "stopped: another device signs with this device's identity".to_owned()
+        }
+        FolderState::IdentityMismatch => {
+            "stopped: .syncroh/identity does not name this folder of this device; check that \
+             the path is right and its disk is mounted, then `syncroh folder rebind` if this \
+             directory holds the folder's files"
+                .to_owned()
         }
         FolderState::Failed(reason) => format!("failed: {reason}"),
     }

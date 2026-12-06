@@ -101,8 +101,7 @@ fn restart_mid_step_commits_unmerged_record() {
         world.local.clone(),
         &world.spec(Vec::new()),
         state,
-    )
-    .unwrap();
+    );
     let on_disk = ScannedFile {
         exec: true,
         ..file("y", 3, 32)
@@ -270,7 +269,7 @@ fn feed(planner: &mut Planner, events: Vec<Event>, clock: &mut u64) -> Vec<Signe
 fn observe(world: &World, name: &str, orders: [Vec<Event>; 2]) -> ([FileRecord; 2], usize) {
     let (spec, keys) = with_observers(world);
     let mut planners = keys.map(|key| {
-        let mut planner = Planner::new(world.config(), key, &spec).unwrap();
+        let mut planner = Planner::new(world.config(), key, &spec);
         planner.handle(at(0), full_scan(Vec::new()));
         planner
     });

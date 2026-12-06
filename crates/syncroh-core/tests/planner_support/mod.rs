@@ -113,7 +113,7 @@ impl World {
 
     /// A planner on this world's spec, signing as `key`.
     pub fn build(&self, config: PlannerConfig, key: Arc<SigningKey>) -> Planner {
-        Planner::new(config, key, &self.spec(Vec::new())).unwrap()
+        Planner::new(config, key, &self.spec(Vec::new()))
     }
 
     pub fn planner_with(&self, guard: GuardSettings, policies: Vec<PolicyFile>) -> Planner {
@@ -121,7 +121,7 @@ impl World {
             guard,
             ..self.config()
         };
-        Planner::new(config, self.local.clone(), &self.spec(policies)).unwrap()
+        Planner::new(config, self.local.clone(), &self.spec(policies))
     }
 
     pub fn planner(&self) -> Planner {

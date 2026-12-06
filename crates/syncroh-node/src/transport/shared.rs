@@ -54,7 +54,22 @@ impl Trust {
             .check(&Principal(*peer), Action::Read, &resource)
             == Decision::Allow
     }
+
+    /// Whether `author` may write or delete in `folder` as a whole; a batch from an author
+    /// who may do neither is never stored or relayed.
+    pub(crate) fn may_change(&self, author: &Fingerprint, folder: &str) -> bool {
+        let resource = Resource::Folder(folder.to_owned());
+        [Action::Write, Action::Delete].into_iter().any(|action| {
+            self.authorizer
+                .check(&Principal(*author), action, &resource)
+                == Decision::Allow
+        })
+    }
 }
+
+/// Enrollment setups an unenrolled device runs at once; more are refused, since anyone can
+/// open one before a hello verifies.
+pub(crate) const MAX_ENROLLMENT_SETUPS: usize = 4;
 
 /// What a log change touched.
 #[derive(Clone, Copy, Debug, Default)]
@@ -81,6 +96,9 @@ pub(crate) struct Shared {
     /// `cluster status` shows which spec version each device runs).
     peer_heads: Mutex<BTreeMap<Fingerprint, Vec<LogHash>>>,
     next_link: AtomicU64,
+    /// Setups of enrollment sessions, which an unenrolled device runs before it knows who
+    /// dialed; at most [`MAX_ENROLLMENT_SETUPS`] at once.
+    pub(crate) enrollments: tokio::sync::Semaphore,
     events: mpsc::Sender<SessionEvent>,
 }
 
@@ -104,8 +122,21 @@ impl Shared {
         } else {
             let log = Log::verify_from_root(&root, &entries)?;
             let spec = log.current_spec();
+            // As after a log change: rules that fail to load deny everything until a later
+            // entry fixes them, rather than keeping the daemon from starting. The planners
+            // report it per folder (`PolicyUnavailable`).
+            let authorizer = match Authorizer::new(&spec) {
+                Ok(authorizer) => authorizer,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %crate::text::error_chain(&error),
+                        "the cluster spec's policy does not load; denying every request"
+                    );
+                    deny_all()?
+                }
+            };
             let trust = Trust {
-                authorizer: Authorizer::new(&spec)?,
+                authorizer,
                 spec,
                 heads: log.heads(),
                 hashes: Arc::new(entry_hashes(&log)?),
@@ -127,6 +158,7 @@ impl Shared {
             sessions: Mutex::default(),
             peer_heads: Mutex::default(),
             next_link: AtomicU64::new(0),
+            enrollments: tokio::sync::Semaphore::new(MAX_ENROLLMENT_SETUPS),
             events,
         })
     }

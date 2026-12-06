@@ -75,8 +75,7 @@ fn cloned_identity_stop_survives_a_restart() {
         world.local.clone(),
         &world.spec(Vec::new()),
         planner.state(),
-    )
-    .unwrap();
+    );
     assert_eq!(
         commands,
         vec![Command::PauseFolder(PauseReason::ClonedIdentity)]
@@ -117,7 +116,7 @@ fn only_member_leaves_the_pull_alone() {
     let mut spec = world.spec(Vec::new());
     let local = world.local.public().fingerprint();
     spec.folders.get_mut(FOLDER).unwrap().members = BTreeSet::from([local]);
-    let mut planner = Planner::new(world.config(), world.local.clone(), &spec).unwrap();
+    let mut planner = Planner::new(world.config(), world.local.clone(), &spec);
     planner.handle(at(0), full_scan(Vec::new()));
     planner.handle(at(1), Event::IndexReset { epoch: 2 });
     let commands = planner.handle(at(2), Event::PullDone { answered: 0 });

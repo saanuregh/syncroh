@@ -40,7 +40,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -82,6 +82,14 @@ pub enum Command {
         devices: Vec<String>,
     },
     FolderResume {
+        id: String,
+    },
+    /// The path and `.syncroh/identity` of a folder stopped by an identity mismatch.
+    FolderBinding {
+        id: String,
+    },
+    /// Binds such a folder to the directory at its path and starts it.
+    FolderRebind {
         id: String,
     },
     /// The head's spec with `base` set to the head (`cluster export`, and `diff`'s left side).
@@ -188,6 +196,11 @@ pub enum Reply {
         path: String,
     },
     Reloaded(ReloadSummary),
+    /// For [`Command::FolderBinding`]: the identity file's text, `None` when missing.
+    Binding {
+        path: PathBuf,
+        found: Option<String>,
+    },
     Done,
     /// What [`Command::Sync`] left: files still changing, as (folder, path).
     Synced {

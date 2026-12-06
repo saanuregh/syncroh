@@ -3,13 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A folder's [`PlannerState`] stored as rows, so a save rewrites only the rows that changed:
-//! scalars in `folder_state`, and one row per index entry, unsent record, pending record,
-//! issued record and (author, epoch) progress in the tables below.
+//! scalars (with the delete guard's pause and window) in `folder_state`, and one row per index
+//! entry, unsent record, pending record, issued record, (author, epoch) progress, held local
+//! delete, path under the resync rules, refused batch and conflict copy a resolution waits
+//! for in the tables below.
 
 use std::collections::BTreeMap;
 
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
+use syncroh_core::guard::GuardState;
 use syncroh_core::planner::{ClonedAuthor, PlannerState};
 
 use super::StoreError;
@@ -31,8 +34,26 @@ const PENDING: &str = "folder_pending";
 const ISSUED: &str = "folder_issued";
 /// Row key: author fingerprint, then epoch big-endian.
 const PROGRESS: &str = "folder_progress";
+/// Row key: the path; the value is the path.
+const HELD_DELETES: &str = "folder_held_deletes";
+/// Row key: the path; the value is the path.
+const RESYNC_PATHS: &str = "folder_resync_paths";
+/// Row key: the position in `PlannerState::refused_batches`, big-endian.
+const REFUSED: &str = "folder_refused_batches";
+/// Row key: the conflict copy's path.
+const COPY_WAITS: &str = "folder_copy_waits";
 
-const ROW_TABLES: [&str; 5] = [ENTRIES, UNSENT, PENDING, ISSUED, PROGRESS];
+const ROW_TABLES: [&str; 9] = [
+    ENTRIES,
+    UNSENT,
+    PENDING,
+    ISSUED,
+    PROGRESS,
+    HELD_DELETES,
+    RESYNC_PATHS,
+    REFUSED,
+    COPY_WAITS,
+];
 
 pub(super) fn row_table(name: &'static str) -> RowTable {
     TableDefinition::new(name)
@@ -47,6 +68,7 @@ struct Scalars {
     resyncing: bool,
     cloned_identity: bool,
     cloned_authors: Vec<ClonedAuthor>,
+    guard: GuardState,
 }
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -89,6 +111,11 @@ pub(super) fn save(
         issued,
         cloned_identity,
         cloned_authors,
+        guard,
+        held_local_deletes,
+        resync_paths,
+        refused_batches,
+        copy_waits,
     } = state;
     let scalars = encode(&Scalars {
         epoch: *epoch,
@@ -96,6 +123,7 @@ pub(super) fn save(
         resyncing: *resyncing,
         cloned_identity: *cloned_identity,
         cloned_authors: cloned_authors.clone(),
+        guard: guard.clone(),
     })?;
     let mut table = txn.open_table(FOLDER_STATE)?;
     let unchanged = table
@@ -134,7 +162,25 @@ pub(super) fn save(
             Ok((key, encode(author)?))
         })
         .collect::<Result<Rows, StoreError>>()?;
-    replace_rows(txn, PROGRESS, folder, progress_rows)
+    replace_rows(txn, PROGRESS, folder, progress_rows)?;
+    let path_rows = |paths: &[syncroh_core::paths::NfcPath]| {
+        paths
+            .iter()
+            .map(|path| Ok((path_key(path.as_str()), encode(path)?)))
+            .collect::<Result<Rows, StoreError>>()
+    };
+    replace_rows(txn, HELD_DELETES, folder, path_rows(held_local_deletes)?)?;
+    replace_rows(txn, RESYNC_PATHS, folder, path_rows(resync_paths)?)?;
+    let refused_rows = (0u64..)
+        .zip(refused_batches)
+        .map(|(position, batch)| Ok((position.to_be_bytes().to_vec(), encode(batch)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_rows(txn, REFUSED, folder, refused_rows)?;
+    let copy_rows = copy_waits
+        .iter()
+        .map(|wait| Ok((path_key(wait.copy.path.as_str()), encode(wait)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_rows(txn, COPY_WAITS, folder, copy_rows)
 }
 
 /// The epoch of the folder's saved state, if any.
@@ -167,6 +213,11 @@ pub(super) fn load(
         issued: decode_rows(txn, ISSUED, folder)?,
         cloned_identity: scalars.cloned_identity,
         cloned_authors: scalars.cloned_authors,
+        guard: scalars.guard,
+        held_local_deletes: decode_rows(txn, HELD_DELETES, folder)?,
+        resync_paths: decode_rows(txn, RESYNC_PATHS, folder)?,
+        refused_batches: decode_rows(txn, REFUSED, folder)?,
+        copy_waits: decode_rows(txn, COPY_WAITS, folder)?,
     }))
 }
 

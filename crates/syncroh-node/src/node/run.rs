@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use syncroh_core::crypto::{Fingerprint, SigningKey};
+use syncroh_core::index::SignedBatch;
 use syncroh_core::paths::NfcPath;
-use syncroh_core::planner::{Event, ScanScope};
+use syncroh_core::planner::{Command, Event, ScanScope, StatusEvent};
 use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -65,10 +66,18 @@ pub(super) enum Internal {
         content: Option<([u8; 32], ContentPlace)>,
         outcome: Result<StepOutcome, StorageError>,
     },
+    /// A fetch finished: the content is verified and complete in `.syncroh/tmp`.
+    Fetched {
+        folder: String,
+        generation: u64,
+        content: [u8; 32],
+        fetch: u64,
+    },
     FetchFailed {
         folder: String,
         generation: u64,
         content: [u8; 32],
+        fetch: u64,
         peer: Fingerprint,
         error: String,
         /// The peer answered that it does not hold the content.
@@ -148,6 +157,8 @@ pub(super) struct Engine {
     pub(super) stopping: Option<oneshot::Sender<()>>,
     /// When the next `RetryFetches` is due, if one is scheduled.
     pub(super) fetch_retry_at: Option<tokio::time::Instant>,
+    /// The id of the last fetch started (`Fetch::id`).
+    pub(super) last_fetch: u64,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
     enroll_dials: Option<JoinHandle<()>>,
 }
@@ -184,6 +195,7 @@ impl Engine {
             enrolled: false,
             stopping: None,
             fetch_retry_at: None,
+            last_fetch: 0,
             enroll_dials: None,
         };
         engine.enrolled = engine.transport.is_enrolled();
@@ -252,7 +264,7 @@ impl Engine {
                 Some(event) = events.recv() => self.on_session_event(event).await,
                 Some(message) = internal.recv() => self.on_internal(message).await,
                 _ = save.tick() => self.save_dirty().await,
-                _ = purge.tick() => self.purge_trash(),
+                _ = purge.tick() => self.daily_cleanup(),
                 _ = pull.tick() => self.pull_all(),
             }
         }
@@ -326,15 +338,35 @@ impl Engine {
 
     /// Hands one event to the folder's planner and executes what it returns.
     pub(super) async fn feed(&mut self, folder: &str, event: Event) {
-        let Some(runtime) = self.folders.get_mut(folder) else {
-            return;
+        if let Some(commands) = self.plan(folder, event) {
+            self.execute(folder, commands).await;
+        }
+    }
+
+    /// Feeds a peer's batch; true when the folder's planner took it without rejecting it.
+    async fn feed_batch(&mut self, folder: &str, batch: SignedBatch) -> bool {
+        let author = batch.author;
+        let Some(commands) = self.plan(folder, Event::RemoteBatch(batch)) else {
+            return false;
         };
-        let Some(planner) = runtime.planner.as_mut() else {
-            return;
-        };
+        let rejected = commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::Report(StatusEvent::BatchRejected { author: rejected, .. })
+                    if *rejected == author
+            )
+        });
+        self.execute(folder, commands).await;
+        !rejected
+    }
+
+    /// The commands the folder's planner returns for `event`; `None` when it does not run.
+    fn plan(&mut self, folder: &str, event: Event) -> Option<Vec<Command>> {
+        let runtime = self.folders.get_mut(folder)?;
+        let planner = runtime.planner.as_mut()?;
         let commands = planner.handle(now(), event);
         runtime.dirty = true;
-        self.execute(folder, commands).await;
+        Some(commands)
     }
 
     async fn on_session_event(&mut self, event: SessionEvent) {
@@ -352,12 +384,13 @@ impl Engine {
             } => {
                 self.batch_arrived(&batch);
                 let folder = batch.folder.clone();
-                // Relayed after the planner took it in, so the content it asks for is marked
-                // as being fetched before any peer that hears of it can ask this device.
+                // Relayed only once the planner took it in without rejecting it, so the content
+                // it asks for is marked as being fetched before any peer that hears of it can
+                // ask this device, and a batch this device refuses goes no further.
                 let relay = pushed && stored == BatchOutcome::New && batch.author != self.me;
                 let relayed = relay.then(|| batch.clone());
-                self.feed(&folder, Event::RemoteBatch(batch)).await;
-                if let Some(batch) = relayed {
+                let taken = self.feed_batch(&folder, batch).await;
+                if let Some(batch) = relayed.filter(|_| taken) {
                     self.relay(&batch, peer);
                 }
             }
@@ -366,12 +399,6 @@ impl Engine {
                 folder,
                 denied,
             } => self.on_batches_done(peer, &folder, denied),
-            SessionEvent::BlocksReady { folder, content } => {
-                if let Some(runtime) = self.folders.get_mut(&folder) {
-                    runtime.fetches.remove(&content);
-                }
-                self.feed(&folder, Event::BlocksReady { content }).await;
-            }
         }
     }
 
@@ -398,15 +425,23 @@ impl Engine {
                 };
                 self.on_stepped(&folder, generation, step, outcome).await;
             }
+            Internal::Fetched {
+                folder,
+                generation,
+                content,
+                fetch,
+            } => self.on_fetched(&folder, generation, content, fetch).await,
             Internal::FetchFailed {
                 folder,
                 generation,
                 content,
+                fetch,
                 peer,
                 error,
                 not_found,
             } => {
-                let failure = super::commands::FetchFailure {
+                let failure = super::fetches::FetchFailure {
+                    fetch,
                     peer,
                     error,
                     not_found,
@@ -475,9 +510,12 @@ impl Engine {
                 self.start_folder(folder).await;
             }
         } else {
-            for folder in self.folders.keys() {
+            let folders: Vec<String> = self.folders.keys().cloned().collect();
+            for folder in folders {
                 self.pending
                     .push_back((folder.clone(), Event::SpecChanged(spec.clone())));
+                // A member that left may have been the last one that had not answered.
+                self.fail_unfetchable(&folder);
             }
         }
         self.dial_missing();

@@ -10,6 +10,7 @@ use proptest::prelude::*;
 use crate::fs::FsMode;
 use crate::planner_support::*;
 use crate::sim::{Faults, NodeSetup, Sim, content_hash, content_size};
+use crate::spec::SpecChange;
 
 /// Names that collide by case (`b.txt`, `B.txt`; `d/x.txt`, `D/x.txt`) and normalization,
 /// nest under a directory that can also be a file (`d`), and one name Windows cannot hold.
@@ -73,6 +74,20 @@ pub enum Op {
     Run {
         steps: u8,
     },
+    /// A new spec, which each device learns at its own time.
+    Spec(SpecChange),
+    /// The directory `d` stops or starts being listable on `node`.
+    Unreadable {
+        node: usize,
+    },
+    /// Every node the delete guard paused restarts before its user confirms.
+    RestartPaused,
+    /// On a case-insensitive node, the user writes `b.txt` and the index is reset, so the
+    /// cluster's history of `B.txt` replays against a name that clashes with it.
+    ClashReplay {
+        node: usize,
+        content: u16,
+    },
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
@@ -125,6 +140,7 @@ pub fn setups() -> Vec<NodeSetup> {
 pub struct Mix {
     pub restarts: bool,
     pub resets: bool,
+    pub spec_changes: bool,
 }
 
 fn writer() -> impl Strategy<Value = usize> {
@@ -163,6 +179,26 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
             Op::Rescan { node }
         }),
         4 => (0..40u8).prop_map(|steps| Op::Run { steps }),
+        2 => spec_change().prop_map(move |change| if mix.spec_changes {
+            Op::Spec(change)
+        } else {
+            Op::Run { steps: 1 }
+        }),
+        1 => (0..4usize).prop_map(|node| Op::Unreadable { node }),
+        1 => Just(if mix.restarts { Op::RestartPaused } else { Op::Heal }),
+        1 => (1..3usize, 1..40u16).prop_map(move |(node, content)| if mix.resets {
+            Op::ClashReplay { node, content }
+        } else {
+            Op::Write { node, name: name("b.txt"), content }
+        }),
+    ]
+}
+
+fn spec_change() -> impl Strategy<Value = SpecChange> {
+    prop_oneof![
+        3 => (0..4usize).prop_map(|node| SpecChange::ReceiveOnly { node }),
+        3 => (0..4usize).prop_map(|node| SpecChange::ForbidD { node }),
+        1 => Just(SpecChange::Broken),
     ]
 }
 
@@ -179,7 +215,8 @@ pub fn small_guard() -> GuardSettings {
     }
 }
 
-/// Builds the four-node cluster, applies `ops` with random work between them, then drains.
+/// Builds the four-node cluster, applies `ops` with random work between them, then drains,
+/// with every node on the starting spec and every directory listable again.
 pub fn run(seed: u64, ops: &[Op]) -> (Sim, bool) {
     let mut sim = Sim::new(seed, small_guard(), Faults::DEFAULT, setups());
     sim.run_steps(20);
@@ -187,6 +224,10 @@ pub fn run(seed: u64, ops: &[Op]) -> (Sim, bool) {
         apply(&mut sim, op);
         let steps = sim.rng.below(25);
         sim.run_steps(steps);
+    }
+    sim.end_spec_changes();
+    for node in &mut sim.nodes {
+        node.fs.all_readable();
     }
     let settled = sim.drain();
     (sim, settled)
@@ -252,5 +293,27 @@ pub fn apply(sim: &mut Sim, op: &Op) {
         }
         Op::ResetIndex { node } => sim.reset_index(node),
         Op::Run { steps } => sim.run_steps(u64::from(steps)),
+        Op::Spec(change) => sim.change_spec(change),
+        Op::Unreadable { node } => {
+            sim.nodes[node].fs.toggle_unreadable("d");
+            sim.queue_scan(node, ScanScope::Full);
+        }
+        Op::ClashReplay { node, content } => {
+            let written = sim.nodes[node].fs.user_write(
+                "b.txt",
+                content_hash(content),
+                content_size(content),
+                now_ns,
+            );
+            watch(sim, node, written);
+            sim.reset_index(node);
+        }
+        Op::RestartPaused => {
+            for node in 0..sim.nodes.len() {
+                if matches!(sim.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {
+                    sim.restart(node);
+                }
+            }
+        }
     }
 }

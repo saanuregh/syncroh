@@ -17,30 +17,35 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use syncroh_core::paths::NfcPath;
-use syncroh_core::planner::{
-    BlockRequest, Command, Event, PauseReason, Planner, PlannerConfig, PlannerState, ScanScope,
-    StatusEvent,
-};
+use syncroh_core::planner::{BlockRequest, Event, PauseReason, Planner, ScanScope, StatusEvent};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::warn;
 
+use super::open::Opened;
 use super::run::{Engine, Internal, RescanKind};
-use super::scans::{CachedHash, KnownMap};
+use super::scans::KnownMap;
 use super::{Detail, FolderState, FolderStatus};
 use crate::config::FolderConfig;
-use crate::scan::{FolderWatcher, IgnoreRules, KnownFile};
-use crate::storage::{FolderHandle, FolderSettings, LocalFs, Storage, StorageError};
+use crate::scan::{FolderWatcher, IgnoreRules};
+use crate::storage::FolderHandle;
 use crate::transport::blocking;
 
 const MAX_REPORTS: usize = 100;
 
 /// Content requested with `Command::RequestBlocks`.
 pub(super) struct Fetch {
+    /// Numbers the fetch, so the result of one that was cancelled (and maybe requested again
+    /// since) is told apart from the current one's.
+    pub(super) id: u64,
+    /// Every path the planner asked this content for; each gets `ApplyFailed` when no
+    /// member holds it.
+    pub(super) paths: Vec<NfcPath>,
     pub(super) request: BlockRequest,
     pub(super) running: bool,
+    /// The running attempt, aborted when the fetch is cancelled.
+    pub(super) task: Option<tokio::task::AbortHandle>,
     /// Failed attempts since the fetch began or a peer last connected.
     pub(super) failures: u32,
     /// Attempts started, which number the entries of `asked`.
@@ -90,6 +95,8 @@ pub(super) struct FolderRuntime {
     pub(super) config: FolderConfig,
     pub(super) generation: u64,
     pub(super) handle: Option<FolderHandle>,
+    /// The root with symlinks resolved, once open; no other folder may nest with it.
+    pub(super) canonical: Option<PathBuf>,
     pub(super) planner: Option<Planner>,
     pub(super) rules: Option<IgnoreRules>,
     pub(super) known: KnownMap,
@@ -113,12 +120,17 @@ pub(super) struct FolderRuntime {
     pub(super) retiring: Option<Option<FolderConfig>>,
     /// Rescans of unhashed files that are waiting to run.
     pub(super) delayed_rescans: usize,
+    /// Tries in a row that found each path changing while hashed (`scans.rs`).
+    pub(super) unhashed_tries: BTreeMap<NfcPath, u32>,
     /// Disk steps in flight, by path.
     pub(super) steps: BTreeSet<NfcPath>,
     pub(super) fetches: BTreeMap<[u8; 32], Fetch>,
+    /// Replace steps in flight that copy each fetched content from `.syncroh/tmp`.
+    pub(super) content_steps: BTreeMap<[u8; 32], usize>,
     pub(super) round: Option<PullRound>,
     pub(super) dirty: bool,
     pub(super) pause: Option<PauseReason>,
+    pub(super) identity_mismatch: bool,
     pub(super) error: Option<String>,
     pub(super) conflicts: Vec<NfcPath>,
     pub(super) not_scanned: BTreeSet<NfcPath>,
@@ -133,6 +145,7 @@ impl FolderRuntime {
             config,
             generation,
             handle: None,
+            canonical: None,
             planner: None,
             rules: None,
             known: KnownMap::default(),
@@ -148,11 +161,14 @@ impl FolderRuntime {
             rounds_finished: 0,
             retiring: None,
             delayed_rescans: 0,
+            unhashed_tries: BTreeMap::new(),
             steps: BTreeSet::new(),
             fetches: BTreeMap::new(),
+            content_steps: BTreeMap::new(),
             round: None,
             dirty: false,
             pause: None,
+            identity_mismatch: false,
             error: None,
             conflicts: Vec::new(),
             not_scanned: BTreeSet::new(),
@@ -164,6 +180,9 @@ impl FolderRuntime {
     pub(super) fn state(&self) -> FolderState {
         if let Some(error) = &self.error {
             return FolderState::Failed(error.clone());
+        }
+        if self.identity_mismatch {
+            return FolderState::IdentityMismatch;
         }
         match self.pause {
             Some(reason) => FolderState::Paused(reason),
@@ -189,6 +208,22 @@ impl FolderRuntime {
         if matches!(self.pause, Some(PauseReason::DeleteGuard(_))) {
             self.pause = None;
         }
+    }
+
+    /// Removes the fetch of `content` when `id` is the current one, and says whether it was:
+    /// only that fetch's result may answer the planner with `BlocksReady`. The result of a
+    /// fetch cancelled since (`Command::CancelFetch` removes it), even one requested again
+    /// under a new id, never does (the contract of `Command::CancelFetch`).
+    pub(super) fn finish_fetch(&mut self, content: &[u8; 32], id: u64) -> bool {
+        if !self
+            .fetches
+            .get(content)
+            .is_some_and(|fetch| fetch.id == id)
+        {
+            return false;
+        }
+        self.fetches.remove(content);
+        true
     }
 
     pub(super) fn record(&mut self, event: StatusEvent) {
@@ -253,6 +288,14 @@ impl Engine {
             Err(Opened::Paused(reason)) => {
                 warn!(folder = id, ?reason, "folder paused");
                 runtime.pause = Some(reason);
+                Vec::new()
+            }
+            Err(Opened::IdentityMismatch) => {
+                warn!(
+                    folder = id,
+                    "the folder's directory is not bound to it; the folder stays stopped"
+                );
+                runtime.identity_mismatch = true;
                 Vec::new()
             }
             Err(Opened::Failed(message)) => {
@@ -320,95 +363,6 @@ impl Engine {
                 }
             }
         }))
-    }
-
-    async fn open_folder(
-        &mut self,
-        config: &FolderConfig,
-        runtime: &mut FolderRuntime,
-    ) -> Result<Vec<Command>, Opened> {
-        let rules = IgnoreRules::new(&config.ignore).map_err(|error| Opened::failed(&error))?;
-        let root = config.path.clone();
-        let settings = FolderSettings {
-            mtime_tolerance_ns: config.mtime_tolerance_ns(),
-        };
-        let handle = blocking(move || LocalFs::new().open_folder(&root, settings))
-            .await
-            .map_err(|error| match error {
-                StorageError::MarkerMissing { .. } => Opened::Paused(PauseReason::MarkerMissing),
-                other => Opened::failed(&other),
-            })?;
-        let (store, id) = (self.store.clone(), config.id.clone());
-        let saved = blocking(move || {
-            let known = store.load_known::<CachedHash>(&id)?;
-            let stale = store.folder_state_is_stale(&id)?;
-            let state = store.load_folder_state(&id)?;
-            Ok::<_, crate::store::StoreError>((known, stale, state, store.epoch()?))
-        })
-        .await
-        .map_err(|error| Opened::failed(&error))?;
-        let (known, stale, state, epoch) = saved;
-        let planner_config = PlannerConfig {
-            folder: config.id.clone(),
-            cluster_root: self.config.cluster_root,
-            epoch,
-            target: handle.target(),
-            guard: config.delete_guard,
-            mtime_tolerance_ns: config.mtime_tolerance_ns(),
-            is_ignored: rules.matcher(),
-        };
-        let key = self.key.clone();
-        let (planner, commands) = match state {
-            Some(saved) if stale => {
-                info!(
-                    folder = config.id,
-                    "saved state is from another epoch; resetting the index"
-                );
-                // An empty index that keeps the clone stop and the cloned authors: a stopped
-                // folder stays stopped (the reset is then ignored), and refused authors stay
-                // refused until the spec changes, as across any restart.
-                let kept = PlannerState {
-                    epoch,
-                    next_seq: 1,
-                    progress: Vec::new(),
-                    entries: Vec::new(),
-                    unsent: Vec::new(),
-                    pending: Vec::new(),
-                    resyncing: false,
-                    issued: Vec::new(),
-                    cloned_identity: saved.cloned_identity,
-                    cloned_authors: saved.cloned_authors,
-                };
-                let (planner, restored) = Planner::restore(planner_config, key, &self.spec, kept)
-                    .map_err(|error| Opened::failed(&error))?;
-                let paused: Vec<Command> = restored
-                    .into_iter()
-                    .filter(|command| matches!(command, Command::PauseFolder(_)))
-                    .collect();
-                if paused.is_empty() {
-                    self.pending
-                        .push_back((config.id.clone(), Event::IndexReset { epoch }));
-                }
-                (planner, paused)
-            }
-            Some(state) => Planner::restore(planner_config, key, &self.spec, state)
-                .map_err(|error| Opened::failed(&error))?,
-            None => {
-                let planner = Planner::new(planner_config, key, &self.spec)
-                    .map_err(|error| Opened::failed(&error))?;
-                (planner, vec![Command::Rescan(ScanScope::Full)])
-            }
-        };
-        runtime.known = Arc::new(
-            known
-                .into_iter()
-                .map(|(path, cached)| (path, KnownFile::from(cached)))
-                .collect(),
-        );
-        runtime.handle = Some(handle);
-        runtime.rules = Some(rules);
-        runtime.planner = Some(planner);
-        Ok(commands)
     }
 
     /// Stops the folder once its disk steps in flight finish, then starts it again with
@@ -511,20 +465,45 @@ impl Engine {
     }
 }
 
-enum Opened {
-    Paused(PauseReason),
-    Failed(String),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Opened {
-    fn failed(error: &dyn std::error::Error) -> Opened {
-        let mut message = error.to_string();
-        let mut source = error.source();
-        while let Some(cause) = source {
-            message.push_str(": ");
-            message.push_str(&cause.to_string());
-            source = cause.source();
+    fn fetch(id: u64, content: [u8; 32]) -> Fetch {
+        Fetch {
+            id,
+            paths: vec![NfcPath::parse("a.txt").unwrap()],
+            request: BlockRequest {
+                path: NfcPath::parse("a.txt").unwrap(),
+                content,
+                size: 1,
+            },
+            running: true,
+            task: None,
+            failures: 0,
+            attempts: 1,
+            asked: BTreeMap::new(),
+            retry_at: None,
+            not_found: BTreeSet::new(),
         }
-        Opened::Failed(message)
+    }
+
+    /// A cancelled fetch's result never answers the planner, also when the same content was
+    /// requested again after the cancel; the new request's own result does.
+    #[test]
+    fn only_the_current_fetch_answers_the_planner() {
+        let content = [7; 32];
+        let mut runtime = FolderRuntime::new(FolderConfig::new("photos", "/photos"), 1);
+        runtime.fetches.insert(content, fetch(1, content));
+        runtime.fetches.remove(&content);
+        assert!(!runtime.finish_fetch(&content, 1));
+
+        runtime.fetches.insert(content, fetch(1, content));
+        runtime.fetches.remove(&content);
+        runtime.fetches.insert(content, fetch(2, content));
+        assert!(!runtime.finish_fetch(&content, 1));
+        assert!(runtime.fetches.contains_key(&content));
+        assert!(runtime.finish_fetch(&content, 2));
+        assert!(runtime.fetches.is_empty());
     }
 }

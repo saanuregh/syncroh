@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::fs::{FakeFs, FsMode};
 use crate::net::{Message, Pull};
 use crate::planner_support::*;
+use crate::spec::SpecSettings;
 use syncroh_core::planner::BlockRequest;
 
 /// SplitMix64: small, seedable, good enough to pick schedules.
@@ -46,7 +47,7 @@ pub struct Faults {
     pub duplicate: u32,
     /// A scanned file that was being written, reported without a hash and rescanned later.
     pub unhashed: u32,
-    /// A block fetch with no reachable source fails instead of waiting.
+    /// A block fetch for content no device serves any more fails instead of waiting.
     pub fetch_fail: u32,
 }
 
@@ -93,6 +94,14 @@ pub struct Node {
     /// The state the driver stored before executing the node's last `SendBatch`, as the
     /// planner's contract requires; a crash may lose everything after it.
     pub saved: Option<PlannerState>,
+    /// The spec this node runs, an index into [`Sim::specs`].
+    pub spec_version: usize,
+    /// The delete guard paused this node's folder and its user has not confirmed yet; no
+    /// delete may go out meanwhile, across restarts too.
+    pub guard_hold: bool,
+    /// Author, epoch and sequence of every record in a batch this node refused as
+    /// unauthorized; a spec change may rewind the author's progress to one of them.
+    pub refused: BTreeSet<(Fingerprint, u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,13 +131,23 @@ pub(crate) enum Work {
         to: usize,
         message: Message,
     },
+    /// The node learns spec `version` from the membership log.
+    Spec { node: usize, version: usize },
 }
 
 pub struct Sim {
     pub rng: Rng,
     pub now: Duration,
     pub world: World,
+    /// The newest spec.
     pub spec: EffectiveSpec,
+    /// Every spec so far, oldest first; each node runs one of them.
+    pub specs: Vec<EffectiveSpec>,
+    /// What the newest spec restricts.
+    pub(crate) spec_settings: SpecSettings,
+    /// Authors whose write access a spec took away, for every path (`true`) or only for
+    /// paths starting with `d`; their content may lose without a copy (decision 50).
+    pub lost_write: Vec<(DeviceShort, bool)>,
     pub guard: GuardSettings,
     pub faults: Faults,
     pub nodes: Vec<Node>,
@@ -162,6 +181,9 @@ impl Sim {
         let mut sim = Sim {
             rng: Rng::new(seed),
             now: at(0),
+            spec_settings: SpecSettings::base(&world),
+            specs: vec![spec.clone()],
+            lost_write: Vec::new(),
             world,
             spec,
             guard,
@@ -178,7 +200,7 @@ impl Sim {
         };
         for setup in setups {
             let fs = FakeFs::new(setup.mode);
-            let planner = Planner::new(sim.config(&fs, 1), setup.key.clone(), &sim.spec).unwrap();
+            let planner = Planner::new(sim.config(&fs, 1), setup.key.clone(), &sim.spec);
             sim.nodes.push(Node {
                 name: setup.name,
                 key: setup.key,
@@ -192,6 +214,9 @@ impl Sim {
                 seen_versions: BTreeMap::new(),
                 seen_progress: BTreeMap::new(),
                 saved: None,
+                spec_version: 0,
+                guard_hold: false,
+                refused: BTreeSet::new(),
             });
         }
         for node in 0..sim.nodes.len() {
@@ -205,7 +230,7 @@ impl Sim {
         Sim::new(seed, GuardSettings::default(), Faults::NONE, nodes)
     }
 
-    fn config(&self, fs: &FakeFs, epoch: u64) -> PlannerConfig {
+    pub(crate) fn config(&self, fs: &FakeFs, epoch: u64) -> PlannerConfig {
         PlannerConfig {
             epoch,
             target: fs.target(),
@@ -305,6 +330,7 @@ impl Sim {
                 }
             }
             Work::Net { from, to, message } => self.deliver(from, to, message),
+            Work::Spec { node, version } => self.deliver_spec(node, version),
         }
     }
 
@@ -322,6 +348,11 @@ impl Sim {
     pub fn handle(&mut self, node: usize, event: Event) -> bool {
         let now = self.now;
         let traced = self.trace.then(|| format!("{event:?}"));
+        let spec_change = matches!(event, Event::SpecChanged(_));
+        let batch = match &event {
+            Event::RemoteBatch(batch) => Some((batch.author, batch.epoch, batch.records.clone())),
+            _ => None,
+        };
         let commands = self.nodes[node].planner.handle(now, event);
         if let Some(event) = traced {
             println!("[{}] {} <- {event}", self.steps, self.nodes[node].name);
@@ -332,69 +363,34 @@ impl Sim {
         let rejected = commands
             .iter()
             .any(|command| matches!(command, Command::Report(StatusEvent::BatchRejected { .. })));
-        self.check_monotonic(node);
+        let unauthorized = commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::Report(StatusEvent::BatchRejected {
+                    reason: RejectReason::Unauthorized { .. },
+                    ..
+                })
+            )
+        });
+        if let Some((author, epoch, records)) = batch
+            && unauthorized
+        {
+            let refused = &mut self.nodes[node].refused;
+            refused.extend(
+                records
+                    .iter()
+                    .map(|record| (author, epoch, record.sequence)),
+            );
+        }
+        self.check_monotonic(node, spec_change);
         self.route(node, commands);
         rejected
     }
 
-    fn check_monotonic(&mut self, node: usize) {
-        let state = self.nodes[node].planner.state();
-        let name = self.nodes[node].name;
-        let steps = self.steps;
-        let mut broken = Vec::new();
-        // What the node knows of a path: its index record merged with the records still
-        // pending there. First sync stores a local record concurrent with the cluster's one
-        // while that one waits in the step, so the index record alone may dip.
-        let mut known: BTreeMap<NfcPath, VersionVector> = BTreeMap::new();
-        for record in state
-            .entries
-            .iter()
-            .map(|entry| &entry.record)
-            .chain(&state.pending)
-        {
-            let merged = known
-                .get(&record.path)
-                .map_or(record.version.clone(), |version| {
-                    version.merge(&record.version)
-                });
-            known.insert(record.path.clone(), merged);
-        }
-        let seen = &mut self.nodes[node].seen_versions;
-        for (path, version) in &known {
-            if let Some(before) = seen.get(path)
-                && !before.seen_by(version)
-            {
-                broken.push(format!(
-                    "[{steps}] {name}: version of {path} went from {before:?} to {version:?}"
-                ));
-            }
-            let merged = seen
-                .get(path)
-                .map_or(version.clone(), |before| before.merge(version));
-            seen.insert(path.clone(), merged);
-        }
-        let seen_now = self.nodes[node].planner.batch_request().seen;
-        let progress = &mut self.nodes[node].seen_progress;
-        for (author, epochs) in seen_now {
-            for now in epochs {
-                let key = (author, now.epoch);
-                if let Some(&before) = progress.get(&key)
-                    && now.next_seq < before
-                {
-                    broken.push(format!(
-                        "{name}: progress for an author in epoch {} went from {before} to {}",
-                        now.epoch, now.next_seq
-                    ));
-                }
-                progress.insert(key, now.next_seq);
-            }
-        }
-        self.violations.extend(broken);
-    }
-
-    fn route(&mut self, node: usize, commands: Vec<Command>) {
+    pub(crate) fn route(&mut self, node: usize, commands: Vec<Command>) {
         let incarnation = self.nodes[node].incarnation;
         for command in commands {
+            self.check_guard_hold(node, &command);
             match command {
                 Command::Replace(_) | Command::MoveToTrash(_) | Command::SetMetadata(_) => {
                     self.queue.push(Work::Disk {
@@ -408,13 +404,19 @@ impl Sim {
                     incarnation,
                     request,
                 }),
+                Command::CancelFetch { content } => self.cancel_fetch(node, content),
                 Command::Rescan(scope) => self.queue_scan(node, scope),
                 Command::SendBatch(batch) => {
                     self.nodes[node].saved = Some(self.nodes[node].planner.state());
                     self.send(node, batch);
                 }
                 Command::RequestBatches(request) => self.start_pull(node, request),
-                Command::PauseFolder(reason) => self.nodes[node].paused = Some(reason),
+                Command::PauseFolder(reason) => {
+                    self.nodes[node].paused = Some(reason);
+                    if matches!(reason, PauseReason::DeleteGuard(_)) {
+                        self.nodes[node].guard_hold = true;
+                    }
+                }
                 // The epoch is part of the planner state the sim saves.
                 Command::RaiseEpoch { .. } => {}
                 Command::Report(event) => self.nodes[node].reports.push(event),
@@ -462,76 +464,19 @@ impl Sim {
         );
     }
 
-    /// The node's process dies and starts again from its saved state; work in flight is lost.
-    pub fn restart(&mut self, node: usize) {
-        let state = self.nodes[node].planner.state();
-        self.restart_from(node, state);
-    }
-
-    /// The node crashes and restarts from the state stored before its last send, the oldest
-    /// the save contract allows; whatever it learned since is lost and comes back by pulling
-    /// and rescanning.
-    pub fn restart_from_last_send(&mut self, node: usize) {
-        let Some(state) = self.nodes[node].saved.clone() else {
-            return self.restart(node);
-        };
-        // The index and progress may go back to what the saved state held.
-        self.nodes[node].seen_versions.clear();
-        self.nodes[node].seen_progress.clear();
-        self.restart_from(node, state);
-    }
-
-    /// The node's process dies and starts again from `state`; work in flight is lost.
-    pub fn restart_from(&mut self, node: usize, state: PlannerState) {
-        let config = self.config(&self.nodes[node].fs, state.epoch);
-        let key = self.nodes[node].key.clone();
-        let (planner, commands) = Planner::restore(config, key, &self.spec, state).unwrap();
-        let entry = &mut self.nodes[node];
-        entry.planner = planner;
-        entry.incarnation += 1;
-        entry.parked_fetches.clear();
-        self.check_monotonic(node);
-        self.route(node, commands);
-    }
-
-    /// The node loses its index database and starts a new epoch (decision 62).
-    pub fn reset_index(&mut self, node: usize) {
-        let epoch = self.nodes[node].planner.state().epoch + 1;
-        let config = self.config(&self.nodes[node].fs, epoch);
-        let key = self.nodes[node].key.clone();
-        let planner = Planner::new(config, key, &self.spec).unwrap();
-        let entry = &mut self.nodes[node];
-        entry.planner = planner;
-        entry.incarnation += 1;
-        entry.parked_fetches.clear();
-        entry.paused = None;
-        // The lost database took its saved state with it.
-        entry.saved = None;
-        entry.seen_versions.clear();
-        entry.seen_progress.clear();
-        entry.store.clear();
-        self.handle(node, Event::IndexReset { epoch });
-    }
-
-    pub fn set_spec(&mut self, spec: EffectiveSpec) {
-        self.spec = spec.clone();
-        for node in 0..self.nodes.len() {
-            self.handle(node, Event::SpecChanged(spec.clone()));
-        }
-    }
-
     /// The user resumes every folder the delete guard paused.
     pub fn confirm_guards(&mut self) {
         for node in 0..self.nodes.len() {
             if matches!(self.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {
                 self.nodes[node].paused = None;
+                self.nodes[node].guard_hold = false;
                 self.handle(node, Event::GuardConfirmed);
             }
         }
     }
 
     /// Heals the network, turns faults off and runs until nothing changes: every node
-    /// rescans and asks its peers each round, and a fetch nobody can serve fails. Returns
+    /// rescans and asks its peers each round, and a fetch of content no node serves fails. Returns
     /// false if the cluster never went quiet.
     pub fn drain(&mut self) -> bool {
         self.faults = Faults::NONE;
@@ -549,7 +494,11 @@ impl Sim {
             self.confirm_guards();
             for node in 0..self.nodes.len() {
                 for request in std::mem::take(&mut self.nodes[node].parked_fetches) {
-                    self.queue_event(node, Event::ApplyFailed { path: request.path });
+                    if self.nodes.iter().any(|peer| peer.serves(&request.content)) {
+                        self.nodes[node].parked_fetches.push(request);
+                    } else {
+                        self.queue_event(node, Event::ApplyFailed { path: request.path });
+                    }
                 }
                 self.queue_scan(node, ScanScope::Full);
             }
@@ -592,5 +541,15 @@ impl Sim {
 impl Node {
     pub fn planner_me(&self) -> Fingerprint {
         self.key.public().fingerprint()
+    }
+
+    /// Whether this node would serve `content`, as a real node does: from a path its index
+    /// lists with that content, where the file still holds it.
+    pub fn serves(&self, content: &[u8; 32]) -> bool {
+        self.planner.content_paths().any(|(listed, path)| {
+            listed == *content
+                && matches!(self.fs.file(path.as_str()),
+                    Some(crate::fs::Node::File { content: held, .. }) if held == content)
+        })
     }
 }

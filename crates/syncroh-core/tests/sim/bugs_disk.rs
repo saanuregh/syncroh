@@ -127,16 +127,14 @@ fn newer_record_parked_behind_unfetchable_content() {
     let second = edit(&world.peer, &first, Some(2), 2, 2);
     let commands = planner.handle(at(1), batch(&world, &world.peer, 1, vec![first]));
     assert_eq!(fetched(&commands), vec![("y".to_owned(), hash(1))]);
-    planner.handle(at(2), batch(&world, &world.peer, 2, vec![second]));
-    // Content 1 is gone from every device, so the transfer fails.
-    let commands = planner.handle(at(3), Event::ApplyFailed { path: path("y") });
-    assert!(commands.contains(&Command::Rescan(ScanScope::Paths(vec![path("y")]))));
-    let commands = planner.handle(at(4), scan_of(&["y"], vec![]));
+    // Content 1 may be gone from every device; the newer record does not wait for it.
+    let commands = planner.handle(at(2), batch(&world, &world.peer, 2, vec![second]));
     assert_eq!(
         fetched(&commands),
         vec![("y".to_owned(), hash(2))],
         "the newer record should be fetched: {commands:?}"
     );
+    assert!(commands.contains(&Command::CancelFetch { content: hash(1) }));
 }
 
 /// Found by `sim_converges`, seed 12480181531817562450. `local` resolved a conflict on
@@ -215,7 +213,7 @@ fn parked_step_is_never_retried() {
 fn unsent_child_blocks_cluster_file_forever() {
     let world = World::new();
     let nas = Arc::new(key(4, "device"));
-    let mut planner = Planner::new(world.config(), nas, &world.spec(Vec::new())).unwrap();
+    let mut planner = Planner::new(world.config(), nas, &world.spec(Vec::new()));
     let commands = planner.handle(at(0), full_scan(vec![dir("d", 0), file("d/x.txt", 1, 1)]));
     assert!(
         reports(&commands).contains(&&StatusEvent::LocalChangeNotAllowed {
@@ -271,7 +269,7 @@ fn case_clash_marks_an_existing_parent_invalid() {
         },
         ..world.config()
     };
-    let mut planner = Planner::new(config, world.local.clone(), &world.spec(Vec::new())).unwrap();
+    let mut planner = Planner::new(config, world.local.clone(), &world.spec(Vec::new()));
     planner.handle(at(0), full_scan(vec![]));
     let child = record(&world.peer, "d/x.txt", Some(1), 1);
     planner.handle(at(1), batch(&world, &world.peer, 1, vec![child]));

@@ -97,6 +97,9 @@ fn replace_moves_old_to_trash() {
         fs::metadata(&target).unwrap().permissions().mode() & 0o100,
         0
     );
+    // The fetched content stays for other paths until the node discards it.
+    assert!(folder.has_content(&hash(b"version two!")).unwrap());
+    folder.discard_content(&hash(b"version two!")).unwrap();
     assert!(!folder.has_content(&hash(b"version two!")).unwrap());
 
     let id = outcome.trashed.expect("the old file went to the trash");

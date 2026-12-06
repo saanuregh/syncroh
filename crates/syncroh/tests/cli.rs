@@ -328,3 +328,132 @@ fn trash_restore_via_cli() {
         fs::read(a.folder("docs").join("notes.txt")).is_ok_and(|bytes| bytes == b"keep me")
     });
 }
+
+/// Regression: a symlinked policy file was skipped, so `config check` and `cluster diff`
+/// reported a spec without it and "no changes"; it is refused instead.
+#[test]
+fn symlinked_spec_files_are_refused() {
+    let a = Device::new("a");
+    let root = format!("sha384:{}", "ab".repeat(48));
+    a.write_config(None, &[], Some(&root));
+    let spec = a.path("spec");
+    fs::create_dir(&spec).unwrap();
+    fs::write(
+        spec.join("cluster.toml"),
+        format!(
+            "format = 1\nadmins = [\"a\"]\n\n[[device]]\nname = \"a\"\nfingerprint = \
+             \"sha384:{}\"\nendpoint_id = \"{}\"\n",
+            "cd".repeat(48),
+            "ef".repeat(32)
+        ),
+    )
+    .unwrap();
+    let elsewhere = a.path("deny.cedar");
+    fs::write(
+        &elsewhere,
+        "forbid (principal, action == Action::\"Delete\", resource);\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, spec.join("deny.cedar")).unwrap();
+
+    let out = a.fails(&["config", "check", spec.to_str().unwrap()]);
+    assert!(out.contains("deny.cedar is a symlink"), "{out}");
+}
+
+/// Regression: a FIFO as `--words-file` hung `init`; only a regular file is read.
+#[test]
+fn fifo_words_file_is_refused_without_hanging() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    let fifo = a.path("words.fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let mut child = a
+        .command(&["init", "--words-file", fifo.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("init blocked on the FIFO");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+}
+
+/// Regression: `status` and `device key` read syncroh.toml again and failed while it was
+/// invalid; they answer from the config the daemon runs with.
+#[test]
+fn status_and_device_key_answer_while_the_config_is_invalid() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    a.init(7);
+    let daemon = a.start();
+    fs::write(a.config_path(), "[device]\nname = \"a\"\nbogus = 1\n").unwrap();
+    let status = a.ok(&["status"]);
+    assert!(status.contains("device a "), "{status}");
+    let key = a.ok(&["device", "key"]);
+    assert!(key.contains("name = \"a\""), "{key}");
+    daemon.stop();
+}
+
+/// A folder restored without its `.syncroh/identity` stops; `folder rebind` shows where it
+/// points, refuses without a confirmation, and with `--yes` binds it and starts it again with
+/// its files kept.
+#[test]
+fn folder_rebind_recovers_an_identity_mismatch() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    a.init(7);
+    let daemon = a.start();
+    let docs = a.folder("docs");
+    a.ok(&["folder", "add", "docs", docs.to_str().unwrap()]);
+    fs::write(docs.join("keep.txt"), "kept").unwrap();
+    a.ok(&["sync"]);
+    daemon.stop();
+
+    // Restored from a backup that left out .syncroh/identity.
+    fs::remove_file(docs.join(".syncroh/identity")).unwrap();
+    let daemon = a.start();
+    assert!(
+        a.ok(&["status"])
+            .contains("identity does not name this folder")
+    );
+    let refused = a.fails(&["folder", "rebind", "docs"]);
+    assert!(refused.contains("pass --yes"), "{refused}");
+    assert!(!docs.join(".syncroh/identity").exists());
+
+    let out = a.ok(&["folder", "rebind", "docs", "--yes"]);
+    assert!(
+        out.contains(&format!("points at {}", docs.display())),
+        "{out}"
+    );
+    assert!(out.contains(".syncroh/identity is missing"), "{out}");
+    assert!(out.contains("counts as deleted"), "{out}");
+    wait_until("docs runs again", || {
+        a.ok(&["status"])
+            .lines()
+            .any(|line| line.starts_with("folder docs running"))
+    });
+    a.ok(&["sync"]);
+    assert_eq!(fs::read_to_string(docs.join("keep.txt")).unwrap(), "kept");
+    assert!(docs.join(".syncroh/identity").exists());
+    assert!(
+        a.fails(&["folder", "rebind", "docs", "--yes"])
+            .contains("nothing to rebind")
+    );
+    daemon.stop();
+}

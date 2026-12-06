@@ -7,7 +7,7 @@
 //! steps complete, and which contents the folder is fetching itself, so a peer asking for one
 //! hears that it is on its way rather than that this device does not hold it. Content stays
 //! marked from the fetch until a step puts it in place, which covers the time between the
-//! transfer finishing and the replace step completing.
+//! transfer finishing and the replace step completing, or until the fetch is cancelled.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -86,6 +86,15 @@ impl Locator {
                 .entry(folder.to_owned())
                 .or_default()
                 .insert(content);
+        }
+    }
+
+    /// The folder no longer fetches `content` (`Command::CancelFetch`).
+    pub(super) fn unmark_fetching(&self, folder: &str, content: &[u8; 32]) {
+        if let Ok(mut folders) = self.0.write()
+            && let Some(fetching) = folders.fetching.get_mut(folder)
+        {
+            fetching.remove(content);
         }
     }
 

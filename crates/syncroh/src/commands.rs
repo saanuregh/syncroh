@@ -133,10 +133,17 @@ fn device_key(paths: &Paths) -> Result<()> {
     let config = Config::load(&paths.config)?;
     let (backend, path) = keys::key_location(&paths.state_dir, config.device.key_file.as_deref());
     if !path.exists() {
-        bail!(
-            "no device key at {} yet; `syncroh run` creates it at first start",
-            path.display()
-        );
+        match backend {
+            KeyBackend::File => bail!(
+                "no device key at {} yet; `syncroh run` creates it at first start",
+                path.display()
+            ),
+            KeyBackend::KeyFile => bail!(
+                "no device key at {}, which device.key_file names; write one with `syncroh \
+                 device keygen` (syncroh never creates it)",
+                path.display()
+            ),
+        }
     }
     let device = DeviceKeys::from_seed(keys::read_key_file(&path)?, backend);
     print_device_entry(&DeviceKey {
@@ -207,7 +214,55 @@ pub fn folder(paths: &Paths, command: FolderCommand) -> Result<()> {
             out!("resumed folder {id}");
             Ok(())
         }
+        FolderCommand::Rebind { id, yes } => rebind(paths, &id, yes),
     }
+}
+
+/// `folder rebind`: shows where the folder points and what identity file is there, warns that
+/// its saved index stays, asks unless `yes`, then rebinds it.
+fn rebind(paths: &Paths, id: &str, yes: bool) -> Result<()> {
+    let id = id.to_owned();
+    let Reply::Binding { path, found } = request(paths, Command::FolderBinding { id: id.clone() })?
+    else {
+        bail!("the daemon sent an unexpected answer to folder rebind");
+    };
+    out!("folder {id} points at {}", path.display());
+    match &found {
+        Some(text) => {
+            out!("its .syncroh/identity names another folder or device:");
+            for line in text.lines().take(10) {
+                out!("  {line}");
+            }
+        }
+        None => out!("its .syncroh/identity is missing"),
+    }
+    out!(
+        "warning: the folder keeps its saved index. Every file it lists that is not in this \
+         directory counts as deleted, on every device that shares the folder; the delete guard \
+         holds large deletes until `syncroh folder resume`. Rebind only if this directory is \
+         the folder's own, with its files in place."
+    );
+    if !yes {
+        confirm_rebind()?;
+    }
+    expect_done(request(paths, Command::FolderRebind { id: id.clone() })?)?;
+    out!("rebound folder {id}; it starts again");
+    Ok(())
+}
+
+fn confirm_rebind() -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        bail!("not rebound: confirm in a terminal, or pass --yes");
+    }
+    eprint!("Rebind this folder to this directory? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        bail!("not rebound");
+    }
+    Ok(())
 }
 
 fn folder_line(folder: &FolderRow) -> String {

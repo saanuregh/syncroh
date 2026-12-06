@@ -1,0 +1,113 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Invariants checked while the simulation runs, after every event: vectors and progress
+//! never regress, and a paused delete guard lets no delete out.
+
+use std::collections::BTreeMap;
+
+use crate::planner_support::*;
+use crate::sim::Sim;
+
+impl Sim {
+    /// Vectors never regress, and neither does progress, except when a spec change rewinds an
+    /// author to a batch this node refused as unauthorized, to fetch it again.
+    pub(crate) fn check_monotonic(&mut self, node: usize, spec_change: bool) {
+        let state = self.nodes[node].planner.state();
+        let name = self.nodes[node].name;
+        let steps = self.steps;
+        let mut broken = Vec::new();
+        // What the node knows of a path: its index record merged with the records still
+        // pending there. First sync stores a local record concurrent with the cluster's one
+        // while that one waits in the step, so the index record alone may dip.
+        let mut known: BTreeMap<NfcPath, VersionVector> = BTreeMap::new();
+        for record in state
+            .entries
+            .iter()
+            .map(|entry| &entry.record)
+            .chain(&state.pending)
+        {
+            let merged = known
+                .get(&record.path)
+                .map_or(record.version.clone(), |version| {
+                    version.merge(&record.version)
+                });
+            known.insert(record.path.clone(), merged);
+        }
+        let seen = &mut self.nodes[node].seen_versions;
+        for (path, version) in &known {
+            if let Some(before) = seen.get(path)
+                && !before.seen_by(version)
+            {
+                broken.push(format!(
+                    "[{steps}] {name}: version of {path} went from {before:?} to {version:?}"
+                ));
+            }
+            let merged = seen
+                .get(path)
+                .map_or(version.clone(), |before| before.merge(version));
+            seen.insert(path.clone(), merged);
+        }
+        let seen_now = self.nodes[node].planner.batch_request().seen;
+        let refused = &self.nodes[node].refused;
+        let rewinds =
+            |author, epoch, next_seq| spec_change && refused.contains(&(author, epoch, next_seq));
+        let mut allowed = Vec::new();
+        for (author, epochs) in &seen_now {
+            for now in epochs {
+                if rewinds(*author, now.epoch, now.next_seq) {
+                    allowed.push((*author, now.epoch));
+                }
+            }
+        }
+        let progress = &mut self.nodes[node].seen_progress;
+        for (author, epochs) in seen_now {
+            for now in epochs {
+                let key = (author, now.epoch);
+                if let Some(&before) = progress.get(&key)
+                    && now.next_seq < before
+                    && !allowed.contains(&key)
+                {
+                    broken.push(format!(
+                        "{name}: progress for an author in epoch {} went from {before} to {}",
+                        now.epoch, now.next_seq
+                    ));
+                }
+                progress.insert(key, now.next_seq);
+            }
+        }
+        self.violations.extend(broken);
+    }
+
+    /// While the guard holds a node's deletes, the node neither trashes an entry nor sends a
+    /// delete by its own user (a tombstone whose content vector is its whole vector, unlike a
+    /// resolution's, which adds a bump).
+    pub(crate) fn check_guard_hold(&mut self, node: usize, command: &Command) {
+        let entry = &self.nodes[node];
+        if !entry.guard_hold {
+            return;
+        }
+        let me = DeviceShort::of(&entry.planner_me());
+        let broken = match command {
+            Command::MoveToTrash(plan) => Some(format!("trashed {}", plan.path)),
+            Command::SendBatch(batch) => batch
+                .records
+                .iter()
+                .find(|record| {
+                    record.deleted
+                        && record.modified_by == me
+                        && record.content_version == record.version
+                })
+                .map(|record| format!("sent a delete of {}", record.path)),
+            _ => None,
+        };
+        if let Some(broken) = broken {
+            let violation = format!(
+                "[{}] {}: {broken} while the delete guard was paused",
+                self.steps, entry.name
+            );
+            self.violations.push(violation);
+        }
+    }
+}

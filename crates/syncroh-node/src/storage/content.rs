@@ -95,6 +95,15 @@ impl FolderHandle {
         })
     }
 
+    /// Removes the verified content for `content` from `.syncroh/tmp`, once no step wants it.
+    pub fn discard_content(&self, content: &[u8; 32]) -> Result<(), StorageError> {
+        let raw = content_name(content);
+        match self.backend.remove(&raw) {
+            Ok(()) | Err(FsError::NotFound) => Ok(()),
+            Err(error) => Err(error.into_storage("remove", &display(&raw))),
+        }
+    }
+
     pub fn discard_temp(&self, temp: TempFile) -> Result<(), StorageError> {
         let raw = join(TMP_DIR, temp.name.as_bytes());
         drop(temp.file);

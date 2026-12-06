@@ -44,6 +44,27 @@ impl LocalFs {
     pub fn without_exchange() -> LocalFs {
         LocalFs { exchange: false }
     }
+
+    /// Creates the `.syncroh` marker in the existing directory `root`; an existing entry of
+    /// that name is left as it is. The root itself is never created: a missing root, as an
+    /// unmounted mount point's parent, stays [`StorageError::MarkerMissing`].
+    pub fn create_marker(root: &Path) -> Result<(), StorageError> {
+        let marker = root.join(".syncroh");
+        match std::fs::create_dir(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(StorageError::MarkerMissing {
+                    root: root.to_owned(),
+                })
+            }
+            Err(error) => Err(super::io_error(
+                "create",
+                &marker.display().to_string(),
+                error,
+            )),
+        }
+    }
 }
 
 impl Storage for LocalFs {

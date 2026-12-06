@@ -173,6 +173,22 @@ impl Engine {
                 .any(|fetch| FolderRuntime::fetch_busy(fetch, &members))
     }
 
+    /// Whether a `sync_once` caller waits on the scan of `folder` covering requests up to
+    /// `upto` to learn which files to retry.
+    pub(super) fn sync_waits_on_scan(&self, folder: &str, generation: u64, upto: u64) -> bool {
+        self.sync_waiters.iter().any(|waiter| {
+            waiter
+                .folders
+                .as_ref()
+                .and_then(|folders| folders.get(folder))
+                .is_some_and(|wait| {
+                    wait.generation == generation
+                        && matches!(wait.retry, Retry::Pending)
+                        && upto >= wait.scan
+                })
+        })
+    }
+
     /// A scan of `folder` covering requests up to `upto` finished, with these files changing
     /// while hashed.
     pub(super) fn sync_scan_finished(

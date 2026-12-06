@@ -317,3 +317,59 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
     fs::remove_dir_all(root.path().join(".syncroh")).unwrap();
     assert_eq!(next_scope(&mut scopes).await, ScanScope::Full);
 }
+
+/// One fetched content serves several replaces, each with its own mode bits, and stays in
+/// `.syncroh/tmp` until the node discards it.
+#[test]
+fn one_prepared_content_serves_several_replaces() {
+    let root = local_root();
+    let folder = open_local(LocalFs::new(), root.path());
+    let bytes = b"shared bytes";
+    prepare(&folder, bytes);
+    for (name, exec) in [("a.txt", false), ("b.sh", true), ("c.txt", false)] {
+        folder
+            .replace(&ReplacePlan {
+                record: file_record(name, bytes, T1, exec),
+                expected: DiskState::Absent,
+                old: OldFile::Trash,
+            })
+            .unwrap();
+        let mode = fs::metadata(root.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o100 != 0, exec, "{name}");
+        assert_eq!(mtime_of(&root.path().join(name)), T1);
+    }
+    let content = root
+        .path()
+        .join(".syncroh/tmp")
+        .join(format!("content-{}", hex(&hash(bytes))));
+    assert!(content.exists());
+    folder.discard_content(&hash(bytes)).unwrap();
+    assert!(!content.exists());
+}
+
+/// The parent of every directory a replace creates is synced, deepest first, before the
+/// step reports success (decision 16).
+#[test]
+fn replace_syncs_the_parents_of_created_directories() {
+    let fs = MemFs::new();
+    let root = std::path::PathBuf::from("/mem/sync");
+    fs.user_create_dir(&root, ".syncroh").unwrap();
+    let folder = fs.open_folder(&root, FolderSettings::default()).unwrap();
+    prepare(&folder, b"deep");
+    let before = fs.synced_dirs(&root).len();
+    folder
+        .replace(&ReplacePlan {
+            record: file_record("a/b/c.txt", b"deep", T1, false),
+            expected: DiskState::Absent,
+            old: OldFile::Trash,
+        })
+        .unwrap();
+    let synced: Vec<String> = fs.synced_dirs(&root)[before..]
+        .iter()
+        .map(|dir| String::from_utf8_lossy(dir).into_owned())
+        .collect();
+    assert_eq!(synced, ["a", "", "a/b"]);
+}

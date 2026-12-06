@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuardSettings {
     pub percent: u8,
@@ -23,7 +25,7 @@ impl Default for GuardSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteSource {
     Local,
     Incoming,
@@ -36,11 +38,20 @@ pub enum GuardDecision {
     Pause,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DeleteBatch {
-    at: Duration,
-    count: u64,
-    live_before: u64,
+/// Deletes counted at one time, with the folder's live file count before them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteBatch {
+    pub at: Duration,
+    pub count: u64,
+    pub live_before: u64,
+}
+
+/// What a guard must keep across a restart: its pause and the deletes in its window, so a
+/// restart neither releases held deletes nor forgets the deletes already counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardState {
+    pub paused_by: Option<DeleteSource>,
+    pub window: Vec<DeleteBatch>,
 }
 
 /// One guard per folder. Local and incoming deletes share one window, so a mix of both also
@@ -102,6 +113,22 @@ impl DeleteGuard {
             GuardDecision::Pause
         } else {
             GuardDecision::Allow
+        }
+    }
+
+    /// A guard that continues from `state`.
+    pub fn restore(settings: GuardSettings, state: GuardState) -> DeleteGuard {
+        DeleteGuard {
+            settings,
+            window: state.window,
+            paused_by: state.paused_by,
+        }
+    }
+
+    pub fn state(&self) -> GuardState {
+        GuardState {
+            paused_by: self.paused_by,
+            window: self.window.clone(),
         }
     }
 

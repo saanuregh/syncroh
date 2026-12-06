@@ -19,13 +19,9 @@ use super::{
     Config, ConfigError, DEFAULT_MTIME_TOLERANCE_S, DEFAULT_TRASH_DAYS, FolderConfig, is_managed,
 };
 
-/// Appends a `[[folder]]` table. Settings at their defaults are left out.
-pub fn add_folder(path: &Path, folder: &FolderConfig) -> Result<(), ConfigError> {
-    prepare_add_folder(path, folder)?.commit()
-}
-
-/// Checks that `folder` can be added (the config is not managed, the id and path are free and
-/// valid) and returns the edited file, written only by [`PreparedEdit::commit`].
+/// Checks that `folder` can be added as a `[[folder]]` table (the config is not managed, the
+/// id and path are free and valid) and returns the edited file, written only by
+/// [`PreparedEdit::commit`]. Settings at their defaults are left out.
 pub fn prepare_add_folder(path: &Path, folder: &FolderConfig) -> Result<PreparedEdit, ConfigError> {
     let Some(folder_path) = folder.path.to_str() else {
         return Err(ConfigError::Invalid {
@@ -74,13 +70,9 @@ pub fn remove_folder(path: &Path, id: &str) -> Result<(), ConfigError> {
     .commit()
 }
 
-/// Pins `cluster.root` in a file that pins none yet (`syncroh init`), keeping its comments.
-pub fn set_cluster_root(path: &Path, root: &Fingerprint) -> Result<(), ConfigError> {
-    prepare_cluster_root(path, root)?.commit()
-}
-
-/// Checks that `cluster.root` can be pinned (the file is not managed, pins no root, and stays
-/// valid) and returns the edited file, written only by [`PreparedEdit::commit`].
+/// Checks that `cluster.root` can be pinned in a file that pins none yet (`syncroh init`),
+/// keeping its comments: the file is not managed, pins no root, and stays valid. Returns the
+/// edited file, written only by [`PreparedEdit::commit`].
 pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedEdit, ConfigError> {
     prepare(path, |doc| {
         let cluster = doc

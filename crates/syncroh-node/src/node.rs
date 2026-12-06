@@ -9,14 +9,19 @@
 //! results, session events and calls from the [`Node`] handle, feeds them to the planners and
 //! executes the commands they return (`commands.rs`). Disk work runs on blocking threads and
 //! network work on its own tasks; both report back to the loop, which never waits on the
-//! network. It waits only on index store commits, which are short and must finish before a
-//! batch goes out (the write-ahead rule of `Command::SendBatch`).
+//! network. It waits on index store commits, which are short and must finish before a batch
+//! goes out (the write-ahead rule of `Command::SendBatch`), and on opening a folder (`open.rs`),
+//! which runs on a blocking thread but holds the loop until done: storage then finishes
+//! interrupted trash moves and removes day-old temp files, which takes as long as that
+//! folder's `.syncroh/trash` and `.syncroh/tmp` need.
 
 mod admin;
 mod commands;
 mod control;
+mod fetches;
 mod folder;
 mod locator;
+mod open;
 mod peers;
 mod run;
 mod scans;
@@ -127,6 +132,16 @@ pub enum NodeError {
     BadRootEntries(&'static str),
     #[error("refusing to apply the spec: {0}")]
     SpecRefused(String),
+    #[error("folder {0:?} is not stopped by an identity mismatch; there is nothing to rebind")]
+    NotMismatched(String),
+}
+
+/// Where a folder stopped by [`FolderState::IdentityMismatch`] points, and the
+/// `.syncroh/identity` found there (`None` when missing).
+#[derive(Clone, Debug)]
+pub struct FolderBinding {
+    pub path: PathBuf,
+    pub found: Option<Vec<u8>>,
 }
 
 /// A running node. Dropping it without [`Node::stop`] aborts the event loop without a final
@@ -139,6 +154,8 @@ pub struct Node {
     transport: Transport,
     key: Arc<SigningKey>,
     device: Fingerprint,
+    /// The device name from the config the node started with; a reload keeps it.
+    name: String,
     root: Fingerprint,
     /// Serializes cluster applies, each of which extends the stored log.
     applying: Mutex<()>,
@@ -216,6 +233,10 @@ impl Detail {
 pub enum FolderState {
     Running,
     Paused(PauseReason),
+    /// The folder has saved state, but `.syncroh/identity` in its directory is missing or
+    /// names another folder or device, as when the path points at another folder's directory
+    /// or at an unmounted disk's mount point; it stays stopped until the directory is right.
+    IdentityMismatch,
     /// The folder could not start or hit an error it cannot continue past.
     Failed(String),
 }
@@ -275,6 +296,7 @@ impl Node {
         let key = Arc::new(keys.signing_key()?);
         let device = key.public().fingerprint();
         let root = config.cluster_root;
+        let name = config.device.name.clone();
         let locator = locator::Locator::default();
         let (transport, events) = {
             let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
@@ -304,6 +326,7 @@ impl Node {
             transport,
             key,
             device,
+            name,
             root,
             applying: Mutex::new(()),
             editing: Mutex::new(()),
@@ -312,6 +335,11 @@ impl Node {
 
     pub fn device(&self) -> Fingerprint {
         self.device
+    }
+
+    /// This device's name, as the config the node started with gives it.
+    pub fn device_name(&self) -> &str {
+        &self.name
     }
 
     pub fn endpoint_id(&self) -> EndpointId {
@@ -358,17 +386,17 @@ impl Node {
             .await
     }
 
-    /// Adds a folder to `syncroh.toml` (keeping its comments), creates the folder and its
-    /// `.syncroh` marker when missing, and starts it. Refused for a managed config.
+    /// Adds a folder to `syncroh.toml` (keeping its comments), creates its directory when
+    /// missing, and starts it; starting makes the `.syncroh` marker of a folder without saved
+    /// state (`open.rs`). Refused for a managed config.
     pub async fn add_folder(&self, folder: FolderConfig) -> Result<ReloadOutcome, NodeError> {
         let _editing = self.editing.lock().await;
         let path = self.config_path.clone();
         blocking(move || -> Result<(), NodeError> {
             // Validate the whole edit before anything is created on disk.
             let edit = config::prepare_add_folder(&path, &folder)?;
-            let marker = folder.path.join(".syncroh");
-            std::fs::create_dir_all(&marker).map_err(|source| ConfigError::Write {
-                path: marker,
+            std::fs::create_dir_all(&folder.path).map_err(|source| ConfigError::Write {
+                path: folder.path.clone(),
                 source,
             })?;
             edit.commit()?;
@@ -384,6 +412,21 @@ impl Node {
         let (path, id) = (self.config_path.clone(), id.to_owned());
         blocking(move || config::remove_folder(&path, &id)).await?;
         self.reload_locked().await
+    }
+
+    /// The path and identity file of a folder stopped by an identity mismatch.
+    pub async fn folder_binding(&self, folder: &str) -> Result<FolderBinding, NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::Binding(folder, reply)).await?
+    }
+
+    /// Binds a folder stopped by an identity mismatch to the directory at its path and starts
+    /// it (`syncroh folder rebind`). Its saved state is kept, so files missing from that
+    /// directory are deletes, which the delete guard holds past its threshold. The config is
+    /// not edited, so this works for a managed config too.
+    pub async fn rebind_folder(&self, folder: &str) -> Result<(), NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::Rebind(folder, reply)).await?
     }
 
     /// Confirms the deletes a folder's delete guard holds (`syncroh folder resume`).

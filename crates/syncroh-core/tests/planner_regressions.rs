@@ -44,12 +44,13 @@ fn second_update_waits_for_the_step_in_flight() {
 
     let commands = planner.handle(at(1), batch(&world, &world.peer, 1, vec![r1]));
     assert_eq!(fetched(&commands), vec![("x.jpg".to_owned(), hash(2))]);
-    let commands = planner.handle(at(2), batch(&world, &world.peer, 2, vec![r2]));
-    assert!(commands.is_empty(), "{commands:?}");
     assert_eq!(
-        replaces(&planner.handle(at(3), Event::BlocksReady { content: hash(2) })).len(),
+        replaces(&planner.handle(at(2), Event::BlocksReady { content: hash(2) })).len(),
         1
     );
+    // The replace is in flight now, so the newer record waits for it.
+    let commands = planner.handle(at(3), batch(&world, &world.peer, 2, vec![r2]));
+    assert!(commands.is_empty(), "{commands:?}");
 
     let commands = planner.handle(
         at(4),
@@ -463,8 +464,7 @@ fn failed_signing_stores_nothing() {
         world.local.clone(),
         &world.spec(Vec::new()),
         state,
-    )
-    .unwrap();
+    );
     let commands = planner.handle(
         at(0),
         full_scan(vec![file("a.jpg", 1, 10), file("b.jpg", 2, 10)]),
@@ -572,8 +572,7 @@ fn state_roundtrip_restores_and_rescans() {
         world.local.clone(),
         &world.spec(Vec::new()),
         decoded,
-    )
-    .unwrap();
+    );
     assert_eq!(commands, vec![Command::Rescan(ScanScope::Full)]);
     assert_eq!(restored.batch_request(), planner.batch_request());
 

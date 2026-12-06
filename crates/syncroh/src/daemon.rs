@@ -111,7 +111,7 @@ async fn daemon(paths: &Paths) -> Result<()> {
             }
         }
     };
-    serve(&listener, node.clone(), paths.config.clone(), signals).await;
+    serve(&listener, node.clone(), signals).await;
 
     info!("stopping");
     notify(&[sd_notify::NotifyState::Stopping]);

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::publish::Change;
 use super::receive::publishes;
+use super::unmerged::awaits_holding;
 use super::{
     Command, DiskState, Held, MetadataPlan, Op, Phase, Planner, ScanResult, ScanScope, ScannedFile,
     StatusEvent, Step,
@@ -42,6 +43,7 @@ impl Planner {
                 path: path.clone(),
             }));
         }
+        let cancelled = self.drop_fetches_overtaken(&scan);
         let parked = self.check_failed(&scan, out);
         let mut plan = ScanPlan::default();
         let mut seen = BTreeSet::new();
@@ -114,6 +116,17 @@ impl Planner {
                 MissingAction::Tombstone | MissingAction::Leave => {}
             }
         }
+        if resync {
+            // Decision 62 keeps applying where this first scan could not look, until a scan
+            // there sees the path.
+            let unseen: Vec<NfcPath> = self
+                .index
+                .iter()
+                .filter(|(path, entry)| entry.local == LocalState::NeedsScan && !scan.covers(path))
+                .map(|(path, _)| path.clone())
+                .collect();
+            self.resync_paths.extend(unseen);
+        }
         self.resync_paths
             .retain(|path| seen.contains(path) || !scan.covers(path));
         // A refused version of a path the cluster no longer has is simply gone.
@@ -137,13 +150,16 @@ impl Planner {
         self.commit_local(plan.changes, out);
         self.run_steps(now, pulls, None, out);
         self.run_steps(now, plan.resync_steps, Some(DeleteSource::Incoming), out);
-        self.merge_remote(now, plan.cluster_records, true, out);
+        self.merge_remote(now, plan.cluster_records, out);
         if scan.scope == ScanScope::Full {
             self.settle_tree_conflicts(now, out);
+            self.resume_copy_waits(out);
         }
-        if !self.resyncing() {
-            self.known_contents.clear();
-        }
+        self.cancel_unwanted(cancelled, out);
+        let pulling = self.pulling_after_reset();
+        let resync_paths = &self.resync_paths;
+        self.known_records
+            .retain(|path, _| pulling || resync_paths.contains(path));
     }
 
     /// A path that is present here, or new.
@@ -200,14 +216,13 @@ impl Planner {
         };
         let record = entry.record;
         let scanned = DiskState::of_scan(&file);
-        // A local version the cluster already had goes to trash when the cluster's record
-        // takes the path; any other is a version nobody saw, kept as a conflict copy.
+        // A local version the cluster had and a user replaced goes to trash when the
+        // cluster's record takes the path; any other, such as a version nobody saw or a
+        // conflict's loser whose copy may not exist yet, is kept as a conflict copy.
         let known = resync
-            && file.content.is_some_and(|content| {
-                self.known_contents
-                    .get(&file.path)
-                    .is_some_and(|known| known.contains(&content))
-            });
+            && file
+                .content
+                .is_some_and(|content| self.replaced_version(&file.path, content));
         let local = self.scanned_record(&file, VersionVector::new());
         let keep_old_as = (!known).then(|| conflict_copy_name(&local));
         if record.deleted && resync {
@@ -252,7 +267,14 @@ impl Planner {
             let Some(current) = self.synced_record(path) else {
                 return;
             };
-            if let Some(record) = self.resolve(current, &remote).record(remote)
+            let resolution = self.resolve(current, &remote);
+            if matches!(resolution, Resolution::Conflict { .. })
+                && self.index.get(path).is_some_and(awaits_holding)
+            {
+                self.hold_unmerged(remote);
+                continue;
+            }
+            if let Some(record) = resolution.record(remote)
                 && let Some(entry) = self.index.get_mut(path)
             {
                 entry.record = record;
@@ -290,6 +312,7 @@ impl Planner {
             commit: Some(entry),
             source,
             fetch: None,
+            writes: None,
             resolution,
         };
         self.ops.insert(file.path.clone(), op);

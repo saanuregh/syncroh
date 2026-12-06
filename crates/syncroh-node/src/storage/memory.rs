@@ -58,6 +58,8 @@ struct Tree {
     next_ino: u64,
     /// The last ctime handed out; ctimes are unique and increasing.
     clock: i64,
+    /// Every directory synced, in order.
+    synced: Vec<Vec<u8>>,
 }
 
 fn now_ns() -> i64 {
@@ -86,6 +88,7 @@ impl Tree {
             nodes: BTreeMap::new(),
             next_ino: 1,
             clock: 0,
+            synced: Vec::new(),
         };
         tree.insert(Vec::new(), Data::Dir, now_ns());
         tree
@@ -352,6 +355,11 @@ impl MemFs {
             _ => None,
         }
     }
+
+    /// Every directory a step synced in this folder, oldest first.
+    pub fn synced_dirs(&self, root: &Path) -> Vec<Vec<u8>> {
+        lock(&self.tree(root)).synced.clone()
+    }
 }
 
 impl Storage for MemFs {
@@ -506,7 +514,10 @@ impl Backend for MemBackend {
     }
 
     fn sync_dir(&self, dir: &[u8]) -> Result<(), FsError> {
-        self.tree().get(dir).map(|_| ())
+        let mut tree = self.tree();
+        tree.get(dir)?;
+        tree.synced.push(dir.to_vec());
+        Ok(())
     }
 }
 

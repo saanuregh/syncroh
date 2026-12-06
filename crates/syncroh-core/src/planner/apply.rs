@@ -35,6 +35,8 @@ pub(super) struct Op {
     pub(super) source: Option<FileRecord>,
     /// The replace to issue once the blocks arrive.
     pub(super) fetch: Option<ReplacePlan>,
+    /// The fetched content the step writes from `.syncroh/tmp`, until it completes.
+    pub(super) writes: Option<[u8; 32]>,
     /// The committed record is a merge of concurrent records, published once stored.
     pub(super) resolution: bool,
 }
@@ -389,15 +391,8 @@ impl Planner {
         let believed = self.on_disk_record(&path).cloned();
         // The remote record wins over a delete the guard is holding.
         self.release_local_delete(&path);
-        if let Some(copy) = step.remote_copy
-            && !self.ops.contains_key(&copy.path)
-        {
-            let plan = ReplacePlan {
-                record: copy,
-                expected: DiskState::Absent,
-                old: OldFile::Trash,
-            };
-            self.fetch_or_replace(plan, None, None, false, out);
+        if let Some(copy) = step.remote_copy {
+            self.start_remote_copy(&path, copy, out);
         }
         let disk_name = self
             .index
@@ -416,6 +411,7 @@ impl Planner {
                 commit: Some(entry),
                 source: Some(step.source.clone()),
                 fetch: None,
+                writes: None,
                 resolution,
             };
             planner.ops.insert(path.clone(), op);
@@ -464,15 +460,16 @@ impl Planner {
         }
     }
 
-    /// Stores a completed step's record, queueing it for publication if it is a resolution.
+    /// Stores a completed step's record, queueing it for publication if it is a resolution:
+    /// now, or once its remote loser's copy is here.
     pub(super) fn commit_step(&mut self, entry: IndexEntry, resolution: bool) {
         if resolution {
-            self.resolutions.push(entry.clone());
+            self.queue_resolution(entry.clone());
         }
         self.commit(entry);
     }
 
-    fn fetch_or_replace(
+    pub(super) fn fetch_or_replace(
         &mut self,
         plan: ReplacePlan,
         commit: Option<IndexEntry>,
@@ -486,6 +483,7 @@ impl Planner {
             commit,
             source,
             fetch: None,
+            writes: None,
             resolution,
         };
         if plan.record.kind != Kind::File {
@@ -503,19 +501,7 @@ impl Planner {
             size: plan.record.size,
         }));
         op.fetch = Some(plan);
+        op.writes = Some(content);
         self.ops.insert(path, op);
-    }
-
-    pub(super) fn on_blocks_ready(&mut self, content: [u8; 32], out: &mut Vec<Command>) {
-        for op in self.ops.values_mut() {
-            if op
-                .fetch
-                .as_ref()
-                .is_some_and(|plan| plan.record.content == Some(content))
-                && let Some(plan) = op.fetch.take()
-            {
-                out.push(Command::Replace(plan));
-            }
-        }
     }
 }

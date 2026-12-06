@@ -18,6 +18,7 @@ pub use syncroh_node::config::{ConfigError, FolderConfig};
 pub use syncroh_node::keys::{self, DeviceKeys, KeyBackend, KeyError};
 pub use syncroh_node::node::{FolderState, Node, NodeError, NodeOptions, ReloadOutcome};
 use syncroh_node::protocol::ALPN;
+pub use syncroh_node::scan::WatchSettings;
 pub use syncroh_node::store::Store;
 pub use syncroh_node::syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
 pub use syncroh_node::syncroh_core::log::{Entry, EntryBody, Log, LogHash};
@@ -120,8 +121,14 @@ impl Device {
 
     /// Starts the node with whatever its store holds, possibly no log at all.
     pub async fn launch(&self) -> Result<Node, NodeError> {
+        self.launch_watching(WatchSettings::default()).await
+    }
+
+    /// [`Device::launch`] with these watcher settings.
+    pub async fn launch_watching(&self, watch: WatchSettings) -> Result<Node, NodeError> {
         let lookup = self.lookup.clone();
         let mut options = NodeOptions::new(self.config_path(), self.state_dir());
+        options.watch = watch;
         options.bind = Some(Box::new(move |secret| {
             Box::pin(async move {
                 Endpoint::builder(Empty)

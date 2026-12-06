@@ -177,6 +177,11 @@ impl Intake {
         result
     }
 
+    /// Whether this answer brought any entries.
+    pub(crate) fn brought_entries(&self) -> bool {
+        self.entries > 0
+    }
+
     /// Counts one frame against the exchange limits and decodes it; nothing is verified yet.
     pub(crate) fn admit(&mut self, raw: &[Vec<u8>]) -> Result<Vec<Entry>, SessionError> {
         self.entries += raw.len();

@@ -105,7 +105,10 @@ pub enum PolicyError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
-    /// The spec is refused until the file is fixed.
+    /// `syncroh cluster apply` refuses to sign a spec with this file. The membership log
+    /// itself does not check Cedar, since a Cedar upgrade could reject an existing entry; a
+    /// device given such a spec loads no policy and denies everything (`PolicyUnavailable`)
+    /// until a fixed spec arrives.
     Error,
     /// The file is accepted, but something in it is likely a mistake.
     Warning,

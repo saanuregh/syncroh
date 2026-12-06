@@ -183,21 +183,14 @@ impl Session {
     }
 
     /// Fetches content into the `.syncroh/tmp` of the folder registered as `folder_id`
-    /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified. Emits
-    /// [`SessionEvent::BlocksReady`] on success.
+    /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified. On
+    /// success the content is verified and complete there.
     pub async fn request_blocks(
         &self,
         folder_id: &str,
         request: &BlockRequest,
     ) -> Result<Fetched, TransferError> {
-        let fetched = transfer::fetch(&self.shared, &self.link.conn, folder_id, request).await?;
-        self.shared
-            .emit(SessionEvent::BlocksReady {
-                folder: folder_id.to_owned(),
-                content: request.content,
-            })
-            .await;
-        Ok(fetched)
+        transfer::fetch(&self.shared, &self.link.conn, folder_id, request).await
     }
 
     pub fn close(&self) {
@@ -255,6 +248,9 @@ async fn setup(
 ) -> Result<Session, SessionError> {
     super::require_device_kx_group(conn)?;
     if !shared.enrolled() {
+        let Ok(_setup) = shared.enrollments.try_acquire() else {
+            return Err(SessionError::Busy);
+        };
         return match role {
             Role::Acceptor => super::enroll::accept(shared, conn).await,
             Role::Dialer => super::enroll::dial(shared, conn).await,
@@ -381,6 +377,12 @@ pub(super) async fn go_live(
 ) -> Result<Session, SessionError> {
     link.flush().await?;
     shared.register(&link)?;
+    // Log changes during setup (from this exchange or another session) pushed heads only to
+    // registered sessions, so this one hears the current heads now. A failed push closes the
+    // connection, which the read loop sees.
+    let _ = link.push(Message::LogHeads {
+        heads: shared.trust().heads.clone(),
+    });
     let peer = link.peer;
     shared.emit(SessionEvent::PeerConnected { peer }).await;
     tokio::spawn(super::live::read_loop(shared.clone(), link.clone(), recv));

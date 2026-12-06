@@ -19,7 +19,9 @@ use syncroh_node::syncroh_core::spec::{
 };
 use syncroh_node::text::hex;
 
-/// The spec directory's `cluster.toml` and `*.cedar` files; anything else is skipped.
+/// The spec directory's `cluster.toml` and `*.cedar` files; anything else is skipped. A spec
+/// file that is a symlink or not a regular file is refused, never skipped, so a policy file
+/// cannot drop out of the spec unnoticed.
 pub fn read(dir: &Path) -> Result<SpecFiles> {
     let mut files = Vec::new();
     let entries = fs::read_dir(dir)
@@ -32,8 +34,17 @@ pub fn read(dir: &Path) -> Result<SpecFiles> {
         if name != CLUSTER_FILE && !name.ends_with(POLICY_SUFFIX) {
             continue;
         }
-        if !entry.file_type()?.is_file() {
-            continue;
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        if kind.is_symlink() {
+            bail!(
+                "{} is a symlink; spec files must be regular files in the spec directory",
+                entry.path().display()
+            );
+        }
+        if !kind.is_file() {
+            bail!("{} is not a regular file", entry.path().display());
         }
         let contents = fs::read_to_string(entry.path())
             .with_context(|| format!("reading {}", entry.path().display()))?;

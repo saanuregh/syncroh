@@ -12,9 +12,11 @@ use crate::paths::{InvalidReason, NfcPath, unrepresentable};
 
 impl Planner {
     /// Drops steps that would create a name this device cannot hold (decision 18), counting
-    /// the names on disk and those steps in flight are creating. A conflict copy name that
-    /// cannot exist falls back to the trash for a local loser and is skipped for a remote one,
-    /// whose content stays on its device.
+    /// the names on disk (this device's refused local files and the paths steps expect to find
+    /// among them) and those steps in flight are creating that can exist next to them. A conflict copy name that cannot exist falls back to the trash for
+    /// a local loser; for a remote one it is skipped, and this device publishes no resolution,
+    /// so the content stays on its device. A dropped merge keeps this device's own record and
+    /// holds the incoming one unmerged (decision 68).
     pub(super) fn check_names(&mut self, steps: Vec<Step>, out: &mut Vec<Command>) -> Vec<Step> {
         if self.config.target == Target::default() {
             return steps;
@@ -33,13 +35,41 @@ impl Planner {
         if candidates.is_empty() {
             return steps;
         }
-        let existing: Vec<NfcPath> = self
+        let refused = self
+            .unsent
+            .iter()
+            .filter(|(_, record)| !record.deleted)
+            .map(|(path, _)| path);
+        // A step that expects something on disk shows a name there even when the index does
+        // not, as for a resync step whose record the cluster deleted.
+        let under_steps = steps
+            .iter()
+            .filter(|step| self.step_disk(step) != DiskState::Absent)
+            .map(|step| &step.target.path);
+        let mut existing: Vec<NfcPath> = self
             .index
             .keys()
             .filter(|path| self.on_disk(path))
-            .chain(self.ops.keys())
+            .chain(refused)
+            .chain(under_steps)
             .cloned()
             .collect();
+        existing.sort();
+        existing.dedup();
+        // A step in flight creating a name that cannot exist next to the disk, as when the user
+        // made a differently spelled parent meanwhile, will fail; it holds no name.
+        let landing: Vec<NfcPath> = self
+            .ops
+            .keys()
+            .filter(|path| !existing.contains(path))
+            .filter(|path| {
+                let mut names = existing.clone();
+                names.push((*path).clone());
+                !unrepresentable(&names, self.config.target).contains_key(*path)
+            })
+            .cloned()
+            .collect();
+        existing.extend(landing);
         let invalid = self.invalid_names(existing, candidates);
         let report = |path: &NfcPath, out: &mut Vec<Command>| {
             invalid.get(path).map(|&reason| {
@@ -52,6 +82,7 @@ impl Planner {
         };
         let mut kept = Vec::new();
         for mut step in steps {
+            let publishes_merge = step.resolution;
             if step
                 .keep_old_as
                 .as_ref()
@@ -64,12 +95,26 @@ impl Planner {
                 .as_ref()
                 .is_some_and(|copy| report(&copy.path, out).is_some())
             {
+                // This device cannot keep the loser, so it does not settle the conflict for
+                // everyone: the losing device replaces its file when it takes a resolution.
+                // Devices that can hold the copy publish one; this one keeps the merged
+                // record unsigned until theirs arrives.
                 step.remote_copy = None;
+                step.resolution = false;
             }
             if creates_target(self, &step)
                 && let Some(reason) = report(&step.target.path, out)
             {
-                self.store(step.target, LocalState::Invalid(reason), None);
+                // A merge this device cannot create would leave a winner only it knows and
+                // fold the other side into its vectors (decision 68): it keeps its own record
+                // and holds the incoming one until a record superseding it arrives.
+                match self.index.get(&step.target.path).cloned() {
+                    Some(own) if publishes_merge => {
+                        self.store(own.record, LocalState::Invalid(reason), own.disk_name);
+                        self.hold_unmerged(step.source);
+                    }
+                    _ => self.store(step.target, LocalState::Invalid(reason), None),
+                }
                 continue;
             }
             kept.push(step);

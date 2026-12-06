@@ -170,14 +170,7 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), ServeError> {
 }
 
 /// Answers API requests until `shutdown` completes, then drops every open connection.
-/// `config_path` is the node's `syncroh.toml`, read for this device's name.
-pub async fn serve(
-    listener: &ApiListener,
-    node: Arc<Node>,
-    config_path: PathBuf,
-    shutdown: impl Future<Output = ()>,
-) {
-    let config_path = Arc::new(config_path);
+pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Future<Output = ()>) {
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -185,9 +178,9 @@ pub async fn serve(
             () = &mut shutdown => break,
             accepted = listener.listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    let (node, config_path) = (node.clone(), config_path.clone());
+                    let node = node.clone();
                     connections.spawn(async move {
-                        if let Err(error) = connection(stream, &node, &config_path).await {
+                        if let Err(error) = connection(stream, &node).await {
                             debug!(%error, "API connection ended");
                         }
                     });
@@ -200,7 +193,7 @@ pub async fn serve(
     connections.shutdown().await;
 }
 
-async fn connection(mut stream: UnixStream, node: &Node, config_path: &Path) -> io::Result<()> {
+async fn connection(mut stream: UnixStream, node: &Node) -> io::Result<()> {
     let uid = stream.peer_cred()?.uid();
     let own = effective_uid();
     if uid != own {
@@ -220,7 +213,7 @@ async fn connection(mut stream: UnixStream, node: &Node, config_path: &Path) -> 
             }
         };
         let response = if request.api == API_VERSION {
-            handlers::handle(node, config_path, request.command).await
+            handlers::handle(node, request.command).await
         } else {
             Err(ApiError::new(format!(
                 "this daemon speaks API version {API_VERSION}, not {}; use a matching syncroh",

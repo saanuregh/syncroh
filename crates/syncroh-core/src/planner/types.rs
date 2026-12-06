@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::Fingerprint;
-use crate::guard::DeleteSource;
+use crate::guard::{DeleteSource, GuardState};
 use crate::index::{FileRecord, IndexEntry, Kind, SignedBatch};
 use crate::paths::{InvalidReason, NfcPath};
 use crate::spec::EffectiveSpec;
@@ -365,8 +365,20 @@ pub enum StatusEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Answered by [`Event::BlocksReady`].
+    /// Answered by [`Event::BlocksReady`], or by [`Event::ApplyFailed`] for the request's
+    /// path once every member answered that it does not hold the content. While a member
+    /// that may hold it is unreachable, the driver keeps waiting instead of failing: a
+    /// resolution waits for its conflict copy until then.
     RequestBlocks(BlockRequest),
+    /// No step wants this content any more, as when a newer record replaced the one whose
+    /// fetch had not finished: stop fetching it and drop what was fetched of it. Unanswered.
+    /// The driver must not deliver an [`Event::BlocksReady`] for this content unless it
+    /// answers a [`Command::RequestBlocks`] issued after this command: a stale one would let
+    /// a step for the same content, requested again, replace from a temp file that was
+    /// dropped or is only partly fetched again.
+    CancelFetch {
+        content: [u8; 32],
+    },
     /// Answered by [`Event::Applied`] or [`Event::ApplyFailed`], as are the next two.
     Replace(ReplacePlan),
     MoveToTrash(TrashPlan),
@@ -416,8 +428,7 @@ pub struct PlannerState {
     pub unsent: Vec<FileRecord>,
     /// Remote records accepted but not yet merged into the index.
     pub pending: Vec<FileRecord>,
-    /// An index reset was still pulling or rescanning, or had paths left that no scan could
-    /// hash yet.
+    /// An index reset was still pulling, or waiting for the full scan after the pull.
     pub resyncing: bool,
     /// The most recent records this device signed in this epoch, to tell its own batches from
     /// a clone's after a restart.
@@ -426,10 +437,51 @@ pub struct PlannerState {
     pub cloned_identity: bool,
     /// Authors whose identity two devices use, refused until the spec changes.
     pub cloned_authors: Vec<ClonedAuthor>,
+    /// The delete guard's pause and window (decisions 41 and 55). A restored planner that was
+    /// paused reports [`PauseReason::DeleteGuard`] again and holds every delete until
+    /// [`Event::GuardConfirmed`].
+    pub guard: GuardState,
+    /// Files gone from disk whose deletes the guard holds; held remote deletes are in
+    /// `pending`.
+    pub held_local_deletes: Vec<NfcPath>,
+    /// Paths that keep the resync rules (decision 62) after an index reset, because no scan
+    /// has hashed or seen them since: files being written and paths below an unknown subtree.
+    pub resync_paths: Vec<NfcPath>,
+    /// Batches refused because their author could not write a path, fetched again when a new
+    /// spec lets it.
+    pub refused_batches: Vec<RefusedBatch>,
+    /// Remote losers' conflict copies not here yet, with the resolutions waiting for them. A
+    /// restored planner fetches each again after its first full scan, unless the scan found
+    /// the copy, so a restart never leaves a resolution unpublished.
+    pub copy_waits: Vec<WaitingCopy>,
+}
+
+/// A remote loser's conflict copy this device still has to fetch before it publishes the
+/// resolution of the conflict at `main` (decision 64).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingCopy {
+    /// The loser's record under its conflict copy name.
+    pub copy: FileRecord,
+    pub main: NfcPath,
+    /// The resolution, once its step committed.
+    pub resolution: Option<IndexEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClonedAuthor {
     #[serde(with = "crate::wire::fingerprint")]
     pub author: Fingerprint,
+}
+
+/// A batch refused as [`RejectReason::Unauthorized`], by the first path its author could not
+/// write. Progress moved past it, so the author's later batches still count; a spec that
+/// allows `path` rewinds the author's progress to `first_seq` and fetches it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedBatch {
+    #[serde(with = "crate::wire::fingerprint")]
+    pub author: Fingerprint,
+    pub epoch: u64,
+    pub first_seq: u64,
+    pub path: NfcPath,
+    pub deleted: bool,
 }

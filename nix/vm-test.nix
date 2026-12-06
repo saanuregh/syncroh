@@ -116,8 +116,16 @@ pkgs.testers.runNixOSTest {
               assert machine.succeed("stat -c '%a %U' /var/lib/syncroh").strip() == "700 syncroh"
               assert machine.succeed("stat -c '%a %U' /run/syncroh/api.sock").strip() == "600 syncroh"
           for machine in (node1, node2):
-              assert machine.succeed("stat -c '%a %U' /srv/shared/.syncroh").strip() == "700 syncroh"
+              assert machine.succeed("stat -c '%a %U' /srv/shared").strip() == "750 syncroh"
+              # Unenrolled, no folder runs yet, and only the daemon makes markers.
+              machine.succeed("test ! -e /srv/shared/.syncroh")
+              assert "/srv/shared" in machine.succeed("systemctl show -P RequiresMountsFor syncroh")
           print(node1.succeed("systemd-analyze security syncroh.service | tail -1"))
+
+      with subtest("tmpfiles keeps an existing folder's owner and mode"):
+          node1.succeed("chmod 770 /srv/shared", "systemd-tmpfiles --create")
+          assert node1.succeed("stat -c '%a %U' /srv/shared").strip() == "770 syncroh"
+          node1.succeed("chmod 750 /srv/shared")
 
       with subtest("config is managed and the CLI needs the service user"):
           node1.succeed("test ! -w /etc/syncroh/syncroh.toml")
@@ -167,6 +175,9 @@ pkgs.testers.runNixOSTest {
           # outbound packets open its own stateful firewall; no port is open.
           write(node1, "from-node1.txt", "hello from node1")
           expect_file(node2, "from-node1.txt", "hello from node1")
+          for machine in (node1, node2):
+              assert machine.succeed("stat -c '%a %U' /srv/shared/.syncroh").strip() == "700 syncroh"
+              machine.succeed("test -s /srv/shared/.syncroh/identity")
 
       with subtest("after a restart both sides dial and punch through on their own"):
           for machine in (node1, node2):
@@ -178,6 +189,30 @@ pkgs.testers.runNixOSTest {
           write(node1, "again.txt", "and back")
           expect_file(node2, "again.txt", "and back")
           print(cli(node2, "status"))
+
+      with subtest("a folder with saved state refuses a directory it is not bound to"):
+          # An empty directory with a bare marker, as an unmounted disk's mount point could
+          # have: restoring the saved index there would delete every file on node1.
+          node2.succeed(
+              "systemctl stop syncroh",
+              "mv /srv/shared /srv/shared.real",
+              "install -d -m 750 -o syncroh -g syncroh /srv/shared /srv/shared/.syncroh",
+              "systemctl start syncroh",
+          )
+          node2.wait_for_unit("syncroh.service", timeout=120)
+          node2.wait_until_succeeds("syncroh status | grep -q 'identity does not name this folder'", timeout=60)
+          node1.sleep(5)
+          for name in ("from-node1.txt", "from-node2.txt", "again.txt"):
+              node1.succeed(f"test -s /srv/shared/{name}")
+          node2.succeed(
+              "systemctl stop syncroh",
+              "rm -r /srv/shared",
+              "mv /srv/shared.real /srv/shared",
+              "systemctl start syncroh",
+          )
+          node2.wait_for_unit("syncroh.service", timeout=120)
+          write(node1, "bound.txt", "bound again")
+          expect_file(node2, "bound.txt", "bound again")
 
       with subtest("closed firewall drops UDP to mDNS and the sync port"):
           # Both daemons stop and node1 forgets the session's conntrack state, so only new,

@@ -35,6 +35,11 @@ fn crash_state(k: u64) -> PlannerState {
         issued: vec![record("i", k, k)],
         cloned_identity: false,
         cloned_authors: Vec::new(),
+        guard: Default::default(),
+        held_local_deletes: Vec::new(),
+        resync_paths: Vec::new(),
+        refused_batches: Vec::new(),
+        copy_waits: Vec::new(),
     }
 }
 

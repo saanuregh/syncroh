@@ -83,8 +83,13 @@ let
       path = mkOption {
         type = types.path;
         description = ''
-          Absolute path of the folder on this device. The directory and its `.syncroh` marker are
-          created owned by the service user.
+          Absolute path of the folder on this device. A missing directory is created owned by
+          the service user with mode 0750; an existing one keeps its owner and mode, and the
+          service user must be able to read and write it. The daemon starts only once every
+          folder's file system is mounted, and makes the `.syncroh` marker itself the first
+          time the folder runs. A folder that synced before stops when the directory's
+          `.syncroh/identity` is missing or names another folder, as after a restore without
+          it; `sudo syncroh folder rebind <id>` binds it again once the files are in place.
         '';
       };
       ignore = mkOption {
@@ -104,7 +109,7 @@ let
       };
       deleteGuard = {
         percent = mkOption {
-          type = types.nullOr (types.ints.between 0 100);
+          type = types.nullOr (types.ints.between 1 100);
           default = null;
           description = "Pause when a scan deletes this share of the folder's files; null keeps the default.";
         };
@@ -260,23 +265,19 @@ in
     };
     users.groups = lib.mkIf (cfg.group == "syncroh") { syncroh = { }; };
 
+    # The ":" prefixes apply owner and mode only when the directory is created, so an
+    # existing folder keeps its own. No marker here: the daemon makes it only for a folder
+    # with no saved state, so a bare mount point never looks like a folder whose files all
+    # went away.
     systemd.tmpfiles.settings."10-syncroh" = lib.listToAttrs (
-      lib.concatMap (path: [
-        {
-          name = path;
-          value.d = {
-            inherit (cfg) user group;
-            mode = "0750";
-          };
-        }
-        {
-          name = "${path}/.syncroh";
-          value.d = {
-            inherit (cfg) user group;
-            mode = "0700";
-          };
-        }
-      ]) folderPaths
+      map (path: {
+        name = path;
+        value.d = {
+          user = ":${cfg.user}";
+          group = ":${cfg.group}";
+          mode = ":0750";
+        };
+      }) folderPaths
     );
 
     networking.firewall = lib.mkIf cfg.openFirewall {
@@ -291,9 +292,17 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      # The daemon re-reads syncroh.toml on change and SIGHUP; network settings need a restart.
+      unitConfig.RequiresMountsFor = lib.mkIf (folderPaths != [ ]) folderPaths;
+      # The daemon re-reads syncroh.toml on change and SIGHUP; the cluster root, the key file
+      # and network settings take effect only after a restart.
       reloadTriggers = [ configFile ];
-      restartTriggers = [ (builtins.toJSON networkSettings) ];
+      restartTriggers = [
+        (builtins.toJSON {
+          inherit (settings) cluster;
+          network = settings.network or { };
+          key_file = settings.device.key_file or null;
+        })
+      ];
       serviceConfig = {
         Type = "notify";
         NotifyAccess = "main";

@@ -52,13 +52,14 @@ syncroh run &
 syncroh device key          # prints a [[device]] block
 ```
 
-Back on the first machine, add that block and share the folder:
+Back on the first machine, add that block, then share the folder:
 
 ```sh
 syncroh cluster export spec/       # writes cluster.toml
-$EDITOR spec/cluster.toml          # paste the [[device]] block; add "nas" to the folder
+$EDITOR spec/cluster.toml          # paste the [[device]] block
 syncroh cluster diff spec/
 syncroh cluster apply spec/
+syncroh folder share photos nas    # adds a [[folder]] table for photos and applies it
 ```
 
 The second machine enrolls itself when the first one connects; no secret moves. Add the folder
@@ -98,7 +99,15 @@ What the module does:
 - Generates a read-only `/etc/syncroh/syncroh.toml`. The daemon treats it as managed, so
   `folder add` and other edits refuse; change the Nix config instead.
 - Runs a hardened `Type=notify` unit as its own `syncroh` user, with 0700 state and runtime
-  directories, and creates each folder with its `.syncroh` marker.
+  directories. The unit waits for every folder's file system to be mounted.
+- Creates a missing folder directory owned by `syncroh` with mode 0750. An existing directory
+  keeps its owner and mode, so make sure `syncroh` can read and write it. The daemon makes the
+  `.syncroh` marker itself when the folder first runs; a folder that already synced never runs
+  in a directory it was not bound to, such as a bare mount point. If you restore or move the
+  folder's files without `.syncroh/identity`, `status` shows the folder stopped; once the files
+  are in place, `sudo syncroh folder rebind <id>` binds it again. The folder keeps its saved
+  index, so any file missing from the directory then counts as deleted on every device, held
+  by the delete guard when there are many.
 - Installs a `syncroh` wrapper that runs CLI commands as the service user, so `sudo syncroh
   status` works.
 - Hands `keyFile` over with `LoadCredential` (`keyFileViaCredential = true`, the default), so the
@@ -117,20 +126,33 @@ syncroh device keygen syncroh-key --name nas   # also prints the [[device]] bloc
 
 ### Creating the cluster on a NixOS host
 
-`init` runs once, with the service stopped:
+The module needs `clusterRoot` before the service can run, so the root comes first:
 
-```sh
-sudo systemctl stop syncroh
-sudo syncroh init
-sudo systemctl start syncroh
-```
+1. Get recovery words and their root fingerprint with a throwaway config and state directory,
+   on any machine. Plain `init` generates new words and shows them once; with words you
+   already have, add `--words-file <file>`:
+
+   ```sh
+   syncroh --config /tmp/scratch/syncroh.toml --state-dir /tmp/scratch/state init --name scratch
+   ```
+
+   Write the words down, note the printed `root sha384:…`, and delete `/tmp/scratch`.
+2. Set `services.syncroh.clusterRoot` to that fingerprint and deploy the host.
+3. Put the words in a file owned by `syncroh` with mode 0600, in a directory `syncroh` can
+   read (the wrapper runs `init` as `syncroh`), then run `init` once with the service stopped:
+
+   ```sh
+   sudo install -m 600 -o syncroh -g syncroh /dev/null /run/syncroh-words
+   sudoedit /run/syncroh-words        # the 24 words
+   sudo systemctl stop syncroh
+   sudo syncroh init --words-file /run/syncroh-words
+   sudo rm /run/syncroh-words
+   sudo systemctl start syncroh
+   ```
 
 With `keyFileViaCredential = true` the credential exists only while the service runs. On the
 host where you run `init`, either set `keyFileViaCredential = false` (the key file must then be
 owned by `syncroh` with mode 0600) or leave `keyFile` unset.
-
-For automation, `init --words-file <file>` reads existing words from an owner-only file instead
-of generating them.
 
 ### Adding a host
 
@@ -145,7 +167,9 @@ of generating them.
 
 2. Print its entry: `sudo syncroh device key`.
 3. On an admin: `syncroh cluster export spec/`, add the entry and share folders, then
-   `syncroh cluster diff spec/` and `syncroh cluster apply spec/`.
+   `syncroh cluster diff spec/` and `syncroh cluster apply spec/`. On a NixOS admin the
+   wrapper runs these as `syncroh`, so `spec/` must be readable and writable by `syncroh`
+   (for example `sudo install -d -m 700 -o syncroh -g syncroh /var/tmp/spec`).
 
 `syncroh config check spec/` validates a spec directory offline, for example in CI.
 

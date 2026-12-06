@@ -121,6 +121,14 @@ pub enum FolderCommand {
     },
     /// Confirm the deletes a folder's delete guard holds
     Resume { id: String },
+    /// Bind a folder stopped by an identity mismatch to the directory at its path, keeping its
+    /// saved index: files missing there are deleted on every device, under the delete guard
+    Rebind {
+        id: String,
+        /// Rebind without asking (automation)
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// The cluster spec and membership log

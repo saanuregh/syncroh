@@ -24,9 +24,10 @@ async fn stale_state_reset_keeps_clone_stop() {
     let a = Device::new("a", 71);
     let cluster = Cluster::new(&[&a], &[("photos", &[&a])]);
     a.write_config(&cluster.root_fp(), &["photos"]);
+    // The first run binds the folder's directory to it; only a bound folder restores a state.
+    a.start(&cluster).await.unwrap().stop().await.unwrap();
     {
         let store = Store::open(a.state_dir().join("index.redb")).unwrap();
-        store.put_log_entries(&cluster.entries()).unwrap();
         let stale = PlannerState {
             epoch: store.epoch().unwrap() - 1,
             next_seq: 7,
@@ -38,6 +39,11 @@ async fn stale_state_reset_keeps_clone_stop() {
             issued: Vec::new(),
             cloned_identity: true,
             cloned_authors: Vec::new(),
+            guard: Default::default(),
+            held_local_deletes: Vec::new(),
+            resync_paths: Vec::new(),
+            refused_batches: Vec::new(),
+            copy_waits: Vec::new(),
         };
         store.save_folder_state("photos", &stale).unwrap();
     }

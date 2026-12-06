@@ -13,10 +13,14 @@
 //!
 //! - `.syncroh/` itself is the folder marker; without it every operation fails with
 //!   [`StorageError::MarkerMissing`].
+//! - `identity`: the folder id and index store id the marker belongs to (`identity.rs`).
 //! - `tmp/part-*`: temp files being written ([`FolderHandle::create_temp`]). Entries in
-//!   `tmp` unchanged for a day are removed when the folder opens ([`FolderHandle::clean_temp`]).
+//!   `tmp` unchanged for a day are removed when the folder opens and daily while it runs
+//!   ([`FolderHandle::clean_temp`]).
 //! - `tmp/content-<blake3 hex>`: verified content ready for a replace
-//!   ([`FolderHandle::finish_temp`]); a replace consumes it.
+//!   ([`FolderHandle::finish_temp`]). Each replace copies it to a private `stage-*` file, so
+//!   one fetch serves every path with that content; the node removes it once no step wants
+//!   it ([`FolderHandle::discard_content`]).
 //! - `tmp/stage-*`, `tmp/ob-*`: a directory or symlink about to be put in place, an outboard
 //!   being written.
 //! - `tmp/case-probe`: probes at open whether the filesystem folds case.
@@ -37,6 +41,7 @@
 mod backend;
 mod check;
 mod content;
+mod identity;
 #[cfg(unix)]
 mod local;
 mod memory;

@@ -23,9 +23,17 @@ mod bugs_disk;
 mod bugs_merge;
 mod check;
 mod fs;
+mod lifecycle;
+mod limits;
 mod net;
 mod ops;
+mod review;
+mod review_clash;
+mod review_limits;
+mod review_sweep;
 mod sim;
+mod spec;
+mod watch;
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
@@ -66,6 +74,7 @@ fn config() -> Config {
 const ALL: Mix = Mix {
     restarts: true,
     resets: true,
+    spec_changes: true,
 };
 
 proptest! {

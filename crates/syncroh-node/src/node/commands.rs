@@ -12,39 +12,23 @@
 //! now believes batches were published that no peer can ever get.
 //!
 //! Disk steps run on blocking threads and answer with `Applied` or `ApplyFailed`; a conflict
-//! copy storage made under a fresh name is scanned so it gets published. Fetches go to a
-//! connected peer that shares the folder; the transport verifies the content and finishes the
-//! temp file, then reports `BlocksReady`. Each attempt goes to the connected member asked
-//! longest ago (one never asked first) among those that have not answered that they do not
-//! hold the content. A failed fetch is retried after a pause that doubles from
-//! [`FETCH_RETRY`] up to [`MAX_FETCH_RETRY`]. Once every connected member answered "not
-//! found", it waits for a new batch for its path or a member that has not answered so. A
-//! member's first session starts the pause and the failure count over, unless it answered
-//! "not found". After [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer holds the
-//! folder busy.
-
-use std::time::Duration;
+//! copy storage made under a fresh name is scanned so it gets published. Fetches are in
+//! `fetches.rs`.
 
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::index::{Kind, SignedBatch};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{
-    BlockRequest, Command, Event, MetadataPlan, OldFile, ReplacePlan, StatusEvent, TrashPlan,
+    Command, Event, MetadataPlan, OldFile, ReplacePlan, StatusEvent, TrashPlan,
 };
 use tracing::{debug, error, info, warn};
 
-use super::folder::{Fetch, MAX_FETCH_ATTEMPTS};
 use super::locator::content_place;
 use super::run::{Engine, Internal};
 use super::scans::ScanOrigin;
-use crate::protocol::BlocksRefusal;
 use crate::storage::{StepOutcome, StorageError};
-use crate::transfer::TransferError;
 use crate::transport::ContentPlace;
 use crate::transport::blocking;
-
-const FETCH_RETRY: Duration = Duration::from_secs(2);
-const MAX_FETCH_RETRY: Duration = Duration::from_secs(60);
 
 enum Step {
     Replace(ReplacePlan),
@@ -79,13 +63,6 @@ impl Step {
             Step::Metadata(_) => false,
         }
     }
-}
-
-/// Why a fetch attempt failed.
-pub(super) struct FetchFailure {
-    pub(super) peer: Fingerprint,
-    pub(super) error: String,
-    pub(super) not_found: bool,
 }
 
 /// What a finished disk step reports besides its outcome.
@@ -128,6 +105,7 @@ impl Engine {
         for command in commands {
             match command {
                 Command::RequestBlocks(request) => self.fetch(folder, request),
+                Command::CancelFetch { content } => self.cancel_fetch(folder, content),
                 Command::Replace(plan) => self.step(folder, Step::Replace(plan)),
                 Command::MoveToTrash(plan) => self.step(folder, Step::Trash(plan)),
                 Command::SetMetadata(plan) => self.step(folder, Step::Metadata(plan)),
@@ -246,6 +224,9 @@ impl Engine {
         let path = step.path().clone();
         runtime.steps.insert(path.clone());
         let (planned_copy, content) = (step.planned_copy(), step.content());
+        if let Some((hash, _)) = &content {
+            *runtime.content_steps.entry(*hash).or_insert(0) += 1;
+        }
         let (internal, folder, generation) =
             (self.internal.clone(), folder.to_owned(), runtime.generation);
         tokio::task::spawn_blocking(move || {
@@ -287,6 +268,12 @@ impl Engine {
             return;
         }
         runtime.steps.remove(&path);
+        if let Some((hash, _)) = &content {
+            self.content_step_finished(folder, *hash);
+        }
+        let Some(runtime) = self.folders.get_mut(folder) else {
+            return;
+        };
         match outcome {
             Ok(outcome) => {
                 if let Some((content, place)) = content {
@@ -314,172 +301,6 @@ impl Engine {
                 debug!(folder, %path, %error, "step refused");
                 self.feed(folder, Event::ApplyFailed { path }).await;
             }
-        }
-    }
-
-    fn fetch(&mut self, folder: &str, request: BlockRequest) {
-        let Some(runtime) = self.folders.get_mut(folder).filter(|r| r.takes_work()) else {
-            return;
-        };
-        self.locator.mark_fetching(folder, request.content);
-        runtime.fetches.entry(request.content).or_insert(Fetch {
-            request,
-            running: false,
-            failures: 0,
-            attempts: 0,
-            asked: Default::default(),
-            retry_at: None,
-            not_found: Default::default(),
-        });
-        self.pump_fetches(folder);
-    }
-
-    /// Starts every waiting fetch whose pause is over on the connected member it asked longest
-    /// ago, and schedules the next retry for the fetches still paused.
-    pub(super) fn pump_fetches(&mut self, folder: &str) {
-        if self.stopping.is_some() {
-            return;
-        }
-        let members = self.peers.connected_members(&self.spec, folder, &self.me);
-        let Some(runtime) = self.folders.get_mut(folder).filter(|r| r.takes_work()) else {
-            return;
-        };
-        if members.is_empty() {
-            return;
-        }
-        let generation = runtime.generation;
-        let now = tokio::time::Instant::now();
-        let mut next_retry: Option<tokio::time::Instant> = None;
-        for (content, fetch) in &mut runtime.fetches {
-            if fetch.running {
-                continue;
-            }
-            if !fetch.has_candidate(&members) {
-                continue;
-            }
-            if let Some(at) = fetch.retry_at.filter(|at| *at > now) {
-                next_retry = Some(next_retry.map_or(at, |next| next.min(at)));
-                continue;
-            }
-            let peer = members
-                .iter()
-                .filter(|peer| !fetch.not_found.contains(*peer))
-                .min_by_key(|peer| fetch.asked.get(*peer).copied())
-                .copied();
-            let Some(peer) = peer else {
-                continue;
-            };
-            let Some(session) = self.peers.session(&peer) else {
-                continue;
-            };
-            fetch.running = true;
-            fetch.attempts += 1;
-            fetch.asked.insert(peer, fetch.attempts);
-            let (request, internal, folder, content) = (
-                fetch.request.clone(),
-                self.internal.clone(),
-                folder.to_owned(),
-                *content,
-            );
-            tokio::spawn(async move {
-                if let Err(error) = session.request_blocks(&folder, &request).await {
-                    let not_found =
-                        matches!(error, TransferError::Refused(BlocksRefusal::NotFound));
-                    let _ = internal.send(Internal::FetchFailed {
-                        folder,
-                        generation,
-                        content,
-                        peer,
-                        error: crate::text::error_chain(&error),
-                        not_found,
-                    });
-                }
-            });
-        }
-        if let Some(at) = next_retry {
-            self.schedule_fetch_retry(at);
-        }
-    }
-
-    /// Sends `RetryFetches` at `at`, unless one is due by then already.
-    fn schedule_fetch_retry(&mut self, at: tokio::time::Instant) {
-        if self.fetch_retry_at.is_some_and(|due| due <= at) {
-            return;
-        }
-        self.fetch_retry_at = Some(at);
-        let internal = self.internal.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep_until(at).await;
-            let _ = internal.send(Internal::RetryFetches);
-        });
-    }
-
-    pub(super) fn on_fetch_failed(
-        &mut self,
-        folder: &str,
-        generation: u64,
-        content: [u8; 32],
-        failure: FetchFailure,
-    ) {
-        let FetchFailure {
-            peer,
-            error,
-            not_found,
-        } = failure;
-        let Some(runtime) = self.folders.get_mut(folder) else {
-            return;
-        };
-        if runtime.generation != generation {
-            return;
-        }
-        let Some(fetch) = runtime.fetches.get_mut(&content) else {
-            return;
-        };
-        fetch.running = false;
-        fetch.failures = fetch.failures.saturating_add(1);
-        if not_found {
-            fetch.not_found.insert(peer);
-        }
-        let pause = FETCH_RETRY
-            .saturating_mul(1 << (fetch.failures - 1).min(16))
-            .min(MAX_FETCH_RETRY);
-        let at = tokio::time::Instant::now() + pause;
-        fetch.retry_at = Some(at);
-        let path = &fetch.request.path;
-        match fetch.failures {
-            1 => warn!(folder, %path, %peer, error, ?pause, "fetch failed; will retry"),
-            MAX_FETCH_ATTEMPTS => warn!(
-                folder,
-                %path,
-                %peer,
-                error,
-                "fetch keeps failing; it no longer holds the folder busy but keeps retrying \
-                 while a connected peer may hold the content"
-            ),
-            _ => debug!(folder, %path, %peer, error, ?pause, "fetch failed again; will retry"),
-        }
-        self.schedule_fetch_retry(at);
-    }
-
-    /// A batch for these paths may name content another member now holds: fetches of those
-    /// paths ask again, from every peer, at once.
-    pub(super) fn batch_arrived(&mut self, batch: &SignedBatch) {
-        let Some(runtime) = self.folders.get_mut(&batch.folder) else {
-            return;
-        };
-        let paths: std::collections::BTreeSet<&NfcPath> =
-            batch.records.iter().map(|record| &record.path).collect();
-        let mut renewed = false;
-        for fetch in runtime.fetches.values_mut() {
-            if paths.contains(&fetch.request.path) && !fetch.not_found.is_empty() {
-                fetch.not_found.clear();
-                fetch.failures = 0;
-                fetch.retry_at = None;
-                renewed = true;
-            }
-        }
-        if renewed {
-            self.pump_fetches(&batch.folder);
         }
     }
 

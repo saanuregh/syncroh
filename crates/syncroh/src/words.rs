@@ -14,40 +14,26 @@ use anyhow::{Context, Result, bail};
 use rustix::termios::{
     LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
 };
+use syncroh_node::keys;
 use syncroh_node::syncroh_core::crypto::{Seed, WORD_COUNT, seed_to_words, words_to_seed};
 use zeroize::{Zeroize, Zeroizing};
 
 /// How many words `init` asks the user to type back.
 const CONFIRM_COUNT: usize = 3;
 
-/// Reads 24 words separated by whitespace from a file only its owner may read.
+/// The most a words file may hold: 24 words of at most 8 letters, with generous spacing.
+const MAX_WORDS_FILE: u64 = 4096;
+
+/// Reads 24 words separated by whitespace from a regular file owned by this user (or root)
+/// that only its owner may read ([`keys::read_owner_only_file`]).
 pub fn read_words_file(path: &Path) -> Result<Seed> {
-    check_owner_only(path)?;
-    let text = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("reading the recovery words from {}", path.display()))?,
-    );
-    parse_words(&text).with_context(|| format!("{} holds no valid recovery words", path.display()))
-}
-
-#[cfg(unix)]
-fn check_owner_only(path: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("reading the recovery words from {}", path.display()))?;
-    if meta.mode() & 0o077 != 0 {
-        bail!(
-            "{} may be read by others (mode {:o}); allow the owner only (chmod 600)",
-            path.display(),
-            meta.mode() & 0o7777
-        );
+    let context = || format!("reading the recovery words from {}", path.display());
+    let data = keys::read_owner_only_file(path, MAX_WORDS_FILE + 1).with_context(context)?;
+    if data.len() as u64 > MAX_WORDS_FILE {
+        bail!("{} is too large to hold recovery words", path.display());
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_owner_only(_: &Path) -> Result<()> {
-    Ok(())
+    let text = std::str::from_utf8(&data).with_context(context)?;
+    parse_words(text).with_context(|| format!("{} holds no valid recovery words", path.display()))
 }
 
 fn parse_words(text: &str) -> Result<Seed> {

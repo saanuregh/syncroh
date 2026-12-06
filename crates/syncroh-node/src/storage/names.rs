@@ -137,17 +137,20 @@ fn nfc_name(name: &[u8]) -> Option<String> {
 }
 
 /// Creates the missing parents of a looked-up path. A parent that appears meanwhile must be a
-/// directory.
+/// directory. The parent of each directory created is synced, deepest first, so a step that
+/// syncs only its own entry's directory leaves nothing it created to be lost in a crash
+/// (decision 16).
 pub(crate) fn ensure_parents(
     folder: &FolderHandle,
     found: &Found,
     path: &NfcPath,
 ) -> Result<(), StorageError> {
     let parts: Vec<&[u8]> = found.raw.split(|&b| b == b'/').collect();
+    let mut created = Vec::new();
     for depth in found.existing..found.components.saturating_sub(1) {
         let dir = parts[..=depth].join(&b'/');
         match folder.backend().mkdir(&dir) {
-            Ok(()) => {}
+            Ok(()) => created.push(dir),
             Err(FsError::Exists) => {
                 let meta = folder
                     .backend()
@@ -159,6 +162,9 @@ pub(crate) fn ensure_parents(
             }
             Err(error) => return Err(error.into_storage("create directory", path.as_str())),
         }
+    }
+    for dir in created.iter().rev() {
+        folder.sync_dir(parent_of(dir))?;
     }
     Ok(())
 }

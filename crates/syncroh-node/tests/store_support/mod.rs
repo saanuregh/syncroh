@@ -10,17 +10,24 @@ use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
+use syncroh_core::guard::{DeleteBatch, DeleteSource, GuardState};
 use syncroh_core::index::{
     DeviceShort, FileRecord, IndexEntry, Kind, LocalState, SignedBatch, VersionVector,
 };
 use syncroh_core::paths::NfcPath;
-use syncroh_core::planner::{AuthorProgress, AuthorState, ClonedAuthor, PlannerState};
+use syncroh_core::planner::{
+    AuthorProgress, AuthorState, ClonedAuthor, PlannerState, RefusedBatch, WaitingCopy,
+};
 
 /// Table definitions copied from the store, for tests that inspect or damage the file.
 pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const FOLDER_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("folder_state");
 pub const FOLDER_ENTRIES: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_entries");
+pub const FOLDER_REFUSED: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("folder_refused_batches");
+pub const FOLDER_COPY_WAITS: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("folder_copy_waits");
 pub const FOLDER_KNOWN: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_known");
 pub const BATCHES: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
@@ -97,7 +104,37 @@ pub fn sample_state() -> PlannerState {
         issued: vec![record("a.txt", 4, 1), record("z", 5, 2)],
         cloned_identity: false,
         cloned_authors: vec![ClonedAuthor { author: fp(&b) }],
+        guard: GuardState {
+            paused_by: Some(DeleteSource::Incoming),
+            window: vec![DeleteBatch {
+                at: std::time::Duration::from_secs(1_700_000_000),
+                count: 30,
+                live_before: 100,
+            }],
+        },
+        held_local_deletes: vec![path("dir/gone.txt"), path("old")],
+        resync_paths: vec![path("being-written.bin")],
+        refused_batches: vec![RefusedBatch {
+            author: fp(&b),
+            epoch: 10,
+            first_seq: 3,
+            path: path("locked/x"),
+            deleted: true,
+        }],
+        copy_waits: vec![WaitingCopy {
+            copy: record(
+                "b.syncroh-conflict-20231114-221320-0a0b0c0d-01010101.txt",
+                6,
+                4,
+            ),
+            main: path("b.txt"),
+            resolution: Some(entry("b.txt", 7)),
+        }],
     }
+}
+
+fn path(text: &str) -> NfcPath {
+    NfcPath::parse(text).unwrap()
 }
 
 pub fn records(first_seq: u64, len: u64) -> Vec<FileRecord> {

@@ -18,7 +18,9 @@
 //! must arrive within [`FRAME_IDLE_TIMEOUT`]. A transfer that stops, for any reason, keeps its
 //! temp file and verified ranges, and the next request for the content (from any peer, on any
 //! connection) asks only for the rest. Progress is kept in memory: after a restart the
-//! transfer starts over, and `clean_temp` removes the old part file a day later.
+//! transfer starts over, and `clean_temp` (at open and daily) removes the old part file once
+//! it is a day old. A cancelled fetch ([`Transfers::cancel`]) drops its progress and part
+//! file at once, or as soon as its running attempt ends.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -167,6 +169,9 @@ struct Partial {
     temp: Option<String>,
     verified: ChunkRanges,
     running: bool,
+    /// Cancelled while an attempt ran: the attempt drops its progress and part file when it
+    /// ends, whatever its outcome.
+    cancelled: bool,
 }
 
 impl Transfers {
@@ -177,6 +182,7 @@ impl Transfers {
             temp: None,
             verified: ChunkRanges::empty(),
             running: false,
+            cancelled: false,
         });
         if entry.running {
             return Err(TransferError::Busy);
@@ -184,12 +190,26 @@ impl Transfers {
         entry.running = true;
         Ok((entry.temp.clone(), entry.verified.clone()))
     }
+
+    /// Forgets the progress of the fetch of `content` into `folder_id` and returns the name
+    /// of its part file to remove. A running attempt drops both itself when it ends.
+    pub(crate) fn cancel(&self, folder_id: &str, content: [u8; 32]) -> Option<String> {
+        let mut partial = self.partial.lock().expect("transfer state lock poisoned");
+        let key = (folder_id.to_owned(), content);
+        let entry = partial.get_mut(&key)?;
+        if entry.running {
+            entry.cancelled = true;
+            return None;
+        }
+        partial.remove(&key).and_then(|entry| entry.temp)
+    }
 }
 
 /// Records progress and clears `running` when a fetch ends, however it ends, including when
 /// its future is dropped.
 struct Attempt<'a> {
     transfers: &'a Transfers,
+    folder: FolderHandle,
     key: ContentKey,
     temp: Option<String>,
     verified: ChunkRanges,
@@ -203,7 +223,8 @@ impl Drop for Attempt<'_> {
             .partial
             .lock()
             .expect("transfer state lock poisoned");
-        if self.finished || self.temp.is_none() {
+        let cancelled = partial.get(&self.key).is_some_and(|entry| entry.cancelled);
+        if self.finished || self.temp.is_none() || cancelled {
             partial.remove(&self.key);
         } else {
             partial.insert(
@@ -212,9 +233,34 @@ impl Drop for Attempt<'_> {
                     temp: self.temp.take(),
                     verified: std::mem::take(&mut self.verified),
                     running: false,
+                    cancelled: false,
                 },
             );
         }
+        drop(partial);
+        if cancelled
+            && !self.finished
+            && let Some(name) = self.temp.take()
+        {
+            discard_part_file(self.folder.clone(), name);
+        }
+    }
+}
+
+/// Removes a cancelled fetch's part file on a blocking thread; one left behind goes with the
+/// next `clean_temp`.
+pub(crate) fn discard_part_file(folder: FolderHandle, name: String) {
+    let remove = move || {
+        if let Err(error) = folder
+            .open_temp(&name)
+            .and_then(|temp| folder.discard_temp(temp))
+        {
+            debug!(name, %error, "removing a cancelled fetch's part file failed");
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+        Err(_) => remove(),
     }
 }
 
@@ -231,6 +277,7 @@ pub(crate) async fn fetch(
     let (temp_name, verified) = shared.transfers.begin(&key)?;
     let mut attempt = Attempt {
         transfers: &shared.transfers,
+        folder: folder.clone(),
         key,
         temp: None,
         verified,
