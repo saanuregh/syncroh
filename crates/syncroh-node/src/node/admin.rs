@@ -12,6 +12,7 @@ use syncroh_core::log::{Accepted, Entry, EntryBody, Log, LogError, LogHash};
 use syncroh_core::spec::ClusterSpec;
 
 use super::control::Control;
+use super::rotation::gate_below;
 use super::{Node, NodeError};
 use crate::transport::blocking;
 
@@ -20,7 +21,7 @@ use crate::transport::blocking;
 pub struct AdminPlan {
     /// The current log head: the parent of the first entry, and the spec's required base.
     pub head: LogHash,
-    /// The pinned root fingerprint the signing key must match.
+    /// The root on the head's branch, which signs new certificates; the signing key must match.
     pub root: Fingerprint,
     /// One `AdminCert` per admin in the spec that holds no certificate yet, to sign in order,
     /// each on top of the previous one.
@@ -65,7 +66,7 @@ impl Node {
             let sign_spec_as_root = !certified.contains(&own.fingerprint());
             Ok(AdminPlan {
                 head,
-                root,
+                root: log.head_root(),
                 certificates,
                 sign_spec_as_root,
             })
@@ -83,11 +84,13 @@ impl Node {
         entries: Vec<Entry>,
     ) -> Result<Vec<Entry>, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
+        let gate = self.version_gate(spec.min_version);
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
         let appended = blocking(move || -> Result<Vec<Entry>, NodeError> {
             let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
             check_base(&log, &spec)?;
+            gate_below(&log, spec.min_version, gate)?;
             let (last, certificates) = match entries.split_last() {
                 Some((last, rest)) if matches!(last.body, EntryBody::SpecUpdate { .. }) => {
                     (Some(last.clone()), rest.to_vec())
@@ -146,7 +149,7 @@ fn check_base(log: &Log, spec: &ClusterSpec) -> Result<LogHash, NodeError> {
 }
 
 /// Accepts `entry`, which must move the head forward.
-fn extend(log: &mut Log, entry: &Entry) -> Result<(), NodeError> {
+pub(super) fn extend(log: &mut Log, entry: &Entry) -> Result<(), NodeError> {
     match log.accept(entry.clone())? {
         Accepted::Extended => Ok(()),
         _ => Err(NodeError::BadRootEntries(

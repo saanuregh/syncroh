@@ -18,8 +18,9 @@
 //!   replaced, unless a live daemon still answers on it.
 //!
 //! The recovery words and the root key never cross the socket: for a change that needs the
-//! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan), signs its entries in its own
-//! short-lived process, and sends only the signed entries ([`Command::ClusterApply`]).
+//! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan) or a
+//! [`RotationPlan`](Reply::RotationPlan), signs its entries in its own short-lived process,
+//! and sends only the signed entries ([`Command::ClusterApply`], [`Command::RootRotate`]).
 
 #[cfg(unix)]
 pub mod server;
@@ -40,7 +41,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 6;
+pub const API_VERSION: u32 = 7;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -112,6 +113,12 @@ pub enum Command {
         root_signed: Vec<Entry>,
     },
     ClusterStatus,
+    /// What `root rotate` must sign; refused while the log is forked or a member must upgrade.
+    PrepareRootRotate,
+    /// Appends a root rotation signed by the head's root and the new root.
+    RootRotate {
+        entry: Entry,
+    },
     AdminDemote {
         name: String,
     },
@@ -178,12 +185,21 @@ pub enum Reply {
     AdminPlan {
         /// The parent of the first entry to sign, and the spec's required base.
         head: LogHash,
-        /// The pinned root fingerprint (`sha384:...`); the CLI checks its key against it.
+        /// The head branch's root (`sha384:...`); the CLI checks its key against it.
         root: String,
         /// Admin certificate bodies to sign in order, each on top of the previous one.
         certificates: Vec<EntryBody>,
         /// The spec update must be root-signed too, on top of the certificates.
         sign_spec_as_root: bool,
+    },
+    /// For [`Command::PrepareRootRotate`].
+    RotationPlan {
+        /// The rotation's parent.
+        head: LogHash,
+        /// The head branch's root (`sha384:...`), which must sign with the new root.
+        root: String,
+        /// The genesis root (`sha384:...`), which stays the cluster ID.
+        cluster_id: String,
     },
     /// Log entries appended, and the new head.
     Applied {
@@ -240,6 +256,9 @@ pub struct StatusReply {
     /// The spec's admins; `status` warns while there is only one (decision 29).
     pub admins: Vec<String>,
     pub cluster_changes_conflict: bool,
+    /// The head's root (`sha384:...`) when it is not the root this daemon is pinned to.
+    pub root_rotated_to: Option<String>,
+    pub competing_root_rotations: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

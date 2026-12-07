@@ -278,22 +278,22 @@ fn unknown_entry_version_rejected() {
     assert_eq!(decoded, current);
 
     let mut future = Entry::new(c.log.head(), body);
-    future.version = 2;
+    future.version = 3;
     future.sign(&c.h.key).unwrap();
     assert!(matches!(
         c.log.accept(future.clone()),
-        Err(LogError::UnknownVersion(2))
+        Err(LogError::UnknownVersion(3))
     ));
     assert!(matches!(
         Entry::from_bytes(&future.to_bytes().unwrap()),
-        Err(LogError::UnknownVersion(2))
+        Err(LogError::UnknownVersion(3))
     ));
 
     let mut future_genesis = genesis(&c.root);
-    future_genesis.version = 2;
+    future_genesis.version = 3;
     assert!(matches!(
         Log::verify_from_root(&fp(&c.root), &[future_genesis]),
-        Err(LogError::UnknownVersion(2))
+        Err(LogError::UnknownVersion(3))
     ));
 
     let mut trailing = current.to_bytes().unwrap();

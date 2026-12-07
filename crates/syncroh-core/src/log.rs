@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The membership log: signed, hash-chained entries verified from the pinned root
-//! (decisions 5, 28, 29, 45, 49, 50, 54, 63).
+//! The membership log: signed, hash-chained entries verified from the genesis root, with the
+//! pinned root found on the rotation chain (decisions 5, 28, 29, 45, 49, 50, 54, 63; root
+//! rotation in `rotation.rs`).
 //!
 //! Checking happens in two layers. On arrival, an entry is checked against its own ancestors
 //! only, so whether it is stored never depends on arrival order. After every arrival,
@@ -11,15 +12,20 @@
 
 mod entry;
 mod liveness;
+mod rotation;
+mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub use entry::{ENTRY_VERSION, Entry, EntryBody, LogHash};
-use entry::{SIGNATURE_DOMAIN, check_version};
+use entry::check_version;
+pub use entry::{ENTRY_VERSION, Entry, EntryBody, EntryBodyOf, FIRST_VERSION, LogHash};
 use liveness::Bits;
+use rules::{
+    authorities, check_min_version, check_signatures, check_spec, demoted, signers, with_spec,
+};
 
-use crate::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey, verify};
+use crate::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey};
 use crate::spec::{ClusterSpec, EffectiveSpec, SpecError};
 
 /// Entries kept until snapshots and pruning arrive in M2.
@@ -29,15 +35,28 @@ pub const MAX_SIDE_ENTRIES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
-    #[error("unsupported log entry version {0}; this build reads version {ENTRY_VERSION}")]
+    #[error(
+        "unsupported log entry version {0}; this build reads versions {FIRST_VERSION} to \
+         {ENTRY_VERSION}"
+    )]
     UnknownVersion(u32),
+    #[error("a {kind} entry needs entry version {needed} or later")]
+    NeedsVersion { kind: &'static str, needed: u32 },
     #[error("the log has no entries")]
     Empty,
     #[error("the first log entry must be a genesis entry with the all-zero parent")]
     NotGenesis,
-    #[error("genesis root {found} does not match the pinned root {pinned}")]
+    #[error(
+        "the pinned root sha384:{pinned} is neither the genesis root sha384:{found} nor a \
+         root this log rotated to"
+    )]
     WrongRoot {
         pinned: Fingerprint,
+        found: Fingerprint,
+    },
+    #[error("the log's genesis root sha384:{found} is not the cluster ID sha384:{expected}")]
+    WrongCluster {
+        expected: Fingerprint,
         found: Fingerprint,
     },
     #[error("a genesis entry may only start the log")]
@@ -71,6 +90,16 @@ pub enum LogError {
     NotAFork(LogHash, LogHash),
     #[error("cluster changes conflict; only revocations and merges are allowed until merged")]
     Forked,
+    #[error("a root rotation must be signed by both the current root and the new root")]
+    RotationNeedsBothRoots,
+    #[error("root sha384:{0} was already a root of this cluster; rotate to a new key")]
+    RootReused(Fingerprint),
+    #[error(
+        "competing root rotations: the branches rotated to different roots and cannot be merged"
+    )]
+    CompetingRotations,
+    #[error("min_version may not go down: the log requires {from}, the spec says {to}")]
+    MinVersionLowered { from: u32, to: u32 },
     #[error("{0} entries are not supported by this version")]
     Unsupported(&'static str),
     #[error("log entry has trailing bytes")]
@@ -105,6 +134,8 @@ pub struct ForkInfo {
 #[derive(Clone)]
 struct TrustState {
     root: PublicKey,
+    /// The newest root rotation on this branch, by entry index.
+    rotation: Option<usize>,
     spec: Arc<ClusterSpec>,
     /// Live root-signed admin certificates, by device fingerprint.
     certificates: BTreeMap<Fingerprint, PublicKey>,
@@ -128,9 +159,16 @@ struct Node {
     ancestors: Bits,
     /// The state on this entry's own branch, from its ancestors only.
     state: TrustState,
+    /// The root this entry was checked against: its branch's root, before any rotation it makes.
+    root: Fingerprint,
     root_signed: bool,
-    /// Signers other than the root.
+    /// Signers other than the root (and, for a rotation, the new root).
     signers: Vec<Fingerprint>,
+    /// The root a rotation entry rotates away from.
+    rotates_from: Option<Fingerprint>,
+    /// For a merge of competing rotations, the parent whose root signed it and whose state
+    /// it takes.
+    resolves_toward: Option<usize>,
     /// Admin keys this entry revokes or demotes.
     revokes: BTreeSet<Fingerprint>,
     /// The device a root-signed admin certificate (re)certifies.
@@ -142,16 +180,43 @@ pub struct Log {
     nodes: Vec<Node>,
     index: BTreeMap<LogHash, usize>,
     live: Vec<bool>,
+    /// Entries signed by a rotated-away root that precede none of its rotations, and every
+    /// entry built on one (see `rotation.rs`).
+    tainted: Bits,
     counting: BTreeSet<usize>,
     /// Live entries that are not ancestors of another live entry, ordered by hash.
     tips: Vec<usize>,
     head: usize,
     cluster_name: String,
+    /// The pinned root, which decides which rotations count (`rotation.rs`); `None` until
+    /// [`Log::pin_to`].
+    pin: Option<Fingerprint>,
 }
 
 impl Log {
-    pub fn verify_from_root(root: &Fingerprint, entries: &[Entry]) -> Result<Log, LogError> {
+    /// Verifies `entries` from their genesis entry, then checks that `pin` is the genesis root
+    /// or a root the log rotated to ([`Log::check_pin`]).
+    pub fn verify_from_root(pin: &Fingerprint, entries: &[Entry]) -> Result<Log, LogError> {
         let (genesis, rest) = entries.split_first().ok_or(LogError::Empty)?;
+        let mut log = Log::from_genesis(genesis)?;
+        for entry in rest {
+            log.insert(entry.clone())?;
+        }
+        log.pin_to(pin)?;
+        Ok(log)
+    }
+
+    /// Pins the log to `pin`, re-evaluates which entries take effect from it, and checks it
+    /// ([`Log::check_pin`]).
+    pub fn pin_to(&mut self, pin: &Fingerprint) -> Result<(), LogError> {
+        self.pin = Some(*pin);
+        self.evaluate();
+        self.check_pin(pin)
+    }
+
+    /// A log holding only `genesis`, checked against its own root and not yet against a pin;
+    /// enrollment adds entries one frame at a time and checks the pin at the end.
+    pub fn from_genesis(genesis: &Entry) -> Result<Log, LogError> {
         check_version(genesis.version)?;
         let EntryBody::Genesis {
             root: root_key,
@@ -162,12 +227,6 @@ impl Log {
         };
         if genesis.parent != LogHash::ZERO {
             return Err(LogError::NotGenesis);
-        }
-        if root_key.fingerprint() != *root {
-            return Err(LogError::WrongRoot {
-                pinned: *root,
-                found: root_key.fingerprint(),
-            });
         }
         let hash = genesis.hash()?;
         check_signatures(genesis, hash, &signers([root_key]))?;
@@ -180,28 +239,29 @@ impl Log {
             ancestors,
             state: TrustState {
                 root: root_key.clone(),
+                rotation: None,
                 spec: Arc::new(ClusterSpec::empty()),
                 certificates: BTreeMap::new(),
             },
+            root: root_key.fingerprint(),
             root_signed: true,
             signers: Vec::new(),
+            rotates_from: None,
+            resolves_toward: None,
             revokes: BTreeSet::new(),
             certifies: None,
         };
-        let mut log = Log {
+        Ok(Log {
             nodes: vec![node],
             index: BTreeMap::from([(hash, 0)]),
             live: vec![true],
+            tainted: Bits::default(),
             counting: BTreeSet::new(),
             tips: vec![0],
             head: 0,
             cluster_name: cluster_name.clone(),
-        };
-        for entry in rest {
-            log.insert(entry.clone())?;
-        }
-        log.evaluate();
-        Ok(log)
+            pin: None,
+        })
     }
 
     pub fn head(&self) -> LogHash {
@@ -259,6 +319,15 @@ impl Log {
     /// Signs `body` on top of the head and accepts it. While the log is forked only
     /// revocations and merges may be created, since cluster changes are frozen (decision 28).
     pub fn append(&mut self, body: EntryBody, signer: &SigningKey) -> Result<Entry, LogError> {
+        self.check_unfrozen(&body)?;
+        let mut entry = Entry::new(self.head(), body);
+        entry.sign(signer)?;
+        self.accept(entry.clone())?;
+        Ok(entry)
+    }
+
+    /// While the log is forked only revocations and merges may be created (decision 28).
+    fn check_unfrozen(&self, body: &EntryBody) -> Result<(), LogError> {
         let allowed_in_fork = matches!(
             body,
             EntryBody::AdminRevoke { .. } | EntryBody::Merge { .. }
@@ -266,10 +335,7 @@ impl Log {
         if !allowed_in_fork && self.fork().is_some() {
             return Err(LogError::Forked);
         }
-        let mut entry = Entry::new(self.head(), body);
-        entry.sign(signer)?;
-        self.accept(entry.clone())?;
-        Ok(entry)
+        Ok(())
     }
 
     /// `cluster apply`: the spec's `base` must be the current head.
@@ -341,7 +407,21 @@ impl Log {
             return Err(LogError::TooManySideEntries);
         }
         let (state, revokes) = self.next_state(&entry, hash, &parents)?;
-        let root = self.nodes[parents[0]].state.root.fingerprint();
+        let (root, rotates_from) = match &entry.body {
+            EntryBody::RootRotate { .. } => {
+                let old = self.nodes[parents[0]].state.root.fingerprint();
+                (old, Some(old))
+            }
+            _ => (state.root.fingerprint(), None),
+        };
+        let resolves_toward = match &entry.body {
+            EntryBody::Merge { .. } => match self.merge_side(&entry, parents[0], parents[1])? {
+                (side, true) => Some(side),
+                (_, false) => None,
+            },
+            _ => None,
+        };
+        let new_root = state.root.fingerprint();
         let index = self.nodes.len();
         let mut ancestors = Bits::default();
         for &parent in &parents {
@@ -355,8 +435,13 @@ impl Log {
         };
         self.nodes.push(Node {
             hash,
+            root,
             root_signed: signer_list.clone().any(|fp| fp == root),
-            signers: signer_list.filter(|fp| *fp != root).collect(),
+            signers: signer_list
+                .filter(|fp| *fp != root && *fp != new_root)
+                .collect(),
+            rotates_from,
+            resolves_toward,
             entry,
             parents,
             ancestors,
@@ -380,6 +465,13 @@ impl Log {
         parents: &[usize],
     ) -> Result<(TrustState, BTreeSet<Fingerprint>), LogError> {
         let parent = &self.nodes[parents[0]].state;
+        let needed = entry.body.needed_version();
+        if entry.version < needed {
+            return Err(LogError::NeedsVersion {
+                kind: entry.body.kind(),
+                needed,
+            });
+        }
         match &entry.body {
             EntryBody::Genesis { .. } => Err(LogError::UnexpectedGenesis),
             EntryBody::AdminCert { device, key } => {
@@ -410,6 +502,7 @@ impl Log {
             EntryBody::SpecUpdate { spec } => {
                 check_signatures(entry, hash, &authorities(parent, &parent.effective()))?;
                 check_spec(spec, entry.parent, &parent.certificates)?;
+                check_min_version(spec, parent.spec.min_version)?;
                 let demoted = demoted(parent.admin_fingerprints(), spec);
                 Ok((
                     with_spec(parent, spec, parent.certificates.clone(), &demoted),
@@ -421,19 +514,39 @@ impl Log {
                 if self.is_ancestor(first, second) || self.is_ancestor(second, first) {
                     return Err(LogError::NotAFork(entry.parent, *other_parent));
                 }
-                let effective = self.combined(&[first, second]);
-                check_signatures(entry, hash, &authorities(parent, &effective))?;
-                let certificates = self.merged_certificates(first, second);
-                check_spec(spec, entry.parent, &certificates)?;
+                let (side, competing) = self.merge_side(entry, first, second)?;
+                let rooted = &self.nodes[side].state;
                 let other = &self.nodes[second].state;
-                let mut before = parent.admin_fingerprints();
-                before.extend(other.admin_fingerprints());
+                // Competing rotations: the side whose root signs is the only state kept.
+                let (allowed, certificates, before) = if competing {
+                    let allowed = authorities(rooted, &rooted.effective());
+                    (
+                        allowed,
+                        rooted.certificates.clone(),
+                        rooted.admin_fingerprints(),
+                    )
+                } else {
+                    let effective = self.combined(&[first, second]);
+                    let mut allowed = authorities(parent, &effective);
+                    allowed.remove(&parent.root.fingerprint());
+                    allowed.insert(rooted.root.fingerprint(), rooted.root.clone());
+                    let mut before = parent.admin_fingerprints();
+                    before.extend(other.admin_fingerprints());
+                    (allowed, self.merged_certificates(first, second), before)
+                };
+                check_signatures(entry, hash, &allowed)?;
+                check_spec(spec, entry.parent, &certificates)?;
+                check_min_version(spec, parent.spec.min_version.max(other.spec.min_version))?;
                 let demoted = demoted(before, spec);
-                Ok((with_spec(parent, spec, certificates, &demoted), demoted))
+                Ok((with_spec(rooted, spec, certificates, &demoted), demoted))
             }
-            EntryBody::Snapshot { .. }
-            | EntryBody::RootRotate { .. }
-            | EntryBody::TombstoneAck { .. } => Err(LogError::Unsupported(entry.body.kind())),
+            EntryBody::RootRotate { new_root } => Ok((
+                self.rotated_state(entry, hash, parents[0], new_root)?,
+                BTreeSet::new(),
+            )),
+            EntryBody::Snapshot { .. } | EntryBody::TombstoneAck { .. } => {
+                Err(LogError::Unsupported(entry.body.kind()))
+            }
         }
     }
 
@@ -485,88 +598,4 @@ impl Log {
     fn is_ancestor(&self, ancestor: usize, of: usize) -> bool {
         self.nodes[of].ancestors.contains(ancestor)
     }
-}
-
-fn demoted(before: BTreeSet<Fingerprint>, spec: &ClusterSpec) -> BTreeSet<Fingerprint> {
-    let after: BTreeSet<_> = spec
-        .admins
-        .iter()
-        .filter_map(|name| spec.device(name).map(|device| device.fingerprint))
-        .collect();
-    before.difference(&after).copied().collect()
-}
-
-fn with_spec(
-    parent: &TrustState,
-    spec: &ClusterSpec,
-    mut certificates: BTreeMap<Fingerprint, PublicKey>,
-    demoted: &BTreeSet<Fingerprint>,
-) -> TrustState {
-    certificates.retain(|fp, _| !demoted.contains(fp));
-    TrustState {
-        root: parent.root.clone(),
-        spec: Arc::new(spec.clone()),
-        certificates,
-    }
-}
-
-fn signers<'a>(keys: impl IntoIterator<Item = &'a PublicKey>) -> BTreeMap<Fingerprint, PublicKey> {
-    keys.into_iter()
-        .map(|key| (key.fingerprint(), key.clone()))
-        .collect()
-}
-
-/// The root plus every effective admin whose certificate key is known.
-fn authorities(state: &TrustState, effective: &EffectiveSpec) -> BTreeMap<Fingerprint, PublicKey> {
-    let admins = effective
-        .admins
-        .iter()
-        .filter_map(|fp| state.certificates.get(fp));
-    signers(admins.chain([&state.root]))
-}
-
-/// Every signature must come from an allowed signer and verify; at least one is required.
-fn check_signatures(
-    entry: &Entry,
-    hash: LogHash,
-    allowed: &BTreeMap<Fingerprint, PublicKey>,
-) -> Result<(), LogError> {
-    let signatures = entry.signatures.entries();
-    if signatures.is_empty() {
-        return Err(LogError::Unsigned);
-    }
-    let mut seen = BTreeSet::new();
-    for (signer, signature) in signatures {
-        if !seen.insert(*signer) {
-            return Err(LogError::DuplicateSigner(*signer));
-        }
-        let key = allowed.get(signer).ok_or(LogError::UnauthorizedSigner {
-            signer: *signer,
-            kind: entry.body.kind(),
-        })?;
-        verify(key, SIGNATURE_DOMAIN, hash.as_bytes(), signature)?;
-    }
-    Ok(())
-}
-
-fn check_spec(
-    spec: &ClusterSpec,
-    parent: LogHash,
-    certificates: &BTreeMap<Fingerprint, PublicKey>,
-) -> Result<(), LogError> {
-    spec.validate()?;
-    match spec.base {
-        None => return Err(LogError::MissingBase),
-        Some(base) if base != parent => return Err(LogError::StaleBase { base, head: parent }),
-        Some(_) => {}
-    }
-    for name in &spec.admins {
-        let certified = spec
-            .device(name)
-            .is_some_and(|device| certificates.contains_key(&device.fingerprint));
-        if !certified {
-            return Err(LogError::AdminNotCertified(name.clone()));
-        }
-    }
-    Ok(())
 }

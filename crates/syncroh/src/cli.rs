@@ -73,6 +73,8 @@ pub enum Command {
     #[command(subcommand)]
     Admin(AdminCommand),
     #[command(subcommand)]
+    Root(RootCommand),
+    #[command(subcommand)]
     Config(ConfigCommand),
     #[command(subcommand)]
     Conflict(ConflictCommand),
@@ -178,6 +180,21 @@ pub enum AdminCommand {
     },
     /// Take a device's admin role away
     Demote { name: String },
+}
+
+/// The cluster's root key, held as the 24 recovery words
+#[derive(Debug, Subcommand)]
+pub enum RootCommand {
+    /// Replace the root key: signs a rotation with the current and new recovery words, shows
+    /// the new words once, and re-pins this device's syncroh.toml when it is writable
+    Rotate {
+        /// Read the current recovery words from this file instead of asking (automation)
+        #[arg(long, value_name = "FILE")]
+        words_file: Option<PathBuf>,
+        /// Read the new recovery words from this file instead of generating them (automation)
+        #[arg(long, value_name = "FILE")]
+        new_words_file: Option<PathBuf>,
+    },
 }
 
 /// Configuration files

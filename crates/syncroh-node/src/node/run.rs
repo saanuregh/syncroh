@@ -130,6 +130,8 @@ pub(super) struct EngineParts {
     pub(super) key: Arc<SigningKey>,
     pub(super) backend: KeyBackend,
     pub(super) config: Config,
+    /// The cluster ID: the log's genesis root, or before enrollment [`Config::cluster_id`].
+    pub(super) cluster_id: Fingerprint,
     pub(super) watch: WatchSettings,
     pub(super) locator: Locator,
 }
@@ -142,6 +144,7 @@ pub(super) struct Engine {
     pub(super) backend: KeyBackend,
     pub(super) spec: EffectiveSpec,
     pub(super) config: Config,
+    pub(super) cluster_id: Fingerprint,
     pub(super) watch: WatchSettings,
     pub(super) folders: BTreeMap<String, FolderRuntime>,
     pub(super) peers: Peers,
@@ -183,6 +186,7 @@ impl Engine {
             backend: parts.backend,
             spec,
             config: parts.config.clone(),
+            cluster_id: parts.cluster_id,
             watch: parts.watch,
             folders: BTreeMap::new(),
             peers: Peers::default(),

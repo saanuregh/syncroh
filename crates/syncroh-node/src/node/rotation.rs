@@ -1,0 +1,137 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The cluster's identity across root rotations (plan M2 decisions 7-9, 22): `root rotate`,
+//! the cluster ID taken from the stored log, and the version gate for entries that need a
+//! newer protocol. As with admin certificates, both root keys stay in the CLI's process; the
+//! node only verifies and appends the signed rotation.
+
+use std::sync::Arc;
+
+use syncroh_core::crypto::Fingerprint;
+use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash};
+
+use super::admin::extend;
+use super::control::Control;
+use super::{Node, NodeError};
+use crate::config::Config;
+use crate::store::Store;
+use crate::transport::blocking;
+
+/// The protocol version a root rotation needs from every member, and raises `min_version` to.
+const ROTATION_VERSION: u32 = 2;
+
+/// What `root rotate` must sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationPlan {
+    /// The current log head, the rotation's parent.
+    pub head: LogHash,
+    /// The root on the head's branch, which must sign the rotation with the new root.
+    pub root: Fingerprint,
+    /// The genesis root's fingerprint, which stays the cluster ID.
+    pub cluster_id: Fingerprint,
+}
+
+impl Node {
+    /// The root fingerprint this node verifies the log from (`cluster.root` at start).
+    pub fn pinned_root(&self) -> Fingerprint {
+        self.root
+    }
+
+    /// Checks that a rotation can be appended now and names what to sign.
+    pub async fn rotation_plan(&self) -> Result<RotationPlan, NodeError> {
+        let gate = self.version_gate(ROTATION_VERSION);
+        let log = self.log().await?;
+        check_rotation_allowed(&log, gate)?;
+        Ok(RotationPlan {
+            head: log.head(),
+            root: log.head_root(),
+            cluster_id: log.cluster_id(),
+        })
+    }
+
+    /// Appends a rotation signed in the CLI by the head's root and the new root. It must
+    /// extend the head.
+    pub async fn apply_rotation(&self, entry: Entry) -> Result<Entry, NodeError> {
+        if !matches!(entry.body, EntryBody::RootRotate { .. }) {
+            return Err(NodeError::BadRootEntries(
+                "the entry is not a root rotation",
+            ));
+        }
+        let gate = self.version_gate(ROTATION_VERSION);
+        let _applying = self.applying.lock().await;
+        let (store, root) = (self.store.clone(), self.root);
+        let entry = blocking(move || -> Result<Entry, NodeError> {
+            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
+            check_rotation_allowed(&log, gate)?;
+            extend(&mut log, &entry)?;
+            store.put_log_entries(std::slice::from_ref(&entry))?;
+            Ok(entry)
+        })
+        .await?;
+        if self.transport.reload_log().await? {
+            let spec = self.transport.spec();
+            let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
+        }
+        Ok(entry)
+    }
+
+    /// `Ok` when an entry needing protocol `version` may be created as far as the members go:
+    /// always for version 1, otherwise when [`Node::all_members_support`] says so. Callers
+    /// apply it only while the log's `min_version` is still below `version`, since the gate
+    /// guards the first such entry (decision 22).
+    pub(super) fn version_gate(&self, version: u32) -> Result<(), NodeError> {
+        if version <= 1 {
+            return Ok(());
+        }
+        let protocol = u16::try_from(version).unwrap_or(u16::MAX);
+        self.all_members_support(protocol)
+            .map_err(|lagging| NodeError::MembersMustUpgrade { version, lagging })
+    }
+}
+
+/// Fails with `gate`'s error while the head's `min_version` is below `version`.
+pub(super) fn gate_below(
+    log: &Log,
+    version: u32,
+    gate: Result<(), NodeError>,
+) -> Result<(), NodeError> {
+    if log.head_spec().min_version < version {
+        gate?;
+    }
+    Ok(())
+}
+
+fn check_rotation_allowed(log: &Log, gate: Result<(), NodeError>) -> Result<(), NodeError> {
+    if log.fork().is_some() {
+        return Err(LogError::Forked.into());
+    }
+    gate_below(log, ROTATION_VERSION, gate)
+}
+
+/// The cluster ID this node runs with: its stored log's genesis root once it holds a log
+/// (a configured `cluster.id` must agree), otherwise [`Config::cluster_id`].
+pub(super) async fn cluster_id(
+    store: &Arc<Store>,
+    config: &Config,
+) -> Result<Fingerprint, NodeError> {
+    let (store, configured, fallback) = (store.clone(), config.cluster_id, config.cluster_id());
+    blocking(move || {
+        let entries = store.log_entries()?;
+        let Some(genesis) = entries.first() else {
+            return Ok(fallback);
+        };
+        let log = Log::from_genesis(genesis)?;
+        match configured {
+            Some(configured) if configured != log.cluster_id() => {
+                Err(NodeError::ClusterIdMismatch {
+                    configured,
+                    log: log.cluster_id(),
+                })
+            }
+            _ => Ok(log.cluster_id()),
+        }
+    })
+    .await
+}

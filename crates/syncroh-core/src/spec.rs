@@ -49,6 +49,8 @@ pub enum SpecError {
     ReceiveOnlyNotMember { folder: String, device: String },
     #[error("approvals must be at least 1 and at most the number of admins, got {0}")]
     InvalidApprovals(u32),
+    #[error("min_version must be at least 1")]
+    InvalidMinVersion,
     #[error("policy file name {0:?} must end in .cedar and contain no path separator")]
     InvalidPolicyName(String),
 }
@@ -76,6 +78,9 @@ pub struct ClusterSpec {
     pub folders: Vec<FolderEntry>,
     pub approvals: u32,
     pub policies: Vec<PolicyFile>,
+    /// The protocol version every member must run. Only version-2 log entries carry it
+    /// (`log::Entry`); a version-1 entry's spec reads as 1.
+    pub min_version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +120,8 @@ struct RawSpec {
     base: Option<String>,
     #[serde(default = "default_approvals")]
     approvals: u32,
+    #[serde(default = "default_min_version")]
+    min_version: u32,
     #[serde(default)]
     admins: Vec<String>,
     #[serde(default, rename = "device")]
@@ -146,6 +153,10 @@ struct RawFolder {
 }
 
 fn default_approvals() -> u32 {
+    1
+}
+
+fn default_min_version() -> u32 {
     1
 }
 
@@ -206,6 +217,7 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
             .collect(),
         approvals: raw.approvals,
         policies,
+        min_version: raw.min_version,
     };
     spec.validate()?;
     Ok(spec)
@@ -243,6 +255,7 @@ impl ClusterSpec {
             folders: Vec::new(),
             approvals: 1,
             policies: Vec::new(),
+            min_version: 1,
         }
     }
 
@@ -317,6 +330,9 @@ impl ClusterSpec {
         }
         if self.approvals == 0 || self.approvals as usize > self.admins.len().max(1) {
             return Err(SpecError::InvalidApprovals(self.approvals));
+        }
+        if self.min_version == 0 {
+            return Err(SpecError::InvalidMinVersion);
         }
         let mut policy_names = BTreeSet::new();
         for policy in &self.policies {

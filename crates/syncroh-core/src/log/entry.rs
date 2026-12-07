@@ -7,14 +7,22 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::LogError;
 use crate::crypto::{FINGERPRINT_LEN, Fingerprint, PublicKey, SignatureList, SigningKey, sha384};
-use crate::spec::{ClusterSpec, FINGERPRINT_PREFIX, SpecError, decode_hex};
+use crate::spec::{
+    ClusterSpec, DeviceEntry, FINGERPRINT_PREFIX, FolderEntry, PolicyFile, SpecError, decode_hex,
+};
 use crate::wire;
 
-pub const ENTRY_VERSION: u32 = 1;
+/// The newest entry version this build reads and writes. New entries use the lowest version
+/// that can carry them ([`EntryBody::needed_version`]).
+pub const ENTRY_VERSION: u32 = 2;
+/// The M1 entry version.
+pub const FIRST_VERSION: u32 = 1;
 const ENTRY_HASH_PREFIX: &[u8] = b"syncroh/log-entry/v1\0";
 pub(super) const SIGNATURE_DOMAIN: &str = "log-entry";
 
@@ -70,8 +78,11 @@ impl<'de> Deserialize<'de> for LogHash {
     }
 }
 
+/// A log entry's body. `S` is how its spec is encoded: [`ClusterSpec`] in entries of version 2
+/// and later, `SpecV1` (without `min_version`) in version-1 entries, so M1 bytes and hashes
+/// never change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EntryBody {
+pub enum EntryBodyOf<S> {
     Genesis {
         #[serde(with = "wire::public_key")]
         root: PublicKey,
@@ -88,17 +99,18 @@ pub enum EntryBody {
         device: Fingerprint,
     },
     SpecUpdate {
-        spec: ClusterSpec,
+        spec: S,
     },
     Merge {
         other_parent: LogHash,
-        spec: ClusterSpec,
+        spec: S,
     },
     Snapshot {
         head: LogHash,
         /// Encoded entries, kept as bytes so decoding never recurses into nested snapshots.
         retained: Vec<Vec<u8>>,
     },
+    /// Signed by the branch's current root and by `new_root`.
     RootRotate {
         #[serde(with = "wire::public_key")]
         new_root: PublicKey,
@@ -111,41 +123,188 @@ pub enum EntryBody {
     },
 }
 
-impl EntryBody {
+pub type EntryBody = EntryBodyOf<ClusterSpec>;
+
+impl<S> EntryBodyOf<S> {
     pub fn kind(&self) -> &'static str {
         match self {
-            EntryBody::Genesis { .. } => "genesis",
-            EntryBody::AdminCert { .. } => "admin certificate",
-            EntryBody::AdminRevoke { .. } => "admin revocation",
-            EntryBody::SpecUpdate { .. } => "spec update",
-            EntryBody::Merge { .. } => "merge",
-            EntryBody::Snapshot { .. } => "snapshot",
-            EntryBody::RootRotate { .. } => "root rotation",
-            EntryBody::TombstoneAck { .. } => "tombstone acknowledgement",
+            EntryBodyOf::Genesis { .. } => "genesis",
+            EntryBodyOf::AdminCert { .. } => "admin certificate",
+            EntryBodyOf::AdminRevoke { .. } => "admin revocation",
+            EntryBodyOf::SpecUpdate { .. } => "spec update",
+            EntryBodyOf::Merge { .. } => "merge",
+            EntryBodyOf::Snapshot { .. } => "snapshot",
+            EntryBodyOf::RootRotate { .. } => "root rotation",
+            EntryBodyOf::TombstoneAck { .. } => "tombstone acknowledgement",
+        }
+    }
+
+    fn map_spec<T>(self, convert: impl Fn(S) -> T) -> EntryBodyOf<T> {
+        match self {
+            EntryBodyOf::Genesis { root, cluster_name } => {
+                EntryBodyOf::Genesis { root, cluster_name }
+            }
+            EntryBodyOf::AdminCert { device, key } => EntryBodyOf::AdminCert { device, key },
+            EntryBodyOf::AdminRevoke { device } => EntryBodyOf::AdminRevoke { device },
+            EntryBodyOf::SpecUpdate { spec } => EntryBodyOf::SpecUpdate {
+                spec: convert(spec),
+            },
+            EntryBodyOf::Merge { other_parent, spec } => EntryBodyOf::Merge {
+                other_parent,
+                spec: convert(spec),
+            },
+            EntryBodyOf::Snapshot { head, retained } => EntryBodyOf::Snapshot { head, retained },
+            EntryBodyOf::RootRotate { new_root } => EntryBodyOf::RootRotate { new_root },
+            EntryBodyOf::TombstoneAck {
+                device,
+                folder,
+                seq,
+            } => EntryBodyOf::TombstoneAck {
+                device,
+                folder,
+                seq,
+            },
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl EntryBody {
+    /// The lowest entry version that can carry this body: 2 for a root rotation or a spec
+    /// whose `min_version` is above 1, otherwise 1.
+    pub fn needed_version(&self) -> u32 {
+        match self {
+            EntryBody::RootRotate { .. } => 2,
+            EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. }
+                if spec.min_version > FIRST_VERSION =>
+            {
+                2
+            }
+            _ => FIRST_VERSION,
+        }
+    }
+
+    fn to_v1(&self) -> EntryBodyOf<SpecV1> {
+        self.clone().map_spec(SpecV1::from)
+    }
+}
+
+/// A spec as version-1 entries encode it: [`ClusterSpec`] without `min_version`.
+#[derive(Serialize, Deserialize)]
+struct SpecV1 {
+    format: u32,
+    base: Option<LogHash>,
+    devices: Vec<DeviceEntry>,
+    admins: Vec<String>,
+    folders: Vec<FolderEntry>,
+    approvals: u32,
+    policies: Vec<PolicyFile>,
+}
+
+impl From<ClusterSpec> for SpecV1 {
+    fn from(spec: ClusterSpec) -> SpecV1 {
+        SpecV1 {
+            format: spec.format,
+            base: spec.base,
+            devices: spec.devices,
+            admins: spec.admins,
+            folders: spec.folders,
+            approvals: spec.approvals,
+            policies: spec.policies,
+        }
+    }
+}
+
+impl From<SpecV1> for ClusterSpec {
+    fn from(spec: SpecV1) -> ClusterSpec {
+        ClusterSpec {
+            format: spec.format,
+            base: spec.base,
+            devices: spec.devices,
+            admins: spec.admins,
+            folders: spec.folders,
+            approvals: spec.approvals,
+            policies: spec.policies,
+            min_version: FIRST_VERSION,
+        }
+    }
+}
+
+/// Encoded as version, parent, body and signatures in that order; the body's layout depends on
+/// the version (see [`EntryBodyOf`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub version: u32,
     pub parent: LogHash,
     pub body: EntryBody,
-    #[serde(with = "wire::signature_list")]
     pub signatures: SignatureList,
 }
 
+const ENTRY_FIELDS: [&str; 4] = ["version", "parent", "body", "signatures"];
+
+impl Serialize for Entry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("Entry", ENTRY_FIELDS.len())?;
+        fields.serialize_field("version", &self.version)?;
+        fields.serialize_field("parent", &self.parent)?;
+        if self.version == FIRST_VERSION {
+            fields.serialize_field("body", &self.body.to_v1())?;
+        } else {
+            fields.serialize_field("body", &self.body)?;
+        }
+        fields.serialize_field("signatures", &self.signatures)?;
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Entry, D::Error> {
+        deserializer.deserialize_struct("Entry", &ENTRY_FIELDS, EntryVisitor)
+    }
+}
+
+struct EntryVisitor;
+
+impl<'de> Visitor<'de> for EntryVisitor {
+    type Value = Entry;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a log entry")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Entry, A::Error> {
+        let missing = |index| A::Error::invalid_length(index, &self);
+        let version: u32 = seq.next_element()?.ok_or_else(|| missing(0))?;
+        let parent = seq.next_element()?.ok_or_else(|| missing(1))?;
+        let body = if version == FIRST_VERSION {
+            seq.next_element::<EntryBodyOf<SpecV1>>()?
+                .map(|body| body.map_spec(ClusterSpec::from))
+        } else {
+            seq.next_element::<EntryBody>()?
+        };
+        let body = body.ok_or_else(|| missing(2))?;
+        let signatures = seq.next_element()?.ok_or_else(|| missing(3))?;
+        Ok(Entry {
+            version,
+            parent,
+            body,
+            signatures,
+        })
+    }
+}
+
 #[derive(Serialize)]
-struct HashedFields<'a> {
+struct HashedFields<'a, S> {
     version: u32,
     parent: &'a LogHash,
-    body: &'a EntryBody,
+    body: &'a EntryBodyOf<S>,
 }
 
 impl Entry {
+    /// An unsigned entry at the lowest version that can carry `body`, so entries an M1 device
+    /// can read stay readable by it.
     pub fn new(parent: LogHash, body: EntryBody) -> Entry {
         Entry {
-            version: ENTRY_VERSION,
+            version: body.needed_version(),
             parent,
             body,
             signatures: SignatureList::new(),
@@ -155,12 +314,19 @@ impl Entry {
     /// SHA-384 over a domain prefix and the postcard encoding of version, parent and body.
     /// Signatures are outside the hash, so co-signers can be added later (decision 45).
     pub fn hash(&self) -> Result<LogHash, LogError> {
-        let fields = HashedFields {
-            version: self.version,
-            parent: &self.parent,
-            body: &self.body,
+        let encoded = if self.version == FIRST_VERSION {
+            postcard::to_allocvec(&HashedFields {
+                version: self.version,
+                parent: &self.parent,
+                body: &self.body.to_v1(),
+            })?
+        } else {
+            postcard::to_allocvec(&HashedFields {
+                version: self.version,
+                parent: &self.parent,
+                body: &self.body,
+            })?
         };
-        let encoded = postcard::to_allocvec(&fields)?;
         Ok(LogHash(sha384(&[ENTRY_HASH_PREFIX, &encoded])))
     }
 
@@ -189,7 +355,7 @@ impl Entry {
 }
 
 pub(super) fn check_version(version: u32) -> Result<(), LogError> {
-    if version == ENTRY_VERSION {
+    if (FIRST_VERSION..=ENTRY_VERSION).contains(&version) {
         Ok(())
     } else {
         Err(LogError::UnknownVersion(version))

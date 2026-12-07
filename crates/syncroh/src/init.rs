@@ -37,7 +37,7 @@ use syncroh_node::syncroh_core::log::{Entry, EntryBody, Log, LogHash};
 use syncroh_node::syncroh_core::spec::{ClusterSpec, DeviceEntry};
 
 use crate::paths::Paths;
-use crate::words;
+use crate::words::{self, NewWords};
 
 /// What `syncroh.toml` holds before `init`.
 enum Current {
@@ -54,7 +54,7 @@ pub fn init(
     cluster_name: &str,
 ) -> Result<()> {
     if words_file.is_none() {
-        words::check_terminal()?;
+        words::check_terminal(NewWords::Cluster)?;
     }
     let current = read_current(&paths.config)?;
     if let (Current::Rooted(config), None) = (&current, words_file) {
@@ -110,7 +110,7 @@ pub fn init(
         Some(path) => words::read_words_file(path)?,
         None => {
             let seed = Seed::generate()?;
-            words::show_and_confirm(&seed)?;
+            words::show_and_confirm(&seed, NewWords::Cluster)?;
             seed
         }
     };
@@ -124,12 +124,12 @@ pub fn init(
                 root: existing.cluster_root,
             });
         }
-        Current::Rooted(existing) if existing.cluster_id != root_fp => {
+        Current::Rooted(existing) if existing.cluster_id.is_some_and(|id| id != root_fp) => {
             bail!(
                 "{} sets cluster.id = \"{}\", but a new cluster's ID is its root; remove \
                  cluster.id there",
                 paths.config.display(),
-                fingerprint_text(&existing.cluster_id)
+                fingerprint_text(&existing.cluster_id())
             );
         }
         _ => plan_config(paths, &current, new_file_name.as_deref(), &root_fp)?,

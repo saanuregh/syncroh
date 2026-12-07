@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The 24 recovery words (decision 10): shown once by `init`, typed back when the root key is
-//! needed. They are only ever on the terminal or in a `--words-file` the user controls; the
+//! The 24 recovery words (decision 10): shown once by `init` and by `root rotate` for the new
+//! root, typed back when the root key is needed. They are only ever on the terminal or in a `--words-file` the user controls; the
 //! seed they encode is wiped after use and never stored. Typed words are never echoed.
 
 use std::io::{self, IsTerminal, Write};
@@ -203,19 +203,59 @@ fn watch_signals() -> Result<()> {
     Ok(())
 }
 
+/// Which command shows new recovery words, for the text around them.
+#[derive(Clone, Copy, Debug)]
+pub enum NewWords {
+    /// `init`, for a new cluster's root.
+    Cluster,
+    /// `root rotate`, for the root that replaces the current one.
+    Rotation,
+}
+
+impl NewWords {
+    fn key(self) -> &'static str {
+        match self {
+            NewWords::Cluster => "the new cluster's root key",
+            NewWords::Rotation => "the cluster's new root key",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            NewWords::Cluster => "init",
+            NewWords::Rotation => "root rotate",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            NewWords::Cluster => "--words-file",
+            NewWords::Rotation => "--new-words-file",
+        }
+    }
+
+    fn unchanged(self) -> &'static str {
+        match self {
+            NewWords::Cluster => "no cluster was created",
+            NewWords::Rotation => "the root was not rotated",
+        }
+    }
+}
+
 /// Shows a new seed's words once and has the user type some of them back. Only on a terminal,
 /// so the words never land in a pipe or a log.
-pub fn show_and_confirm(seed: &Seed) -> Result<()> {
-    check_terminal()?;
+pub fn show_and_confirm(seed: &Seed, purpose: NewWords) -> Result<()> {
+    check_terminal(purpose)?;
     watch_signals()?;
     pending().words_on_screen = true;
     let words = seed_to_words(seed);
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "Recovery words for the new cluster's root key. Write them down and keep them offline.\n\
+        "Recovery words for {}. Write them down and keep them offline.\n\
          They are shown only now, and syncroh never stores them; adding an admin or replacing\n\
-         lost admins needs them.\n"
+         lost admins needs them.\n",
+        purpose.key()
     )?;
     for row in 0..WORD_COUNT / 4 {
         let line: Vec<String> = (0..4)
@@ -229,13 +269,13 @@ pub fn show_and_confirm(seed: &Seed) -> Result<()> {
     writeln!(out)?;
     drop(out);
     // The screen is cleared however the confirmation ends, so the words do not stay visible.
-    let confirmed = confirm(&words);
+    let confirmed = confirm(&words, purpose);
     clear_screen()?;
     pending().words_on_screen = false;
     confirmed
 }
 
-fn confirm(words: &[&str; WORD_COUNT]) -> Result<()> {
+fn confirm(words: &[&str; WORD_COUNT], purpose: NewWords) -> Result<()> {
     for position in confirm_positions()? {
         let mut attempts = 0;
         loop {
@@ -247,7 +287,7 @@ fn confirm(words: &[&str; WORD_COUNT]) -> Result<()> {
             }
             attempts += 1;
             if attempts == 3 {
-                bail!("the words did not match; no cluster was created");
+                bail!("the words did not match; {}", purpose.unchanged());
             }
             out!("That is not word {}; try again.", position + 1);
         }
@@ -255,11 +295,14 @@ fn confirm(words: &[&str; WORD_COUNT]) -> Result<()> {
     Ok(())
 }
 
-/// Fails unless [`show_and_confirm`] can run, so `init` can refuse before it changes anything.
-pub fn check_terminal() -> Result<()> {
+/// Fails unless [`show_and_confirm`] can run, so a command can refuse before it changes
+/// anything.
+pub fn check_terminal(purpose: NewWords) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
-            "init shows the recovery words only on a terminal; run it in one, or pass --words-file"
+            "{} shows the recovery words only on a terminal; run it in one, or pass {}",
+            purpose.command(),
+            purpose.flag()
         );
     }
     Ok(())

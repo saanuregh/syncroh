@@ -94,6 +94,9 @@ pub fn render(spec: &ClusterSpec) -> String {
     if spec.approvals != 1 {
         let _ = writeln!(text, "approvals = {}", spec.approvals);
     }
+    if spec.min_version != 1 {
+        let _ = writeln!(text, "min_version = {}", spec.min_version);
+    }
     let _ = writeln!(text, "admins = {}", list(&spec.admins));
     for device in &spec.devices {
         let _ = write!(
@@ -256,6 +259,12 @@ pub fn diff(old: &ClusterSpec, new: &ClusterSpec) -> Vec<String> {
         lines.push(format!(
             "~ approvals {} -> {}",
             old.approvals, new.approvals
+        ));
+    }
+    if old.min_version != new.min_version {
+        lines.push(format!(
+            "~ min_version {} -> {}",
+            old.min_version, new.min_version
         ));
     }
     let old_policies = by_name(&old.policies, |policy| &policy.name);

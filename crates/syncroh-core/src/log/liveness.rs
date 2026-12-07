@@ -14,6 +14,9 @@
 //!   closed); a revoked admin's other entries, removals and revocations included, are inert.
 //! - Liveness and counting depend on each other, so the result is the well-founded fixpoint
 //!   (alternating fixpoint). Revocations left undecided count, which fails closed.
+//! - An entry signed by a rotated-away root that does not precede the rotation that counts
+//!   for this device's pin, and every entry built on one, is neither live nor counting
+//!   (`rotation.rs`).
 
 use std::collections::BTreeSet;
 
@@ -67,6 +70,7 @@ impl Bits {
 impl Log {
     /// Recomputes liveness, counting revocations, live tips and, if needed, the head.
     pub(super) fn evaluate(&mut self) {
+        self.tainted = self.tainted_entries();
         let mut low = BTreeSet::new();
         let high = loop {
             let high = self.counting_under(&low);
@@ -88,7 +92,7 @@ impl Log {
     fn counting_under(&self, counting: &BTreeSet<usize>) -> BTreeSet<usize> {
         let live = self.liveness(counting);
         (0..self.nodes.len())
-            .filter(|&r| !self.nodes[r].revokes.is_empty())
+            .filter(|&r| !self.nodes[r].revokes.is_empty() && !self.tainted.contains(r))
             .filter(|&r| {
                 let node = &self.nodes[r];
                 node.root_signed
@@ -111,7 +115,8 @@ impl Log {
         live[0] = true;
         for index in 1..self.nodes.len() {
             let node = &self.nodes[index];
-            live[index] = (node.root_signed || self.parents_live(index, &live))
+            live[index] = !self.tainted.contains(index)
+                && (node.root_signed || self.parents_live(index, &live))
                 && node
                     .signers
                     .iter()

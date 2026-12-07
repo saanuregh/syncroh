@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use syncroh_node::api::{
     Command, DeviceKey, FolderRow, PathSample, ReloadSummary, Reply, TrashRow, fingerprint_text,
 };
-use syncroh_node::config::Config;
+use syncroh_node::config::{self, Config};
 use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
 use syncroh_node::syncroh_core::crypto::Seed;
 use syncroh_node::text::hex;
@@ -48,6 +48,20 @@ pub fn status(paths: &Paths, verbose: bool) -> Result<()> {
     }
     if status.cluster_changes_conflict {
         out!("warning: cluster changes conflict; an admin must apply a merged spec");
+    }
+    if status.competing_root_rotations {
+        out!("warning: competing root rotations; cluster changes are frozen");
+    }
+    if let Some(root) = &status.root_rotated_to {
+        let nixos = if config::is_managed(&paths.config).unwrap_or(false) {
+            " (NixOS: services.syncroh.clusterRoot)"
+        } else {
+            ""
+        };
+        out!(
+            "warning: root rotated; update [cluster] root to {root}{nixos} (until then a leaked \
+             old root could still disrupt this device)"
+        );
     }
     if status.enrolled && status.admins.is_empty() {
         out!(

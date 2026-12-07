@@ -5,7 +5,8 @@
 //! What each API command does with the [`Node`]. Commands that change cluster relations
 //! (`device remove`, `folder share`, `admin demote`) edit the head's spec and apply it, as
 //! `cluster apply` would (decision 20); `admin promote` is composed by the CLI from
-//! `cluster export`, `PrepareAdminApply` and `ClusterApply`, since it needs the root.
+//! `cluster export`, `PrepareAdminApply` and `ClusterApply`, since it needs the root, and
+//! `root rotate` likewise from `PrepareRootRotate` and `RootRotate`.
 
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
@@ -87,6 +88,21 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
         }
         Command::ClusterApply { spec, root_signed } => apply(node, spec, root_signed).await,
         Command::ClusterStatus => cluster_status(node).await,
+        Command::PrepareRootRotate => {
+            let plan = node.rotation_plan().await.map_err(failed)?;
+            Ok(Reply::RotationPlan {
+                head: plan.head,
+                root: fingerprint_text(&plan.root),
+                cluster_id: fingerprint_text(&plan.cluster_id),
+            })
+        }
+        Command::RootRotate { entry } => {
+            let entry = node.apply_rotation(entry).await.map_err(failed)?;
+            Ok(Reply::Applied {
+                entries: 1,
+                head: entry.hash().map_err(failed)?.to_string(),
+            })
+        }
         Command::AdminDemote { name } => admin_demote(node, &name).await,
         Command::ConflictList { start } => conflict_list(node, start).await,
         Command::TrashList { folder, start } => trash_list(node, &folder, start).await,
@@ -162,7 +178,13 @@ async fn status(node: &Node) -> Answer {
             .as_ref()
             .map(|log| log.head_spec().admins)
             .unwrap_or_default(),
-        cluster_changes_conflict: log.is_some_and(|log| log.fork().is_some()),
+        cluster_changes_conflict: log.as_ref().is_some_and(|log| log.fork().is_some()),
+        root_rotated_to: log
+            .as_ref()
+            .map(Log::head_root)
+            .filter(|root| *root != node.pinned_root())
+            .map(|root| fingerprint_text(&root)),
+        competing_root_rotations: log.is_some_and(|log| log.competing_rotations()),
     }))
 }
 

@@ -9,8 +9,8 @@
 //! secret value.
 //!
 //! A config that is read-only, such as one generated into the Nix store, is managed
-//! declaratively: [`prepare_add_folder`], [`remove_folder`] and [`prepare_cluster_root`] refuse
-//! to edit it
+//! declaratively: [`prepare_add_folder`], [`remove_folder`], [`prepare_cluster_root`] and
+//! [`prepare_rotated_root`] refuse to edit it
 //! ([`ConfigError::Managed`]). Read-only means no write permission bit is set, or this process
 //! may not write the file (a read-only mount answers `EROFS` even to root). Edits to an
 //! unmanaged file go through `toml_edit`, so comments and layout survive, and replace the file
@@ -38,7 +38,8 @@ use crate::transport::Relays;
 mod edit;
 
 pub use edit::{
-    PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_new_config, remove_folder,
+    PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_new_config,
+    prepare_rotated_root, remove_folder,
 };
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
@@ -88,10 +89,12 @@ pub struct Config {
     pub device: DeviceConfig,
     /// `cluster.root`: the pinned root key fingerprint the membership log must verify from.
     pub cluster_root: Fingerprint,
-    /// `cluster.id`: the cluster's genesis root fingerprint, which never changes. Hellos and
-    /// batch signatures bind it. Defaults to `cluster.root`, which it equals until the root is
-    /// rotated.
-    pub cluster_id: Fingerprint,
+    /// `cluster.id` when set: the cluster's genesis root fingerprint, which never changes.
+    /// Hellos and batch signatures bind it. A device that holds a log takes the ID from the
+    /// log's genesis and refuses to start when this disagrees; before enrollment
+    /// [`Config::cluster_id`] falls back to `cluster.root`, so it is needed only to enroll a
+    /// device pinned to a rotated root.
+    pub cluster_id: Option<Fingerprint>,
     pub network: NetworkSettings,
     pub folders: Vec<FolderConfig>,
 }
@@ -152,6 +155,11 @@ impl Config {
             source,
         })?;
         Config::parse(&text, path)
+    }
+
+    /// The cluster ID before this device holds a log: `cluster.id`, or else `cluster.root`.
+    pub fn cluster_id(&self) -> Fingerprint {
+        self.cluster_id.unwrap_or(self.cluster_root)
     }
 
     /// Parses `text`; `path` only names the file in errors.
@@ -302,10 +310,10 @@ impl RawConfig {
         let cluster_root = parse_fingerprint(&self.cluster.root)
             .map_err(|error| invalid(format!("cluster.root: {error}")))?;
         let cluster_id = match &self.cluster.id {
-            Some(id) => {
-                parse_fingerprint(id).map_err(|error| invalid(format!("cluster.id: {error}")))?
-            }
-            None => cluster_root,
+            Some(id) => Some(
+                parse_fingerprint(id).map_err(|error| invalid(format!("cluster.id: {error}")))?,
+            ),
+            None => None,
         };
         let relays = match self.network.relays {
             RawRelays::Name(name) if name == "n0" => Relays::N0,
@@ -481,12 +489,13 @@ mod tests {
     fn cluster_id_defaults_to_the_root() {
         let (root, id) = (fingerprint_text("ab"), fingerprint_text("cd"));
         let config = parse(&format!("root = {root:?}\n")).unwrap();
-        assert_eq!(config.cluster_id, config.cluster_root);
+        assert_eq!(config.cluster_id, None);
+        assert_eq!(config.cluster_id(), config.cluster_root);
         assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
 
         let config = parse(&format!("root = {root:?}\nid = {id:?}\n")).unwrap();
         assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
-        assert_eq!(config.cluster_id, parse_fingerprint(&id).unwrap());
+        assert_eq!(config.cluster_id(), parse_fingerprint(&id).unwrap());
 
         let error = parse(&format!("root = {root:?}\nid = \"sha384:12\"\n")).unwrap_err();
         assert!(error.to_string().contains("cluster.id"), "{error}");

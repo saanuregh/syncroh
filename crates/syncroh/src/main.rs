@@ -19,6 +19,7 @@ mod commands;
 mod daemon;
 mod init;
 mod paths;
+mod root;
 mod spec_dir;
 mod words;
 
@@ -61,6 +62,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Folder(command) => commands::folder(&paths, command),
         Command::Cluster(command) => cluster::cluster(&paths, command),
         Command::Admin(command) => commands::admin(&paths, command),
+        Command::Root(command) => root::root(&paths, command),
         Command::Config(command) => cluster::config(&paths, command),
         Command::Conflict(command) => commands::conflict(&paths, command),
         Command::Trash(command) => commands::trash(&paths, command),

@@ -98,6 +98,35 @@ pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedE
     })
 }
 
+/// Re-pins `cluster.root` to `root` after `syncroh root rotate`, keeping comments, and sets
+/// `cluster.id` to `cluster_id` unless the file already names it. Returns the edited file,
+/// written only by [`PreparedEdit::commit`].
+pub fn prepare_rotated_root(
+    path: &Path,
+    root: &Fingerprint,
+    cluster_id: &Fingerprint,
+) -> Result<PreparedEdit, ConfigError> {
+    prepare(path, |doc| {
+        let cluster = doc
+            .entry("cluster")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(EditRefusal::NotClusterTable)?;
+        let id = format!("sha384:{cluster_id}");
+        match cluster.get("id").and_then(Item::as_str) {
+            Some(existing) if existing != id => {
+                return Err(EditRefusal::OtherClusterId(existing.to_owned()));
+            }
+            Some(_) => {}
+            None => {
+                cluster.insert("id", value(id));
+            }
+        }
+        cluster.insert("root", value(format!("sha384:{root}")));
+        Ok(())
+    })
+}
+
 /// A new `syncroh.toml` naming this device and pinning `root` as root and cluster ID,
 /// validated, written only by [`PreparedEdit::commit`], which refuses to replace a file that
 /// appeared meanwhile.
@@ -256,7 +285,7 @@ fn prepare(
         },
         EditRefusal::OtherClusterId(id) => ConfigError::Invalid {
             path: path.to_owned(),
-            message: format!("cluster.id {id:?} names another cluster than the new root"),
+            message: format!("cluster.id {id:?} names another cluster"),
         },
         EditRefusal::Exists(id) => ConfigError::FolderExists {
             path: path.to_owned(),

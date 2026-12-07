@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Headless enrollment (decision 26): a connection while this device holds no membership log,
-//! only the root fingerprint pinned in `syncroh.toml`. Either side may have dialed.
+//! only the root fingerprint pinned in `syncroh.toml` and the cluster ID (`cluster.id`, by
+//! default the pin). Either side may have dialed.
 //!
 //! **A member dials** ([`accept`]) once an admin applied a spec listing this device, and runs
 //! its normal setup unchanged. This side:
@@ -31,9 +32,10 @@
 //!
 //! Both directions then share the rest ([`receive_log`]):
 //!
-//! 4. ask for the peer's whole log and verify it from the pinned root, one frame at a time
-//!    within the usual entry, size and exchange limits; every head the peer announced must be
-//!    in it;
+//! 4. ask for the peer's whole log and verify it from a genesis whose root is the cluster ID,
+//!    one frame at a time within the usual entry, size and exchange limits; the pinned root
+//!    must be the genesis root or one the log rotated to, and every head the peer announced
+//!    must be in it;
 //! 5. require that the log's effective spec lists the peer (the hello key's fingerprint with
 //!    the TLS EndpointId) and this device (its fingerprint with its own EndpointId).
 //!
@@ -159,7 +161,7 @@ async fn receive_log(
     let Some(Message::LogRequest { have: None }) = read_frame(&mut recv).await? else {
         return Err(SessionError::Unexpected("expected an empty log request"));
     };
-    let (log, entries) = read_log(&mut recv, shared.root).await?;
+    let (log, entries) = read_log(&mut recv, shared.root, shared.cluster_id).await?;
 
     let hashes: Vec<LogHash> = entries.iter().map(Entry::hash).collect::<Result<_, _>>()?;
     if heads.iter().any(|head| !hashes.contains(head)) {
@@ -195,11 +197,13 @@ async fn receive_log(
     go_live(shared, link, recv).await
 }
 
-/// Reads the whole log the dialer sends, verifying each frame from the pinned root before the
-/// next is read.
+/// Reads the whole log the dialer sends, verifying each frame from a genesis whose root is the
+/// cluster ID before the next is read, then checks that the pinned root is the genesis root
+/// or one the log rotated to.
 async fn read_log(
     recv: &mut RecvStream,
     root: Fingerprint,
+    cluster_id: Fingerprint,
 ) -> Result<(Log, Vec<Entry>), SessionError> {
     let mut intake = Intake::default();
     let mut log: Option<Log> = None;
@@ -208,9 +212,10 @@ async fn read_log(
         match read_frame(recv).await? {
             Some(Message::LogEntries { entries: raw }) => {
                 let frame = intake.admit(&raw)?;
-                let verified =
-                    blocking(move || verify_frame(log, &root, &frame).map(|log| (log, frame)))
-                        .await?;
+                let verified = blocking(move || {
+                    verify_frame(log, &cluster_id, &frame).map(|log| (log, frame))
+                })
+                .await?;
                 log = Some(verified.0);
                 entries.extend(verified.1);
             }
@@ -218,16 +223,28 @@ async fn read_log(
             _ => return Err(SessionError::Unexpected("expected log entries")),
         }
     }
-    Ok((log.ok_or(LogError::Empty)?, entries))
+    let mut log = log.ok_or(LogError::Empty)?;
+    log.pin_to(&root)?;
+    Ok((log, entries))
 }
 
-fn verify_frame(log: Option<Log>, root: &Fingerprint, frame: &[Entry]) -> Result<Log, LogError> {
+fn verify_frame(
+    log: Option<Log>,
+    cluster_id: &Fingerprint,
+    frame: &[Entry],
+) -> Result<Log, LogError> {
     let mut rest = frame.iter();
     let mut log = match log {
         Some(log) => log,
         None => {
-            let genesis = rest.next().ok_or(LogError::Empty)?;
-            Log::verify_from_root(root, std::slice::from_ref(genesis))?
+            let log = Log::from_genesis(rest.next().ok_or(LogError::Empty)?)?;
+            if log.cluster_id() != *cluster_id {
+                return Err(LogError::WrongCluster {
+                    expected: *cluster_id,
+                    found: log.cluster_id(),
+                });
+            }
+            log
         }
     };
     for entry in rest {

@@ -48,6 +48,7 @@ receive_only = ["nas"]
 | `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. `diff` keeps an old `base` when the spec would undo later changes, unless given `--rebase`. |
 | `admins` | no | Device names that may change the cluster. Each one also needs a root-signed admin certificate, so adding an admin asks for the 24 recovery words. |
 | `approvals` | no, default 1 | How many admins must approve a change. From 1 up to the number of admins. Recorded now; enforced in a later release. |
+| `min_version` | no, default 1 | The protocol version every member must run, at least 1. `apply` refuses to raise it while a member has not connected to this device with that version since its daemon started, and it can never be lowered. A root rotation raises it to 2 by itself. |
 
 Unknown fields are errors, so a misspelt field cannot be silently ignored.
 

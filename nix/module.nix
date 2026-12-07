@@ -61,7 +61,10 @@ let
       name = cfg.deviceName;
     }
     // lib.optionalAttrs (cfg.keyFile != null) { key_file = keyFileSetting; };
-    cluster.root = cfg.clusterRoot;
+    cluster = {
+      root = cfg.clusterRoot;
+    }
+    // lib.optionalAttrs (cfg.clusterId != null) { id = cfg.clusterId; };
     network = networkSettings;
     folder = folderSettings;
   } cfg.extraSettings;
@@ -161,6 +164,17 @@ in
         The cluster root fingerprint, printed by `syncroh init`. To create a cluster on this
         machine, run `syncroh --system init --words-file <file>` as the service user with the
         daemon stopped; the words must belong to this root.
+      '';
+    };
+
+    clusterId = mkOption {
+      type = types.nullOr (types.strMatching "sha384:[0-9a-f]{96}");
+      default = null;
+      description = ''
+        The cluster ID: the genesis root fingerprint, which `syncroh init` printed as the first
+        root and which never changes. Needed only to enroll a new device after `syncroh root
+        rotate`, when `clusterRoot` is the rotated root; otherwise the ID is `clusterRoot`
+        before enrollment and the log's genesis root after it, which this must match.
       '';
     };
 

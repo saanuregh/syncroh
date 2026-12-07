@@ -128,3 +128,15 @@ impl<'de> Deserialize<'de> for Signature {
         signature::deserialize(d)
     }
 }
+
+impl Serialize for SignatureList {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        signature_list::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        signature_list::deserialize(d)
+    }
+}

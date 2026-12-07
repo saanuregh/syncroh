@@ -23,8 +23,10 @@ mod folder;
 mod locator;
 mod open;
 mod peers;
+mod rotation;
 mod run;
 mod scans;
+mod state_dir;
 mod sync;
 mod upgrade;
 
@@ -46,7 +48,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, ConfigError, FolderConfig};
-use crate::keys::{self, KeyBackend, KeyError};
+use crate::keys::{KeyBackend, KeyError};
 use crate::scan::WatchSettings;
 use crate::storage::{StorageError, TrashEntry, TrashId};
 use crate::store::{Store, StoreError};
@@ -57,7 +59,9 @@ use crate::transport::{
 
 pub use admin::AdminPlan;
 use control::Control;
+pub use rotation::RotationPlan;
 use run::Engine;
+pub use state_dir::create_state_dir;
 
 pub const STORE_FILE_NAME: &str = "index.redb";
 
@@ -136,6 +140,16 @@ pub enum NodeError {
     SpecRefused(String),
     #[error("folder {0:?} is not stopped by an identity mismatch; there is nothing to rebind")]
     NotMismatched(String),
+    #[error(
+        "syncroh.toml sets cluster.id = \"sha384:{configured}\", but this device's membership \
+         log belongs to cluster sha384:{log}; correct or remove cluster.id"
+    )]
+    ClusterIdMismatch {
+        configured: Fingerprint,
+        log: Fingerprint,
+    },
+    #[error("every member must run protocol {version} first; upgrade {}", .lagging.join(", "))]
+    MembersMustUpgrade { version: u32, lagging: Vec<String> },
 }
 
 /// Where a folder stopped by [`FolderState::IdentityMismatch`] points, and the
@@ -281,11 +295,12 @@ impl Node {
         } = options;
         let (config, store, keys) = {
             let config_path = config_path.clone();
-            blocking(move || open_state(&config_path, &state_dir)).await?
+            blocking(move || state_dir::open_state(&config_path, &state_dir)).await?
         };
         if config.network.relay_token_file.is_some() {
             return Err(NodeError::RelayTokenUnsupported);
         }
+        let cluster_id = rotation::cluster_id(&store, &config).await?;
         let secret = keys.endpoint_secret()?;
         let endpoint = match bind {
             Some(bind) => bind(secret.clone()).await?,
@@ -303,7 +318,7 @@ impl Node {
         let root = config.cluster_root;
         let cluster = ClusterIdentity {
             root,
-            id: config.cluster_id,
+            id: cluster_id,
         };
         let name = config.device.name.clone();
         let locator = locator::Locator::default();
@@ -322,6 +337,7 @@ impl Node {
             key: key.clone(),
             backend: keys.backend(),
             config,
+            cluster_id,
             watch,
             locator,
         })
@@ -482,10 +498,12 @@ impl Node {
     /// [`crate::spec_rules::check`].
     pub async fn apply_spec(&self, spec: ClusterSpec) -> Result<Entry, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
+        let gate = self.version_gate(spec.min_version);
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
         let entry = blocking(move || -> Result<Entry, NodeError> {
             let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
+            rotation::gate_below(&log, spec.min_version, gate)?;
             let entry = log.apply(spec, &key)?;
             store.put_log_entries(std::slice::from_ref(&entry))?;
             Ok(entry)
@@ -525,63 +543,6 @@ impl Drop for Node {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-fn open_state(
-    config_path: &std::path::Path,
-    state_dir: &std::path::Path,
-) -> Result<(Config, Arc<Store>, keys::DeviceKeys), NodeError> {
-    let config = Config::load(config_path)?;
-    create_state_dir(state_dir)?;
-    let store = Arc::new(Store::open(state_dir.join(STORE_FILE_NAME))?);
-    let keys = keys::load(state_dir, config.device.key_file.as_deref(), &store)?;
-    Ok((config, store, keys))
-}
-
-/// Creates the state directory with mode 0700, or checks an existing one (see
-/// `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it before a node runs.
-pub fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
-    let error = |source| NodeError::StateDir {
-        path: path.to_owned(),
-        source,
-    };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path).map_err(error)?;
-    check_state_dir(path)
-}
-
-/// The state directory holds the index and, with the file backend, the device key: it must
-/// belong to this user. One open to group or others (as systemd's default `StateDirectory`
-/// mode 0755 is) is tightened to 0700.
-#[cfg(unix)]
-fn check_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
-    use std::os::unix::fs::PermissionsExt;
-    let error = |source| NodeError::StateDir {
-        path: path.to_owned(),
-        source,
-    };
-    let meta = std::fs::metadata(path).map_err(error)?;
-    let (uid, mode) = crate::files::owner_and_mode(&meta);
-    if uid != crate::files::effective_uid() {
-        return Err(NodeError::StateDirOwner {
-            path: path.to_owned(),
-            uid,
-        });
-    }
-    if mode & 0o077 != 0 {
-        tracing::info!(path = %path.display(), mode = format!("{mode:o}"), "tightening the state directory to 0700");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7700))
-            .map_err(error)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_state_dir(_: &std::path::Path) -> Result<(), NodeError> {
-    Ok(())
 }
 
 fn network_config(config: &Config, secret_key: SecretKey) -> NetworkConfig {
