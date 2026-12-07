@@ -127,6 +127,10 @@
           inherit pkgs;
           module = self.nixosModules.syncroh;
         };
+        syncroh-trial = import ./nix/vm-trial.nix {
+          inherit pkgs;
+          module = self.nixosModules.syncroh;
+        };
       });
 
       devShells = forAllSystems (

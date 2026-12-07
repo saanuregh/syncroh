@@ -180,6 +180,7 @@ owned by `syncroh` with mode 0600) or leave `keyFile` unset.
 nix develop -c cargo test --workspace
 nix develop -c sh -c 'PROPTEST_CASES=1024 cargo test --release -p syncroh-core --test sim'
 nix build .#checks.x86_64-linux.syncroh-two-nodes   # NixOS VM test
+nix build .#checks.x86_64-linux.syncroh-trial       # two-VM trial: poor link, cut link, sleep, power cut, mass delete
 nix run .#sim-sweep                                 # large simulator sweep, before a release
 ```
 

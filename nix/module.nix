@@ -116,7 +116,7 @@ let
         minFiles = mkOption {
           type = types.nullOr types.ints.unsigned;
           default = null;
-          description = "The guard only applies to folders with at least this many files; null keeps the default.";
+          description = "Pause only when the deletes also number more than this many files; null keeps the default.";
         };
         windowS = mkOption {
           type = types.nullOr types.ints.unsigned;
