@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bao_tree::io::outboard::PostOrderMemOutboard;
 use bao_tree::io::sync::{DecodeResponseIter, ReadAt, encode_ranges_validated};
-use bao_tree::io::{BaoContentItem, DecodeError, round_up_to_chunks_groups};
+use bao_tree::io::{BaoContentItem, DecodeError, EncodeError, round_up_to_chunks_groups};
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges, blake3};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use syncroh_core::crypto::Fingerprint;
@@ -522,9 +522,22 @@ async fn encode_piece(
     })
     .await
     .map_err(|error| {
-        debug!(%error, "file no longer matches its outboard while serving");
-        ServeError::Refuse(BlocksRefusal::Unavailable)
+        debug!(%error, "serving a file against its outboard");
+        ServeError::Refuse(serve_refusal(&error))
     })
+}
+
+/// A file that no longer matches its outboard does not hold that content, so the fetcher stops
+/// asking this peer; a read or write failure may pass.
+fn serve_refusal(error: &EncodeError) -> BlocksRefusal {
+    match error {
+        EncodeError::ParentHashMismatch(_)
+        | EncodeError::LeafHashMismatch(_)
+        | EncodeError::SizeMismatch => BlocksRefusal::NotFound,
+        EncodeError::ParentWrite(_) | EncodeError::LeafWrite(_) | EncodeError::Io(_) => {
+            BlocksRefusal::Unavailable
+        }
+    }
 }
 
 /// A file in a synced folder, read through storage without following symlinks.

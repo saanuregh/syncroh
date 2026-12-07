@@ -230,7 +230,8 @@ async fn transfer_resumes_after_disconnect() {
         .collect();
     let request = node_a.share("video.mp4", &bytes);
 
-    // a's copy goes bad from 2 MiB + 10, so a stops serving there after two 1 MiB frames.
+    // a's copy goes bad from 2 MiB + 10, so a stops serving there after two 1 MiB frames and
+    // answers that it does not hold this content, so fetchers stop asking it.
     let on_disk = node_a.folder.root().join("video.mp4");
     let mut damaged = bytes.clone();
     damaged[2 * MIB + 10] ^= 0xff;
@@ -239,10 +240,7 @@ async fn transfer_resumes_after_disconnect() {
     let session = dial.unwrap();
     let first = session.request_blocks("photos", &request).await;
     assert!(
-        matches!(
-            first,
-            Err(TransferError::Refused(BlocksRefusal::Unavailable))
-        ),
+        matches!(first, Err(TransferError::Refused(BlocksRefusal::NotFound))),
         "{first:?}"
     );
     session.close();
