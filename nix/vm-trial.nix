@@ -1,6 +1,7 @@
 # The two-machine trial on two NixOS VMs: a poor, lossy link; edits on both sides of a cut
-# link; a VM paused mid-transfer, as a laptop sleeps; a power cut mid-transfer; and a mass
-# delete held by the delete guard, rejected locally and then on the receiving side. The fixed
+# link; a VM paused mid-transfer, as a laptop sleeps; a power cut mid-transfer; a mass delete
+# held by the delete guard, rejected locally and then on the receiving side; a root rotation
+# with both nodes still pinned to the old root; and a send-only node that overrides. The fixed
 # test identities are in test-identities.nix.
 { pkgs, module }:
 let
@@ -189,6 +190,42 @@ pkgs.testers.runNixOSTest {
         node1.wait_until_succeeds("test $(ls /srv/shared/batch | wc -l) -eq 150", timeout=180)
         for machine in (node1, node2):
             machine.wait_until_succeeds("syncroh folder list | grep -q 'folder shared running'", timeout=60)
+
+    with subtest("root rotation: old pins keep syncing and warn"):
+        # The BIP39 vector for 32 bytes of 0x80, only for this test.
+        new_words = " ".join(["letter", "advice", "cage", "absurd", "amount", "doctor", "acoustic", "avoid"] * 3)
+        new_words = new_words.rsplit(" ", 1)[0] + " bless"
+        node1.succeed(
+            "printf '%s\\n' '${words}' > /run/syncroh-words",
+            f"printf '%s\\n' '{new_words}' > /run/syncroh-new-words",
+            "chown syncroh:syncroh /run/syncroh-words /run/syncroh-new-words",
+            "chmod 600 /run/syncroh-words /run/syncroh-new-words",
+        )
+        out = cli(node1, "root rotate --words-file /run/syncroh-words --new-words-file /run/syncroh-new-words")
+        print(out)
+        node1.succeed("rm /run/syncroh-words /run/syncroh-new-words")
+        for machine in (node1, node2):
+            machine.wait_until_succeeds("syncroh status | grep -q 'root rotated'", timeout=120)
+        write(node1, "after-rotation.txt", "still syncing")
+        expect_file(node2, "after-rotation.txt", "still syncing")
+
+    with subtest("a send-only node keeps its version until it overrides"):
+        node1.succeed("rm -rf /tmp/spec2 && install -d -m 700 -o syncroh -g syncroh /tmp/spec2")
+        cli(node1, "cluster export /tmp/spec2")
+        node1.succeed("sed -i '/^id = \"shared\"/a send_only = [\"node2\"]' /tmp/spec2/cluster.toml")
+        cli(node1, "cluster diff /tmp/spec2")
+        cli(node1, "cluster apply /tmp/spec2")
+        head = node1.succeed("syncroh cluster status | head -1").strip()
+        node2.wait_until_succeeds(f"test \"$(syncroh cluster status | head -1)\" = '{head}'", timeout=120)
+        write(node2, "camera.txt", "from the send-only node")
+        expect_file(node1, "camera.txt", "from the send-only node")
+        node2.sleep(5)
+        write(node1, "from-node1.txt", "not applied on node2")
+        node2.wait_until_succeeds("syncroh folder list | grep -q 'out-of-sync='", timeout=120)
+        node2.succeed("test ! -e /srv/shared/from-node1.txt")
+        cli(node2, "folder override shared")
+        node1.wait_until_succeeds("test ! -e /srv/shared/from-node1.txt", timeout=120)
+        node2.wait_until_succeeds("! syncroh folder list | grep -q 'out-of-sync='", timeout=120)
 
     with subtest("both folders end identical"):
         listing = "cd /srv/shared && find . -path ./.syncroh -prune -o -type f -print0 | sort -z | xargs -0 sha256sum"

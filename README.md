@@ -4,7 +4,7 @@ Post-quantum peer-to-peer folder sync. Devices sync folders directly over
 [iroh](https://iroh.computer) with ML-KEM-1024 and ML-DSA-87. Membership and sharing are
 declared in a signed cluster spec, and access is policy as code with Cedar.
 
-Status: first milestone, not released. The wire and storage formats may still change.
+Status: second milestone, not released. The wire and storage formats may still change.
 
 - Declarative: each device has a `syncroh.toml`; the cluster is a `cluster.toml` plus `*.cedar`
   files you can keep in git.
@@ -12,6 +12,10 @@ Status: first milestone, not released. The wire and storage formats may still ch
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
   them (`folder reject`).
+- Trust operations: rotate the recovery words (`root rotate`), require several admins for
+  changes (`approvals`, `cluster proposals`, `cluster approve`), snapshot the membership log
+  (`cluster snapshot`), send-only folders (`send_only`, `folder override`), and automatic
+  compaction of old history (`store vacuum` frees the archive).
 
 Read [docs/threat-model.md](docs/threat-model.md) before trusting it with your files, and
 [docs/cluster-spec.md](docs/cluster-spec.md) for the spec format.
@@ -113,6 +117,15 @@ What the module does:
   status` works.
 - Hands `keyFile` over with `LoadCredential` (`keyFileViaCredential = true`, the default), so the
   key file may stay root-owned, as sops-nix and agenix create it.
+- With `tpm.enable = true`, seals the device key into the TPM (`systemd-creds`, no PCR binding
+  unless you list `tpm.pcrs`): a root `syncroh-keyseal` unit seals `keyFile`, keeping the
+  device's identity, or a fresh key, and removes the plain file once syncroh started from the
+  sealed one. Older plaintext copies may remain in backups, and a secret manager that recreates
+  `keyFile` on every activation keeps recreating it (it is removed again). If the TPM is
+  cleared or replaced, add the machine as a new device; there is no key backup. `device key`
+  then needs the running daemon.
+- `clusterId` is needed only on a host enrolling after `syncroh root rotate`: set it to the
+  cluster's first root, and `clusterRoot` to the current one.
 - Opens no ports unless `openFirewall = true`, which needs a fixed `network.port` and also opens
   mDNS. Connections still work through the firewall because each side dials out.
 
@@ -174,13 +187,19 @@ owned by `syncroh` with mode 0600) or leave `keyFile` unset.
 
 `syncroh config check spec/` validates a spec directory offline, for example in CI.
 
+### After rotating the recovery words
+
+`syncroh root rotate` updates the pin on the machine that runs it. On every other device set
+`[cluster] root` (NixOS: `clusterRoot`) to the printed new root; until then `status` warns.
+
 ## Development
 
 ```sh
 nix develop -c cargo test --workspace
 nix develop -c sh -c 'PROPTEST_CASES=1024 cargo test --release -p syncroh-core --test sim'
 nix build .#checks.x86_64-linux.syncroh-two-nodes   # NixOS VM test
-nix build .#checks.x86_64-linux.syncroh-trial       # two-VM trial: poor link, cut link, sleep, power cut, mass delete
+nix build .#checks.x86_64-linux.syncroh-trial       # two-VM trial: poor link, cut link, sleep, power cut, mass delete, rotation, send-only
+nix build .#checks.x86_64-linux.syncroh-tpm         # TPM-sealed device key in a VM
 nix run .#sim-sweep                                 # large simulator sweep, before a release
 ```
 

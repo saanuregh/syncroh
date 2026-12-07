@@ -9,7 +9,8 @@ holding one `cluster.toml` and any number of `*.cedar` policy files. Other files
   `base`. If the spec was exported before later changes and applying it would undo them, it
   lists them and leaves `base` alone; export again, or pass `--rebase` to undo them on purpose.
 - `syncroh cluster apply <dir>` signs the spec and appends it to the membership log. Only an
-  admin device can do this.
+  admin device can do this; with `approvals` above 1 it may become a proposal instead (see
+  `approvals`).
 - `syncroh config check` validates the directory offline, for example in CI.
 
 The files hold no secrets: only names, public key fingerprints, groups, sharing and rules.
@@ -48,6 +49,7 @@ receive_only = ["nas"]
 | `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. `diff` keeps an old `base` when the spec would undo later changes, unless given `--rebase`. |
 | `admins` | no | Device names that may change the cluster. Each one also needs a root-signed admin certificate, so adding an admin asks for the 24 recovery words. |
 | `approvals` | no, default 1 | How many admins must approve a change, at least 1. Above 1, `apply` of a change one admin may not make alone becomes a proposal that other admins list with `syncroh cluster proposals` and approve with `syncroh cluster approve <id>`; it applies once enough have approved, and expires after 7 days or when another change lands first. Removing devices, folder members or whole folders needs one admin; removing or revoking admins needs `approvals` (at most all other admins) of the admins that stay; every other change needs `approvals`. The recovery words (`--words-file`) can make any change alone. With fewer admins than `approvals`, only the recovery words can make changes that need `approvals`; `config check` warns about it. The first such change raises `min_version` to 2. |
+| `absence_limit_days` | no, default 90 | Days after which a member that has not been heard from stops counting for compaction (below). When it returns, files whose deletes it missed and whose history was compacted away go to its trash. Any value other than 90 raises `min_version` to 2. |
 | `min_version` | no, default 1 | The protocol version every member must run, at least 1. `apply` refuses to raise it while a member has not connected to this device with that version since its daemon started, and it can never be lowered. A root rotation or a folder's `send_only` raises it to 2 by itself. |
 
 Unknown fields are errors, so a misspelt field cannot be silently ignored.
@@ -142,14 +144,18 @@ two branches, every device:
 - refuses new cluster changes except revocations and the merge.
 
 `syncroh status` warns "cluster changes conflict", and `syncroh cluster status` lists each
-"conflicting head". To resolve it, an admin that is still
-an admin on both branches (or the root) applies a merged spec. An admin revoked on either branch
-cannot sign the merge. An admin certificate the root added on only one branch survives the merge.
+"conflicting head". To resolve it, an admin that is still an admin on both branches (or the root)
+runs `syncroh cluster export`, edits the spec if needed, and `syncroh cluster apply`: while the
+log is forked, apply writes a merge of its own head and one conflicting head (`cluster diff` names
+it). With more than two heads, repeat until none is left. A merge needs `approvals` admins like
+any change. An admin revoked on either branch cannot sign the merge. An admin certificate the root
+added on only one branch survives the merge.
 
 ## Revoked admins
 
 Once an admin is revoked or demoted, every change it signed that does not come before the
-revocation has no effect. This holds even if the change sits on a branch that forks from before the
+revocation has no effect, unless enough other admins also signed it: a change signed by several
+admins keeps its effect while at least the number it needed remain unrevoked. This holds even if the change sits on a branch that forks from before the
 revocation. Such changes are stored but ignored: they cannot add, remove or revoke anything, and
 they do not count as a fork. Every device reaches the same result from the same entries, whatever
 order they arrive in.
@@ -157,5 +163,35 @@ order they arrive in.
 - If two admins revoke each other on separate branches, both are revoked. Only the root can then
   act: it merges the branches and re-certifies the admins it trusts.
 - A revocation signed by the root always holds.
-- The log holds a limited number of entries until snapshots arrive, and fewer may lie off a
-  device's own branch. Entries past either limit are refused with an error that names the limit.
+- The log holds a limited number of entries, and fewer may lie off a device's own branch.
+  Entries past either limit are refused with an error that names the limit; revocations and
+  snapshots have extra room, so the limits never block them. A snapshot (below) resets the count.
+
+## Root rotation
+
+`syncroh root rotate` replaces the 24 recovery words. It asks for the current words, shows the
+new ones once, and writes a rotation signed by both the old and the new root. Devices keep the
+same cluster (`[cluster] id`, the first root) and keep syncing. A device still pinned to the old
+root in `syncroh.toml` (NixOS: `clusterRoot`) follows the rotation and `status` warns until you
+update the pin; a device pinned to the new root ignores anything the old root signs that the
+rotation did not already include, so a leaked old root cannot disrupt it. Rotation needs the old
+words: lost words still cannot be replaced. A new device that enrolls after a rotation needs
+`[cluster] id` (NixOS: `clusterId`) besides the new root.
+
+## Snapshots
+
+`syncroh cluster snapshot` (with the recovery words) writes a root-signed snapshot of the current
+spec, admin certificates and rotations. Devices then drop the log entries before it (they move to
+an archive that `syncroh store vacuum` empties), and a new device starts from the snapshot.
+`status` suggests one when the log passes 1000 entries. No snapshot is made while the log is
+forked. An entry that arrives later for history a device dropped is accepted only if the root
+signed it or it is a revocation by a device still an admin; otherwise cluster changes freeze
+until an admin applies a merge as above.
+
+## Compaction and deleted files
+
+Each device's own history of file changes is compacted automatically once every member has
+acknowledged it: the device replaces it with a base holding only its current records, and the
+delete markers every member has applied are dropped. Members not heard from for
+`absence_limit_days` stop counting. `syncroh status -v` names members compaction waits on and
+members it no longer waits for.

@@ -10,21 +10,25 @@ Decision numbers refer to the design plan.
 | --- | --- |
 | File content and names in transit | Device-to-device QUIC with ML-KEM-1024 key exchange and AES-256-GCM; peers authenticate with ML-DSA-87 (decision 9) |
 | Who may read and write each folder | A signed membership log rooted in the recovery key, plus Cedar policies checked on every record (decisions 5, 26, 51) |
-| Device identity | An ML-DSA-87 key derived from a per-device seed, stored owner-only (decisions 25, 65) |
-| The cluster root | 24 recovery words, never stored (decision 10) |
+| Device identity | An ML-DSA-87 key derived from a per-device seed, stored owner-only (decisions 25, 65), or sealed by the TPM on NixOS (`tpm.enable`) |
+| The cluster root | 24 recovery words, never stored (decision 10); replaceable with `syncroh root rotate` |
 | Edits and deletes | Trash, conflict copies and a delete guard, so no peer can silently destroy content (decisions 3, 15, 55, 64) |
 
 ## Trust structure
 
 - **Root**: the key behind the 24 recovery words. It signs the first log entry and every admin
-  certificate (decisions 10, 49).
-- **Admins**: devices holding a root-signed certificate. They change the cluster spec: devices,
-  folders, sharing and policies (decision 26). They cannot make new admins without the words
-  (decision 54).
+  certificate (decisions 10, 49). `syncroh root rotate` moves this role to a new key; the first
+  root's fingerprint stays the cluster ID.
+- **Admins**: devices holding a certificate from the current root. They change the cluster spec:
+  devices, folders, sharing and policies (decision 26). They cannot make new admins without the
+  words (decision 54). With `approvals` above 1, a change needs that many admins, except removing
+  devices; removing admins needs the admins that stay (see docs/cluster-spec.md).
 - **Devices**: listed in the spec by key fingerprint and EndpointId. A device may write only
   where the spec and policies allow.
 
-Every device verifies the whole log from the root fingerprint pinned in its own `syncroh.toml`.
+Every device verifies the log from its first entry, or from a root-signed snapshot, and checks
+that the root fingerprint pinned in its own `syncroh.toml` is the first root or one a rotation
+reached.
 
 ## Attackers and what they can do
 
@@ -34,8 +38,8 @@ Every device verifies the whole log from the root fingerprint pinned in its own 
   else is closed before any data moves (decision 9). Recorded traffic stays confidential
   against a later quantum attacker.
 - Peers prove their identity with an ML-DSA-87 signature over the TLS exporter, both
-  EndpointIds, both fingerprints and the root fingerprint. A signature from one connection or
-  role cannot be replayed on another.
+  EndpointIds, both fingerprints and the cluster ID (the first root fingerprint). A signature
+  from one connection or role cannot be replayed on another.
 - Not protected: connections to relays and discovery servers use classical TLS (X25519). A
   future quantum attacker could recover their metadata, never file data (decision 8).
 
@@ -56,7 +60,9 @@ ML-DSA-87 hello of a key the spec lists.
 ### Stolen or lost device
 
 - The thief has the device key and every file the device synced, in clear. syncroh does not
-  encrypt files at rest; use disk encryption.
+  encrypt files at rest; use disk encryption. A TPM-sealed key (NixOS `tpm.enable`) cannot be
+  read from a copied disk image, only on that machine; plain key files from before sealing may
+  remain in backups.
 - Remove the device with `syncroh device remove`. Every other device closes its sessions and
   refuses it from then on, including sessions already open (decision 50).
 - Edits the thief makes before the removal are signed by that device and accepted where it may
@@ -64,13 +70,24 @@ ML-DSA-87 hello of a key the spec lists.
 
 ### Compromised admin device
 
-- It can do anything an admin may: add devices, share folders, change policies, remove members.
+- It can do anything an admin may: with `approvals = 1`, add devices, share folders, change
+  policies, remove members. With `approvals` above 1 it can alone only remove devices; every
+  grant needs other admins too, and it cannot strip the other admins alone (except in a cluster of
+  two admins, where either may remove the other).
 - It cannot create admins: that needs the recovery words, and the CLI checks the daemon's signing
   plan against the spec before asking for them, so a compromised daemon cannot slip an extra
   certificate past the user (decision 54).
 - Another admin or the root revokes it. A root revocation always wins. While the log is forked,
   every removal on any branch applies and no addition does until a merge (decision 50), so a
   revoked admin cannot readmit itself or remove others by signing on an old branch.
+
+### Leaked recovery words
+
+Rotate them with `syncroh root rotate` and update `[cluster] root` on every device. A device
+pinned to the new root ignores everything the old root signs that the rotation did not already
+include. A device still pinned to the old root follows the rotation but can still be disrupted by
+the leaked key until it is re-pinned: the thief can fork the log and freeze cluster changes there,
+and on that device its revocations count. Lost words cannot be replaced: rotation needs them.
 
 ### Compromised receive-only device
 
@@ -86,9 +103,17 @@ device relays them. It can still read the folder.
 - Protocol input is bounded: frame sizes per message type (memory grows only as a frame's
   bytes arrive), log entry and batch limits, a few streams per peer, one session per device,
   and a few enrollment setups at once on a device that is not enrolled yet.
-- Batches are signed by their author and checked with the cluster root before they are stored.
+- Batches are signed by their author and bound to the cluster ID before they are stored.
   A batch whose author may neither write nor delete in its folder is dropped unstored, and a
   batch is relayed only after this device's own checks accepted it.
+
+- A send-only member (`send_only`) never applies other devices' changes; its own changes are
+  checked like any member's.
+- Delete markers are dropped only once every member has applied them. A member silent for
+  `absence_limit_days` stops counting; when it returns, files whose deletes it missed and whose
+  history was compacted go to its trash under the delete guard rather than coming back.
+- Acknowledgements of applied changes are signed by each device and bound to the cluster ID, so a
+  peer cannot forge another device's progress to make history be dropped early.
 
 ### Cloned device identity
 
@@ -103,8 +128,9 @@ systemd credentials directory (decision 65).
 
 ### New devices joining
 
-A new device trusts only the root fingerprint in its config. It accepts a cluster log only if
-the log verifies from that root and lists both itself and the peer that sent it (decisions 26,
+A new device trusts only the root fingerprint (and, after a rotation, the cluster ID) in its
+config. It accepts a cluster log only if the log verifies from its first entry or a root-signed
+snapshot, reaches that root, and lists both itself and the peer that sent it (decisions 26,
 66). Limitation: a member holding an older valid log can enroll a device into that older view;
 the first session with an up-to-date member brings it current.
 
@@ -116,6 +142,6 @@ the first session with an up-to-date member brings it current.
 - Local network presence: with local discovery on, mDNS announces the device on the LAN.
 - A FIPS-validated cryptographic module: syncroh uses aws-lc-rs algorithms at CNSA 2.0 strength,
   not a FIPS-certified build (decision 9).
-- Lost recovery words: the cluster keeps working, but no new admin can be made. Root rotation
-  comes in a later milestone (decision 54).
-- Hardware-backed keys, TPM sealing and multi-admin approval: later milestones (decisions 48, 63).
+- Lost recovery words: the cluster keeps working, but no new admin can be made and the root
+  cannot be rotated.
+- Hardware-backed keys other than TPM sealing on NixOS (decision 48): later milestones.
