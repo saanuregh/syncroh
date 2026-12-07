@@ -15,12 +15,13 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::index::SignedBatch;
 use syncroh_core::planner::BatchRequest;
 use tokio::sync::Semaphore;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::log_sync::{self, Intake, MAX_HEADS};
 use super::session::{Link, close_with};
 use super::{MAX_BLOCK_STREAMS, SessionError, SessionEvent, Shared, blocking};
 use crate::protocol::{Message, read_frame};
+use crate::store::BatchOutcome;
 use crate::transfer;
 
 /// Batches read from the store per page while answering a request.
@@ -125,6 +126,12 @@ async fn handle(
         }
         Message::Batch(batch) => receive_batch(shared, link.peer, batch, false).await,
         Message::PushedBatch(batch) => receive_batch(shared, link.peer, batch, true).await,
+        Message::BaseBatch(chunk) => {
+            receive_batch(shared, link.peer, chunk.into_batch(), false).await
+        }
+        Message::PushedBaseBatch(chunk) => {
+            receive_batch(shared, link.peer, chunk.into_batch(), true).await
+        }
         Message::BatchesDone { folder, denied } => {
             if !link.batches_requested.swap(false, Ordering::AcqRel) {
                 return Err(SessionError::Unexpected("batches done without a request"));
@@ -151,7 +158,8 @@ async fn handle(
 
 /// Answers from the store: every (author, epoch) it holds for the folder, from the requester's
 /// progress or from the start for one it did not name, in pages of [`BATCH_PAGE`] batches,
-/// one batch per frame. Read access is checked again before every page.
+/// one batch per frame. Read access is checked again before every page. Epochs a base replaced
+/// are archived, so a requester still inside one gets the base, from its start, instead.
 async fn serve_batches(
     shared: &Arc<Shared>,
     link: &Link,
@@ -202,7 +210,7 @@ async fn serve_batches(
                     .max(seq.saturating_add(1))
             });
             for batch in page {
-                link.answer(Message::Batch(batch)).await?;
+                link.answer(Message::answer_batch(batch)).await?;
             }
             match next {
                 Some(next) if full => seq = next,
@@ -253,6 +261,10 @@ async fn receive_batch(
         let (store, batch) = (shared.store.clone(), batch.clone());
         blocking(move || store.put_batch(&batch)).await?
     };
+    if stored == BatchOutcome::Replaced {
+        debug!(%peer, author = %batch.author, epoch = batch.epoch, "dropped a batch of a replaced epoch");
+        return Ok(());
+    }
     shared
         .emit(SessionEvent::RemoteBatch {
             peer,

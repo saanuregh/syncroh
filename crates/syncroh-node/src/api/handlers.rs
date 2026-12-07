@@ -10,21 +10,17 @@
 //! from `PrepareSnapshot` and `Snapshot`. A change that needs more admins' approvals than this
 //! device's becomes a proposal (`proposals.rs`).
 
-use std::collections::BTreeMap;
-
-use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
-use syncroh_core::planner::PauseReason;
 use syncroh_core::spec::{ClusterSpec, FolderEntry};
 
+use super::folder_rows::{folder_rows, folder_rows_of};
 use super::{
     ApiError, ClusterStatusReply, Command, ConflictRow, DeviceHeadRow, DeviceKey, DeviceRow,
-    FolderRow, MemberHeard, PAGE_BYTES, PathSample, ReloadSummary, Reply, StatusReply, TrashRow,
-    fingerprint_text,
+    PAGE_BYTES, ReloadSummary, Reply, StatusReply, TrashRow, fingerprint_text,
 };
 use crate::config::FolderConfig;
-use crate::node::{Detail, FolderState, Node, NodeError, NodeStatus, ReloadOutcome};
+use crate::node::{Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
 
@@ -164,7 +160,7 @@ pub(super) async fn log(node: &Node) -> Result<Log, ApiError> {
 }
 
 /// The log, or `None` while the device waits for enrollment.
-async fn log_if_enrolled(node: &Node) -> Result<Option<Log>, ApiError> {
+pub(super) async fn log_if_enrolled(node: &Node) -> Result<Option<Log>, ApiError> {
     match node.log().await {
         Ok(log) => Ok(Some(log)),
         Err(NodeError::Log(LogError::Empty)) => Ok(None),
@@ -172,7 +168,7 @@ async fn log_if_enrolled(node: &Node) -> Result<Option<Log>, ApiError> {
     }
 }
 
-async fn node_status(node: &Node) -> Result<NodeStatus, ApiError> {
+pub(super) async fn node_status(node: &Node) -> Result<NodeStatus, ApiError> {
     node.status().await.map_err(failed)
 }
 
@@ -210,105 +206,6 @@ async fn status(node: &Node) -> Answer {
         pruned_history_conflict: node.history_conflict(),
         log_entries: log.map_or(0, |log| log.entries().count()),
     }))
-}
-
-/// One row per running folder, with the other devices the effective spec shares it with, when
-/// each last acknowledged it, and the conflict copies its index holds.
-async fn folder_rows_of(
-    node: &Node,
-    status: &NodeStatus,
-    log: Option<&Log>,
-) -> Result<Vec<FolderRow>, ApiError> {
-    let effective = log.map(Log::current_spec);
-    let copies = node.conflict_copies().await.map_err(failed)?;
-    let mut heard = BTreeMap::new();
-    for folder in &status.folders {
-        let acks = node.folder_acks(&folder.id).await.map_err(failed)?;
-        let acks: BTreeMap<_, _> = acks.iter().map(|ack| (ack.acker, ack.heard_s)).collect();
-        heard.insert(folder.id.clone(), acks);
-    }
-    Ok(status
-        .folders
-        .iter()
-        .map(|folder| {
-            let others: Vec<(String, Option<u64>)> = effective
-                .as_ref()
-                .and_then(|spec| {
-                    let members = &spec.folders.get(&folder.id)?.members;
-                    let heard = heard.get(&folder.id);
-                    Some(
-                        members
-                            .iter()
-                            .filter(|member| **member != status.device)
-                            .filter_map(|member| {
-                                let device = spec.devices.get(member)?;
-                                let at = heard.and_then(|heard| heard.get(member)).copied();
-                                Some((device.name.clone(), at))
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or_default();
-            let shared_with = others.iter().map(|(name, _)| name.clone()).collect();
-            let acks = others
-                .into_iter()
-                .map(|(name, heard_s)| MemberHeard { name, heard_s })
-                .collect();
-            FolderRow {
-                id: folder.id.clone(),
-                path: folder.path.clone(),
-                state: folder_state(&folder.state),
-                busy: folder.busy,
-                pending_fetches: folder.pending_fetches,
-                conflicts: copies.iter().filter(|(id, _)| *id == folder.id).count(),
-                not_scanned: folder.not_scanned.len(),
-                shared_with,
-                held_deletes: path_sample(&folder.held_deletes),
-                unsent: path_sample(&folder.unsent),
-                waiting_scan: path_sample(&folder.waiting_scan),
-                out_of_sync: path_sample(&folder.out_of_sync),
-                acks,
-            }
-        })
-        .collect())
-}
-
-fn path_sample(detail: &Detail) -> PathSample {
-    PathSample {
-        count: detail.count,
-        sample: detail.sample.iter().map(ToString::to_string).collect(),
-    }
-}
-
-fn folder_state(state: &FolderState) -> String {
-    match state {
-        FolderState::Running => "running".to_owned(),
-        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Local)) => {
-            "paused: the delete guard holds local deletes".to_owned()
-        }
-        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Incoming)) => {
-            "paused: the delete guard holds incoming deletes".to_owned()
-        }
-        FolderState::Paused(PauseReason::MarkerMissing) => {
-            "paused: the .syncroh marker is missing".to_owned()
-        }
-        FolderState::Paused(PauseReason::ClonedIdentity) => {
-            "stopped: another device signs with this device's identity".to_owned()
-        }
-        FolderState::IdentityMismatch => {
-            "stopped: .syncroh/identity does not name this folder of this device; check that \
-             the path is right and its disk is mounted, then `syncroh folder rebind` if this \
-             directory holds the folder's files"
-                .to_owned()
-        }
-        FolderState::Failed(reason) => format!("failed: {reason}"),
-    }
-}
-
-async fn folder_rows(node: &Node) -> Result<Vec<FolderRow>, ApiError> {
-    let status = node_status(node).await?;
-    let log = log_if_enrolled(node).await?;
-    folder_rows_of(node, &status, log.as_ref()).await
 }
 
 async fn device_list(node: &Node) -> Answer {

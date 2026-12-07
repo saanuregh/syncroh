@@ -40,7 +40,7 @@ impl Planner {
     }
 
     /// Whether two disk states are the same entry, with mtimes within the tolerance.
-    fn same_disk(&self, a: &DiskState, b: &DiskState) -> bool {
+    pub(super) fn same_disk(&self, a: &DiskState, b: &DiskState) -> bool {
         match (a, b) {
             (
                 DiskState::File {

@@ -13,13 +13,13 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHand
 use syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
 use syncroh_core::guard::{DeleteBatch, DeleteSource, GuardState};
 use syncroh_core::index::{
-    DeviceShort, FileRecord, IndexEntry, Kind, LocalState, SignedBatch, VersionVector,
+    BaseInfo, DeviceShort, FileRecord, IndexEntry, Kind, LocalState, SignedBatch, VersionVector,
 };
 use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{
-    AuthorProgress, AuthorState, ClonedAuthor, PlannerState, RefusedBatch, UncommittedSequence,
-    WaitingCopy,
+    AuthorProgress, AuthorState, ClonedAuthor, KnownBase, OwnRecord, PathSources, PlannerState,
+    RecordSource, RefusedBatch, UncommittedSequence, WaitingCopy,
 };
 
 /// Table definitions copied from the store, for tests that inspect or damage the file.
@@ -158,6 +158,26 @@ pub fn sample_state() -> PlannerState {
                 path: None,
             },
         ],
+        bases: vec![KnownBase {
+            author: fp(&b),
+            base: BaseInfo {
+                replaced_epoch: 9,
+                final_seq: 12,
+                records: 4,
+            },
+        }],
+        own_records: vec![OwnRecord {
+            epoch: 10,
+            record: record("x", 4, 3),
+        }],
+        sources: vec![PathSources {
+            path: path("x"),
+            sources: vec![RecordSource {
+                author: fp(&a),
+                epoch: 10,
+                oldest: record("x", 2, 3).version,
+            }],
+        }],
     }
 }
 

@@ -26,8 +26,10 @@
 mod admit;
 mod apply;
 mod committed;
+mod compact;
 mod copies;
 mod fetch;
+mod history;
 mod local;
 mod names;
 mod publish;
@@ -46,11 +48,12 @@ use std::time::Duration;
 use crate::crypto::{Fingerprint, SigningKey};
 use crate::guard::{DeleteGuard, DeleteSource, GuardSettings};
 use crate::ignore::reevaluate;
-use crate::index::{DeviceShort, FileRecord, IndexEntry, LocalState};
+use crate::index::{BaseInfo, DeviceShort, FileRecord, IndexEntry, LocalState, VersionVector};
 use crate::paths::{NfcPath, Target};
 use crate::policy::{Action, Authorizer, Decision, Principal, Resource};
 use crate::spec::EffectiveSpec;
 use apply::{Failed, Held, Op, Step};
+pub use compact::COMPACT_MIN_RECORDS;
 use copies::CopyWait;
 pub use types::*;
 
@@ -63,12 +66,16 @@ pub struct PlannerConfig {
     pub folder: String,
     /// What batches are signed and checked for: the genesis root fingerprint.
     pub cluster_id: Fingerprint,
-    /// The local index database's epoch (decision 30); [`Planner::restore`] takes the saved one.
+    /// The epoch this device signs in: the local index database's (decision 30), raised by
+    /// each compaction (M2 decision 2); [`Planner::restore`] takes the saved one.
     pub epoch: u64,
     pub target: Target,
     pub guard: GuardSettings,
     pub mtime_tolerance_ns: i64,
     pub is_ignored: IgnoreMatcher,
+    /// How many of its records in its current epoch must be superseded before this device
+    /// compacts it; [`COMPACT_MIN_RECORDS`] outside tests.
+    pub compact_min_records: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +168,15 @@ pub struct Planner {
     /// Per author and epoch, received sequences not yet committed to the index: the path
     /// of a merged record, or `None` from a batch not merged; see [`committed`].
     uncommitted: BTreeMap<(Fingerprint, u64), BTreeMap<u64, Option<NfcPath>>>,
+    /// The newest base per author, this device's own included; see [`compact`].
+    bases: BTreeMap<Fingerprint, BaseInfo>,
+    /// Per path, the epoch and record this device last signed there; see [`history`].
+    own_records: BTreeMap<NfcPath, (u64, FileRecord)>,
+    /// Per path, the unreplaced author epochs that delivered records there, with the version
+    /// of the first; see [`history`].
+    sources: BTreeMap<NfcPath, BTreeMap<(Fingerprint, u64), VersionVector>>,
+    /// The other members' acknowledgements, from the last [`Event::Acks`].
+    member_acks: Option<Vec<MemberAck>>,
 }
 
 /// How many of its own signed records a planner keeps to recognise a clone.
@@ -211,6 +227,10 @@ impl Planner {
             out_of_sync: BTreeMap::new(),
             override_requested: false,
             uncommitted: BTreeMap::new(),
+            bases: BTreeMap::new(),
+            own_records: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            member_acks: None,
         };
         let mut reports = Vec::new();
         planner.load_spec(spec, &mut reports);
@@ -257,6 +277,7 @@ impl Planner {
             Event::IndexReset { epoch } => self.reset(epoch, &mut out),
             Event::PullDone { answered } => self.pull_done(answered, &mut out),
             Event::Override => self.override_requested = true,
+            Event::Acks(acks) => self.on_acks(now, acks, &mut out),
         }
         if self.override_requested && self.phase == Phase::Running {
             self.override_requested = false;
@@ -455,6 +476,9 @@ impl Planner {
         self.gap_requests.clear();
         self.out_of_sync.clear();
         self.uncommitted.clear();
+        self.bases.clear();
+        self.own_records.clear();
+        self.sources.clear();
         self.phase = Phase::Pulling;
         out.push(Command::RequestBatches(self.batch_request()));
     }

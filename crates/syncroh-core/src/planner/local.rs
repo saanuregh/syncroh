@@ -246,12 +246,16 @@ impl Planner {
         } else if record.deleted {
             self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
         } else if scanned.holds_content_of(&record) {
+            // A merge stored while this device did not hold the path was never published
+            // (decision 64): now that it holds the winner, it publishes it, so devices that
+            // never got one of the merged records, as one a pruned tombstone replaced, converge.
+            let unsigned_merge = record.sequence == 0;
             let commit = IndexEntry {
                 record,
                 local: LocalState::Present,
                 disk_name: file.disk_name.clone(),
             };
-            self.commit_with_metadata(&file, commit, None, false, out);
+            self.commit_with_metadata(&file, commit, None, unsigned_merge, out);
         } else if resync || !self.allowed(&self.me, &file.path, false) {
             // Decision 62, and a device that may not write: the cluster's version takes the
             // path.
@@ -464,8 +468,11 @@ impl Planner {
         file: &ScannedFile,
         out: &mut Vec<Command>,
     ) -> Option<FileRecord> {
-        let content_changed = !DiskState::of_scan(file).holds_content_of(record);
-        let mode_changed = record.exec != file.exec;
+        // A record never published, as a send-only device's file kept through an index reset,
+        // holds content and a mode no other device saw: its first publication changes both.
+        let unpublished = record.version == VersionVector::new();
+        let content_changed = unpublished || !DiskState::of_scan(file).holds_content_of(record);
+        let mode_changed = unpublished || record.exec != file.exec;
         let version = self.bumped(now, &record.version, &file.path, out)?;
         let mut changed = FileRecord {
             content_version: record.content_version.clone(),

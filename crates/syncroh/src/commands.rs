@@ -276,6 +276,18 @@ fn folder_details(folder: &FolderRow) {
             .collect();
         out!("  acks: {}", heard.join(", "));
     }
+    if !folder.compaction_waits_on.is_empty() {
+        out!(
+            "  compaction waits on {}",
+            folder.compaction_waits_on.join(", ")
+        );
+    }
+    if !folder.absent.is_empty() {
+        out!(
+            "  absent (no longer waited for): {}",
+            folder.absent.join(", ")
+        );
+    }
     let held = &folder.held_deletes;
     if held.count > 0 {
         out!(

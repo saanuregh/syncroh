@@ -118,6 +118,12 @@ impl Planner {
                 .iter()
                 .find(|file| file.path == path)
                 .map_or(DiskState::Absent, DiskState::of_scan);
+            // Storage checks a step's expected mtime within the tolerance, so a coarse
+            // filesystem's rounded mtime is the same disk state.
+            let unchanged = self
+                .failed
+                .get(&path)
+                .is_some_and(|failed| self.same_disk(&now_on_disk, &failed.expected));
             let Some(failed) = self.failed.get_mut(&path) else {
                 continue;
             };
@@ -131,7 +137,6 @@ impl Planner {
                 !kept.is_empty()
             };
             failed.records = kept;
-            let unchanged = now_on_disk == failed.expected;
             if unchanged && !untried && scan.scope != ScanScope::Full {
                 if self.stuck.insert(path.clone()) {
                     out.push(Command::Report(StatusEvent::ApplyStuck {

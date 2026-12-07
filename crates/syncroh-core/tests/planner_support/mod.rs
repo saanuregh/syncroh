@@ -97,6 +97,7 @@ impl World {
             folders: BTreeMap::from([(FOLDER.to_owned(), folder)]),
             approvals: 1,
             policy_sets: vec![policies],
+            absence_limit_days: syncroh_core::spec::DEFAULT_ABSENCE_LIMIT_DAYS,
         }
     }
 
@@ -109,6 +110,7 @@ impl World {
             guard: GuardSettings::default(),
             mtime_tolerance_ns: DEFAULT_MTIME_TOLERANCE_NS,
             is_ignored: IgnoreMatcher::none(),
+            compact_min_records: syncroh_core::planner::COMPACT_MIN_RECORDS,
         }
     }
 

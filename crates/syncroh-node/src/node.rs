@@ -30,10 +30,10 @@ mod run;
 mod scans;
 mod snapshot;
 mod state_dir;
+mod status;
 mod sync;
 mod upgrade;
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,15 +43,15 @@ use iroh::endpoint::Endpoint;
 use iroh::{EndpointId, SecretKey};
 use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
-use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash, THRESHOLD_VERSION};
+use syncroh_core::log::{Entry, EntryBody, Log, LogError, THRESHOLD_VERSION};
 use syncroh_core::paths::NfcPath;
-use syncroh_core::planner::{Event, PauseReason, StatusEvent};
+use syncroh_core::planner::Event;
 use syncroh_core::spec::ClusterSpec;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, ConfigError, FolderConfig};
-use crate::keys::{KeyBackend, KeyError};
+use crate::keys::KeyError;
 use crate::scan::WatchSettings;
 use crate::storage::{StorageError, TrashEntry, TrashId};
 use crate::store::{Store, StoreError};
@@ -67,6 +67,7 @@ pub use rotation::RotationPlan;
 use run::Engine;
 pub use snapshot::SnapshotPlan;
 pub use state_dir::create_state_dir;
+pub use status::{Detail, FolderState, FolderStatus, NodeStatus, PeerStatus};
 
 pub const STORE_FILE_NAME: &str = "index.redb";
 const STOP_RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -185,89 +186,6 @@ pub struct Node {
     applying: Mutex<()>,
     /// Serializes config edits with the reload that follows, so no edit is lost.
     editing: Mutex<()>,
-}
-
-/// What [`Node::status`] reports.
-#[derive(Clone, Debug)]
-pub struct NodeStatus {
-    pub device: Fingerprint,
-    /// False while the device waits for a member to bring it the membership log (headless
-    /// enrollment); no folder runs until then.
-    pub enrolled: bool,
-    pub endpoint_id: EndpointId,
-    pub key_backend: KeyBackend,
-    pub peers: Vec<PeerStatus>,
-    pub folders: Vec<FolderStatus>,
-    /// The membership log heads each device last announced to this one, connected or not:
-    /// which spec version it runs (decision 26).
-    pub log_heads: BTreeMap<Fingerprint, Vec<LogHash>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerStatus {
-    pub device: Fingerprint,
-    pub name: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct FolderStatus {
-    pub id: String,
-    pub path: PathBuf,
-    pub state: FolderState,
-    /// Scans, steps, fetches or pulls are in progress.
-    pub busy: bool,
-    /// Content waiting for a peer to fetch it from.
-    pub pending_fetches: usize,
-    /// Conflict copies this node made since it started.
-    pub conflicts: Vec<NfcPath>,
-    /// Paths the last scans could not see (mount boundaries, unreadable, NFC twins).
-    pub not_scanned: Vec<NfcPath>,
-    /// The latest planner reports, oldest first.
-    pub reports: Vec<StatusEvent>,
-    /// Deletes the delete guard holds until `syncroh folder resume`.
-    pub held_deletes: Detail,
-    /// This device's changes the policy refused (a receive-only device's edits, say), which
-    /// stay local and unsent (decision 47).
-    pub unsent: Detail,
-    /// Paths where an incoming conflicting edit waits until this device holds the file
-    /// (decision 68).
-    pub waiting_scan: Detail,
-    /// On a send-only device, paths whose incoming changes it did not apply (M2 decision 19).
-    pub out_of_sync: Detail,
-}
-
-/// How many paths are in some state, and the first [`Detail::SAMPLE`] of them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Detail {
-    pub count: usize,
-    pub sample: Vec<NfcPath>,
-}
-
-impl Detail {
-    pub const SAMPLE: usize = 10;
-
-    pub(crate) fn of<'a>(paths: impl Iterator<Item = &'a NfcPath>) -> Detail {
-        let mut detail = Detail::default();
-        for path in paths {
-            if detail.sample.len() < Detail::SAMPLE {
-                detail.sample.push(path.clone());
-            }
-            detail.count += 1;
-        }
-        detail
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FolderState {
-    Running,
-    Paused(PauseReason),
-    /// The folder has saved state, but `.syncroh/identity` in its directory is missing or
-    /// names another folder or device, as when the path points at another folder's directory
-    /// or at an unmounted disk's mount point; it stays stopped until the directory is right.
-    IdentityMismatch,
-    /// The folder could not start or hit an error it cannot continue past.
-    Failed(String),
 }
 
 /// What [`Node::sync_once`] left unfinished.

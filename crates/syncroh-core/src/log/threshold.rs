@@ -127,6 +127,7 @@ impl Threshold {
 pub fn removals_only(before: &ClusterSpec, after: &ClusterSpec) -> bool {
     let same_settings = before.format == after.format
         && before.approvals == after.approvals
+        && before.absence_limit_days == after.absence_limit_days
         && after.min_version <= before.min_version.max(THRESHOLD_VERSION)
         && before.policies == after.policies;
     let devices = after

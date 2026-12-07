@@ -33,7 +33,8 @@ use syncroh_core::index::{IndexEntry, LocalState, VectorOrder};
 /// still agree. The run ends with an override on each send-only node ([`crate::ops::run`]),
 /// after which only records published after the override can be held there. Elsewhere its
 /// record may differ in mtime alone: it adopts records with its own content but keeps its
-/// disk's mtime. A node that is not send-only must hold nothing out of sync.
+/// disk's mtime. A node that is not send-only must hold nothing out of sync. Records that
+/// differ only in their sequence are the same record ([`same_but_sequence`]).
 pub fn converged(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     let states: Vec<PlannerState> = sim.nodes.iter().map(|node| node.planner.state()).collect();
@@ -111,16 +112,27 @@ pub fn converged(sim: &Sim) -> Vec<String> {
             .filter(|((_, held), _)| !held.contains(path))
             .map(|((record, _), node)| (send_only(node), record))
             .collect();
+        // A node that pruned a tombstone (M2 decision 5), or never got one compaction left
+        // out, agrees with the nodes that still hold it.
+        let held: Vec<&FileRecord> = compared.iter().filter_map(|(_, r)| r.as_ref()).collect();
+        if held.first().is_some_and(|first| {
+            held.iter()
+                .all(|record| record.deleted && *record == *first)
+        }) {
+            compared.retain(|(_, record)| record.is_some());
+        }
         compared.sort_by_key(|(send_only, _)| *send_only);
         let differs = compared.iter().any(|(send_only, record)| {
             let agreed = compared[0].1;
             match (send_only, record, agreed) {
                 (true, Some(record), Some(agreed)) => !same_but_mtime(record, agreed),
+                (_, Some(record), Some(agreed)) => !same_but_sequence(record, agreed),
                 _ => *record != agreed,
             }
         });
+        let held_here: Vec<bool> = held_back.iter().map(|held| held.contains(path)).collect();
         if differs
-            && !unpublishable_result(sim, &states, path, &records)
+            && !unpublishable_result(sim, &states, path, &records, &held_here)
             && !behind_unfillable_gap(sim, &records)
         {
             let summary: Vec<String> = sim
@@ -165,8 +177,21 @@ pub fn converged(sim: &Sim) -> Vec<String> {
 }
 
 fn same_but_mtime(a: &FileRecord, b: &FileRecord) -> bool {
+    same_but_sequence(
+        &FileRecord {
+            mtime_ns: b.mtime_ns,
+            ..a.clone()
+        },
+        b,
+    )
+}
+
+/// A base re-signs its author's records under new sequences (M2 decision 2): a device that
+/// got a record from the base holds the same record as one that got it before, but for the
+/// sequence.
+fn same_but_sequence(a: &FileRecord, b: &FileRecord) -> bool {
     FileRecord {
-        mtime_ns: b.mtime_ns,
+        sequence: b.sequence,
         ..a.clone()
     } == *b
 }
@@ -269,8 +294,9 @@ fn disk_matches_index(
 }
 
 /// Every live file version a device published is still in some folder, unless a later
-/// published content change for its path includes its content change, or that of another
-/// record with the same bytes at that path (it was seen and replaced or deleted). A content
+/// published content change for its path, or for its conflict copy's path, includes its
+/// content change, or that of another record with the same bytes at that path (it was seen
+/// and replaced or deleted). A content
 /// change is a user's edit or delete, whose content vector is its whole vector; a resolution
 /// (decision 64) merges concurrent records and so includes the loser's vector without
 /// replacing it, since the loser must survive as a conflict copy. The content vector of the
@@ -323,19 +349,23 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
             continue;
         }
         // The same bytes at the same path are one version (decision 13), however many
-        // devices published them.
-        let same_bytes: Vec<&FileRecord> = sim
-            .published
-            .iter()
-            .filter(|other| other.path == record.path && other.content == record.content)
-            .collect();
-        let superseded = sim.published.iter().any(|later| {
-            later.path == record.path
-                && later.content_version == later.version
-                && same_bytes
-                    .iter()
-                    .any(|same| same.content_version.compare(&later.version) == VectorOrder::Lesser)
-        });
+        // devices published them. Its conflict copy is the content too, so a user's later
+        // change at the copy's path replaces it as well.
+        let superseded_at = |path: &NfcPath| {
+            let same_bytes: Vec<&FileRecord> = sim
+                .published
+                .iter()
+                .filter(|other| &other.path == path && other.content == record.content)
+                .collect();
+            sim.published.iter().any(|later| {
+                &later.path == path
+                    && later.content_version == later.version
+                    && same_bytes.iter().any(|same| {
+                        same.content_version.compare(&later.version) == VectorOrder::Lesser
+                    })
+            })
+        };
+        let superseded = superseded_at(&record.path) || superseded_at(&copy_name);
         if !in_a_folder && !superseded && !overridden(sim, record) {
             broken.push(format!(
                 "content {:02x} of {} ({:?}) is in no folder and nothing replaced it",
@@ -369,6 +399,47 @@ pub fn storage_misuse(sim: &Sim) -> Vec<String> {
                 .map(move |anomaly| format!("{}: {anomaly}", node.name))
         })
         .collect()
+}
+
+/// M2 decision 6: once every counted node committed a tombstone, no node later holds a live
+/// record that the tombstone dominates; a newer edit is not dominated. Left out: nodes that
+/// were absent past the limit (the known limit of decision 4) and paths where an author lost
+/// write access ([`Sim::revoked_at`]). A node that drops a path and later takes an older
+/// record there is caught as it happens (`history::note_forgotten`, in `sim.violations`).
+pub fn deleted_stays_deleted(sim: &Sim) -> Vec<String> {
+    let mut broken = Vec::new();
+    for tombstone in sim.history.tombstones.iter().filter(|t| t.settled) {
+        let gone = &tombstone.record;
+        if sim.revoked_at(&gone.path) {
+            continue;
+        }
+        for (index, node) in sim.nodes.iter().enumerate() {
+            if sim.history.was_absent.contains(&index) {
+                continue;
+            }
+            let Some(entry) = node.planner.entry(&gone.path) else {
+                continue;
+            };
+            if !entry.record.deleted
+                && entry.record.version.compare(&gone.version) == VectorOrder::Lesser
+            {
+                broken.push(format!(
+                    "{}: {} is live at {} after the delete {} every node committed",
+                    node.name,
+                    gone.path,
+                    describe(Some(&entry.record)),
+                    describe(Some(gone)),
+                ));
+            }
+        }
+    }
+    broken.extend(
+        sim.violations
+            .iter()
+            .filter(|violation| violation.contains("came back"))
+            .cloned(),
+    );
+    broken
 }
 
 pub fn describe(record: Option<&FileRecord>) -> String {

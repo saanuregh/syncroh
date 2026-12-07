@@ -37,13 +37,15 @@ fn reject(batch: &SignedBatch, reason: RejectReason, out: &mut Vec<Command>) {
 }
 
 impl Planner {
-    /// Order: signature, folder, this device's own identity, a refused cloned author, author
+    /// Order: signature, folder, an epoch a base replaced, this device's own identity, a
+    /// refused cloned author, author
     /// membership, per-record authorization, counter bound, sequence continuity, a second
     /// version of records already received; then merge, ignore routing, name check, directory
     /// check and the guard. A batch is accepted or rejected whole, since it is signed as a unit
     /// and a partly applied batch would leave a hole in the author's sequence. Batches of an
     /// author's older epochs are merged like current ones: records carry their own versions,
-    /// so an old record never undoes a newer one.
+    /// so an old record never undoes a newer one. Epochs a base of the author replaced are
+    /// refused (M2 decision 2).
     pub(super) fn on_batch(&mut self, now: Duration, batch: SignedBatch, out: &mut Vec<Command>) {
         let checked = batch
             .verify(&self.config.cluster_id)
@@ -57,6 +59,12 @@ impl Planner {
             });
         if let Err(reason) = checked {
             reject(&batch, reason, out);
+            return;
+        }
+        if let Some(replaced_epoch) = self.replaced_through(&batch.author)
+            && batch.epoch <= replaced_epoch
+        {
+            reject(&batch, RejectReason::Replaced { replaced_epoch }, out);
             return;
         }
         if batch.author == self.me && batch.epoch > self.config.epoch && self.pulling_after_reset()
@@ -108,7 +116,16 @@ impl Planner {
         self.advance(&batch);
         self.remember_received(&batch);
         self.note_merged(&batch, skip);
-        let records = batch.records.into_iter().skip(skip).collect();
+        let records: Vec<FileRecord> = batch.records.into_iter().skip(skip).collect();
+        self.note_sources(batch.author, batch.epoch, &records);
+        if batch.author == self.me {
+            self.note_own(batch.epoch, &records);
+        }
+        // Only an admitted base replaces its author's epochs here: one this device refuses
+        // under its spec leaves them, so a refusal never makes the author's records orphans.
+        if let Some(base) = batch.base {
+            self.learn_base(batch.author, base);
+        }
         self.merge_remote(now, records, out);
     }
 

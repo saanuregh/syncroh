@@ -130,6 +130,8 @@ impl Planner {
         for record in &records {
             self.remember_issued(record);
         }
+        self.note_own(self.config.epoch, &records);
+        self.note_sources(self.me, self.config.epoch, &records);
         out.extend(batches.into_iter().map(Command::SendBatch));
         true
     }

@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ack::AckedProgress;
 use crate::crypto::Fingerprint;
 use crate::guard::{DeleteSource, GuardState};
-use crate::index::{FileRecord, IndexEntry, Kind, SignedBatch};
+use crate::index::{BaseInfo, FileRecord, IndexEntry, Kind, SignedBatch, VersionVector};
 use crate::paths::{InvalidReason, NfcPath};
 use crate::spec::EffectiveSpec;
 
@@ -144,6 +145,20 @@ pub enum Event {
     PullDone {
         answered: usize,
     },
+    /// What the folder's other members acknowledged (M2 decision 3), from the node's store,
+    /// one entry per member it holds any for. A member missing here has acknowledged nothing.
+    /// The planner then compacts its own history and prunes tombstones where it is safe.
+    Acks(Vec<MemberAck>),
+}
+
+/// The latest acknowledged progress of one member of the folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberAck {
+    pub member: Fingerprint,
+    /// Silent past the spec's absence limit (M2 decision 4): it stops counting for compaction
+    /// and tombstone pruning.
+    pub absent: bool,
+    pub progress: Vec<AckedProgress>,
 }
 
 /// A path's state on disk as the planner believes it; storage refuses a step when the disk
@@ -288,8 +303,9 @@ pub struct AuthorProgress {
 
 /// Ask peers for every author's batches from `seen` on, per epoch; every batch of an epoch or
 /// author not listed is wanted from sequence 1, so a device that first hears an author's newer
-/// epoch still gets the older ones. It lists what this device received, not what it
-/// committed; acknowledgements are `ack::SignedAck`s of [`Planner::committed_progress`].
+/// epoch still gets the older ones that no base replaced. It lists what this device received,
+/// not what it committed; acknowledgements are `ack::SignedAck`s of
+/// [`Planner::committed_progress`].
 ///
 /// [`Planner::committed_progress`]: super::Planner::committed_progress
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +348,11 @@ pub enum RejectReason {
         expected: u64,
         actual: u64,
     },
+    /// The batch's epoch is one a base of its author replaced (M2 decision 2), as a stale
+    /// relay sends.
+    Replaced {
+        replaced_epoch: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +391,12 @@ pub enum StatusEvent {
     },
     PolicyUnavailable {
         message: String,
+    },
+    /// This device compacted its own history (M2 decision 2): `records` records still current
+    /// went into a base that replaces `replaced_epoch` and every older epoch of its own.
+    Compacted {
+        replaced_epoch: u64,
+        records: u64,
     },
 }
 
@@ -470,6 +497,43 @@ pub struct PlannerState {
     /// Received sequences not yet committed to the index, which acknowledgements stop below
     /// ([`super::Planner::committed_progress`]), sorted by author, epoch and sequence.
     pub uncommitted: Vec<UncommittedSequence>,
+    /// The newest base known per author, this device's own included, sorted by author.
+    pub bases: Vec<KnownBase>,
+    /// Per path, the newest record this device signed there in an epoch no base replaced;
+    /// sorted by path.
+    pub own_records: Vec<OwnRecord>,
+    /// Per path, the author epochs no base replaced whose batches delivered a record there;
+    /// sorted by path. A path whose every such epoch was replaced keeps an empty list.
+    pub sources: Vec<PathSources>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownBase {
+    #[serde(with = "crate::wire::fingerprint")]
+    pub author: Fingerprint,
+    pub base: BaseInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnRecord {
+    pub epoch: u64,
+    pub record: FileRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSources {
+    pub path: NfcPath,
+    /// Sorted by author and epoch.
+    pub sources: Vec<RecordSource>,
+}
+
+/// One author epoch that delivered records at a path, with the version of the first of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordSource {
+    #[serde(with = "crate::wire::fingerprint")]
+    pub author: Fingerprint,
+    pub epoch: u64,
+    pub oldest: VersionVector,
 }
 
 /// A sequence of `author` in `epoch` that this device received but has not committed to its

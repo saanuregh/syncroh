@@ -27,6 +27,7 @@
 pub mod server;
 
 #[cfg(unix)]
+mod folder_rows;
 mod handlers;
 #[cfg(unix)]
 mod proposals;
@@ -47,7 +48,7 @@ pub use client::{ClientError, call};
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 11;
+pub const API_VERSION: u32 = 12;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -344,6 +345,11 @@ pub struct FolderRow {
     /// The devices in `shared_with`, each with when its latest acknowledgement of the folder
     /// was signed (Unix seconds), if one arrived.
     pub acks: Vec<MemberHeard>,
+    /// Members that have not acknowledged all of this device's history yet, which compacting
+    /// it waits for; a member that refused one of its batches waits forever.
+    pub compaction_waits_on: Vec<String>,
+    /// Members silent past the cluster's absence limit, which compaction no longer waits for.
+    pub absent: Vec<String>,
 }
 
 /// A member of a folder and when it was last heard acknowledging it.

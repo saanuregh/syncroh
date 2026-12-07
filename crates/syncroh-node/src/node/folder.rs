@@ -5,11 +5,12 @@
 //! One folder's run: its planner, storage handle, ignore rules, watcher, hash cache, saved
 //! state, and the work in flight that decides whether it is idle.
 //!
-//! Starting a folder restores its planner from the index store. A folder state from another
+//! Starting a folder restores its planner from the index store. A folder state from an older
 //! store epoch (after a store roll-back) is an index reset: the planner starts empty and gets
 //! [`Event::IndexReset`] with the store epoch. The store has one epoch for the whole device,
 //! so every folder with a saved state is stale at once, and a `RaiseEpoch` in one folder
-//! resets the others (`commands.rs`), which keeps every saved state on the store epoch. A
+//! resets the others (`commands.rs`) onto a store epoch above every folder's. A folder that
+//! compacted its history (M2 decision 2) signs in an epoch above the store's until then. A
 //! reset keeps a persisted clone stop: the folder stays paused (decision 30).
 //!
 //! Stopping a folder (removed from the config, or restarted with new settings) first lets its
@@ -139,6 +140,7 @@ pub(super) struct FolderRuntime {
     pub(super) reports: VecDeque<StatusEvent>,
     /// The acknowledgement this run last sent (`acks.rs`).
     pub(super) ack_sent: Option<super::acks::AckSent>,
+    pub(super) acks_fed: Option<super::acks::AcksFed>,
 }
 
 impl FolderRuntime {
@@ -177,6 +179,7 @@ impl FolderRuntime {
             not_scanned_before: BTreeSet::new(),
             reports: VecDeque::new(),
             ack_sent: None,
+            acks_fed: None,
         }
     }
 
@@ -284,6 +287,16 @@ impl FolderRuntime {
                 .planner
                 .as_ref()
                 .map(|planner| Detail::of(planner.out_of_sync()))
+                .unwrap_or_default(),
+            compaction_waits: self
+                .planner
+                .as_ref()
+                .map(|planner| planner.compaction_waits())
+                .unwrap_or_default(),
+            absent: self
+                .planner
+                .as_ref()
+                .map(|planner| planner.absent_members())
                 .unwrap_or_default(),
         }
     }

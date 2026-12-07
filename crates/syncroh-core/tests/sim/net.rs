@@ -20,6 +20,13 @@ pub(crate) enum Message {
         request: BatchRequest,
         pull: u64,
     },
+    /// A signed acknowledgement, as `SignedAck` carries it.
+    Ack {
+        acker: Fingerprint,
+        acker_epoch: u64,
+        issued_s: u64,
+        progress: Vec<syncroh_core::ack::AckedProgress>,
+    },
 }
 
 pub(crate) struct Pull {
@@ -69,8 +76,19 @@ impl Sim {
         self.start_pull(node, request);
     }
 
+    /// The records of a base were published before; a base only signs them again (M2
+    /// decision 2), so they do not count as published here.
     pub fn send(&mut self, node: usize, batch: SignedBatch) {
-        if batch.author == self.nodes[node].planner_me() {
+        let own_epoch = self.nodes[node].planner.epoch();
+        let in_base = batch.base.is_some()
+            || self.nodes[node].store.iter().any(|held| {
+                held.author == batch.author
+                    && held.epoch == batch.epoch
+                    && held
+                        .base
+                        .is_some_and(|base| batch.first_seq <= base.records)
+            });
+        if batch.author == self.nodes[node].planner_me() && !(in_base && batch.epoch == own_epoch) {
             self.published.extend(batch.records.iter().cloned());
         }
         keep(&mut self.nodes[node].store, &batch);
@@ -162,6 +180,7 @@ impl Sim {
         let pull = match &message {
             Message::Batches { pull, .. } => *pull,
             Message::Request { pull, .. } => Some(*pull),
+            Message::Ack { .. } => None,
         };
         if !self.connected(from, to) || self.rng.chance(self.faults.drop) {
             self.finish_part(pull, 0);
@@ -175,6 +194,7 @@ impl Sim {
             });
         }
         match message {
+            Message::Ack { .. } => self.receive_ack(from, to, message),
             Message::Request { request, pull } => {
                 let batches = answer(&self.nodes[to].store, &request);
                 let reply = Message::Batches {
@@ -258,7 +278,11 @@ fn same_batch(a: &SignedBatch, b: &SignedBatch) -> bool {
         && a.signature == b.signature
 }
 
+/// A base archives its author's replaced epochs, which are never served again.
 fn keep(store: &mut Vec<SignedBatch>, batch: &SignedBatch) {
+    if let Some(base) = batch.base {
+        store.retain(|held| held.author != batch.author || held.epoch > base.replaced_epoch);
+    }
     if !store.iter().any(|held| same_batch(held, batch)) {
         store.push(batch.clone());
     }

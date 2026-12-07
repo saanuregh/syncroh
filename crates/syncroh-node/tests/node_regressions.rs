@@ -46,6 +46,9 @@ async fn stale_state_reset_keeps_clone_stop() {
             copy_waits: Vec::new(),
             out_of_sync: Vec::new(),
             uncommitted: Vec::new(),
+            bases: Vec::new(),
+            own_records: Vec::new(),
+            sources: Vec::new(),
         };
         store.save_folder_state("photos", &stale).unwrap();
     }

@@ -21,7 +21,7 @@ use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream, WriteErr
 use serde::{Deserialize, Serialize};
 use syncroh_core::ack::SignedAck;
 use syncroh_core::crypto::{PublicKey, Signature};
-use syncroh_core::index::SignedBatch;
+use syncroh_core::index::{BaseChunk, SignedBatch};
 use syncroh_core::log::LogHash;
 use syncroh_core::planner::BatchRequest;
 
@@ -102,14 +102,38 @@ pub enum Message {
     /// may read the folder: the sender's own when its committed progress changed, stored ones
     /// when a session starts, or one passed on that raised a value the sender stored.
     Ack(Box<SignedAck>),
+    /// [`Message::Batch`] for the first batch of a base (M2 decision 2), which carries its
+    /// `BaseInfo` apart so every other batch keeps its bytes.
+    BaseBatch(Box<BaseChunk>),
+    /// [`Message::PushedBatch`] for the first batch of a base.
+    PushedBaseBatch(Box<BaseChunk>),
+}
+
+impl Message {
+    /// A batch answering a [`Message::RequestBatches`].
+    pub fn answer_batch(batch: SignedBatch) -> Message {
+        match BaseChunk::of(&batch) {
+            Some(chunk) => Message::BaseBatch(Box::new(chunk)),
+            None => Message::Batch(batch),
+        }
+    }
+
+    /// A batch sent unasked.
+    pub fn pushed_batch(batch: SignedBatch) -> Message {
+        match BaseChunk::of(&batch) {
+            Some(chunk) => Message::PushedBaseBatch(Box::new(chunk)),
+            None => Message::PushedBatch(batch),
+        }
+    }
 }
 
 /// The size limit of the message whose encoding starts with `tag`. Unknown tags get the
 /// smallest limit; decoding then rejects them.
 pub fn frame_limit(tag: u8) -> usize {
     match tag {
-        3 | 6 | 9 | 12 | 13 => MAX_FRAME, // LogEntries, Batch, Blocks, PushedBatch, Proposal
-        2 | 5 | 14 => MEDIUM_FRAME,       // LogRequest, RequestBatches, Ack
+        // LogEntries, Batch, Blocks, PushedBatch, Proposal, BaseBatch, PushedBaseBatch
+        3 | 6 | 9 | 12 | 13 | 15 | 16 => MAX_FRAME,
+        2 | 5 | 14 => MEDIUM_FRAME, // LogRequest, RequestBatches, Ack
         _ => SMALL_FRAME,
     }
 }

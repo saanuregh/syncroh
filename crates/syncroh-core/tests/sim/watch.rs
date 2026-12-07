@@ -38,6 +38,7 @@ impl Sim {
                 });
             known.insert(record.path.clone(), merged);
         }
+        broken.extend(self.note_forgotten(node, &known));
         let seen = &mut self.nodes[node].seen_versions;
         for (path, version) in &known {
             if let Some(before) = seen.get(path)

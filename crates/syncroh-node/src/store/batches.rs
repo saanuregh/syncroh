@@ -3,20 +3,30 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Signed batches keyed by (folder, author, epoch, first sequence), for serving
-//! `RequestBatches`.
+//! `RequestBatches`. The first batch of a base (M2 decision 2) is stored like any batch, and
+//! its `BaseInfo` under the same key in `batch_bases` (store format 2), so every batch keeps
+//! its M1 bytes. Storing a base archives the author's replaced epochs, and their batches are
+//! refused from then on.
 
 use std::ops::Bound;
 
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction};
 use syncroh_core::crypto::{FINGERPRINT_LEN, Fingerprint};
-use syncroh_core::index::SignedBatch;
+use syncroh_core::index::{BaseInfo, SignedBatch};
 
 use super::StoreError;
+use super::archive::BATCH_ARCHIVE;
 use super::envelope::{decode, encode};
 
+type BatchKey = (&'static str, &'static [u8; FINGERPRINT_LEN], u64, u64);
+
 pub(super) const BATCHES_NAME: &str = "batches";
-pub(super) const BATCHES: TableDefinition<(&str, &[u8; FINGERPRINT_LEN], u64, u64), &[u8]> =
-    TableDefinition::new(BATCHES_NAME);
+pub(super) const BATCHES: TableDefinition<BatchKey, &[u8]> = TableDefinition::new(BATCHES_NAME);
+
+pub(super) const BATCH_BASES_NAME: &str = "batch_bases";
+/// The key of a base's first batch in `batches` to the envelope of its `BaseInfo`.
+pub(super) const BATCH_BASES: TableDefinition<BatchKey, &[u8]> =
+    TableDefinition::new(BATCH_BASES_NAME);
 
 /// What [`put`] did with a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,23 +39,86 @@ pub enum BatchOutcome {
     /// stored. Honest authors never sign two batches over one sequence, so this is a cloned
     /// identity or a lost write-ahead save.
     Conflict,
+    /// A base of the author replaced the batch's epoch; nothing was stored.
+    Replaced,
 }
 
 /// Keeps a (folder, author, epoch) free of overlapping batches, so every sequence has one
 /// batch and [`from`] finds it.
 pub(super) fn put(txn: &WriteTransaction, batch: &SignedBatch) -> Result<BatchOutcome, StoreError> {
+    let (folder, author) = (batch.folder.as_str(), batch.author.as_bytes());
+    if replaced_through(txn, folder, author)?.is_some_and(|replaced| batch.epoch <= replaced) {
+        return Ok(BatchOutcome::Replaced);
+    }
     let mut table = txn.open_table(BATCHES)?;
     if let Some(outcome) = existing(&table, batch)? {
         return Ok(outcome);
     }
-    let key = (
-        batch.folder.as_str(),
-        batch.author.as_bytes(),
-        batch.epoch,
-        batch.first_seq,
-    );
-    table.insert(key, encode(batch)?.as_slice())?;
+    let key = (folder, author, batch.epoch, batch.first_seq);
+    let plain = SignedBatch {
+        base: None,
+        ..batch.clone()
+    };
+    table.insert(key, encode(&plain)?.as_slice())?;
+    drop(table);
+    if let Some(base) = &batch.base {
+        txn.open_table(BATCH_BASES)?
+            .insert(key, encode(base)?.as_slice())?;
+        archive_through(txn, folder, author, base.replaced_epoch)?;
+    }
     Ok(BatchOutcome::New)
+}
+
+/// The newest epoch of `author` a stored base replaced.
+fn replaced_through(
+    txn: &WriteTransaction,
+    folder: &str,
+    author: &[u8; FINGERPRINT_LEN],
+) -> Result<Option<u64>, StoreError> {
+    if !has_bases(txn)? {
+        return Ok(None);
+    }
+    let table = txn.open_table(BATCH_BASES)?;
+    let newest = table
+        .range((folder, author, 0, 0)..=(folder, author, u64::MAX, u64::MAX))?
+        .next_back()
+        .transpose()?;
+    newest
+        .map(|(_, value)| decode::<BaseInfo>(BATCH_BASES_NAME, value.value()))
+        .transpose()
+        .map(|base| base.map(|base| base.replaced_epoch))
+}
+
+fn has_bases(txn: &WriteTransaction) -> Result<bool, StoreError> {
+    Ok(txn
+        .list_tables()?
+        .any(|table| redb::TableHandle::name(&table) == BATCH_BASES_NAME))
+}
+
+/// Moves the author's batches of epochs up to `through` to the archive, where nothing serves
+/// them, and drops the base markers among them.
+fn archive_through(
+    txn: &WriteTransaction,
+    folder: &str,
+    author: &[u8; FINGERPRINT_LEN],
+    through: u64,
+) -> Result<(), StoreError> {
+    let range = (folder, author, 0, 0)..=(folder, author, through, u64::MAX);
+    let mut batches = txn.open_table(BATCHES)?;
+    let mut archive = txn.open_table(BATCH_ARCHIVE)?;
+    let mut moved = Vec::new();
+    for row in batches.range(range.clone())? {
+        let (key, value) = row?;
+        let (_, _, epoch, first_seq) = key.value();
+        moved.push((epoch, first_seq, value.value().to_vec()));
+    }
+    for (epoch, first_seq, value) in moved {
+        archive.insert((folder, author, epoch, first_seq), value.as_slice())?;
+        batches.remove((folder, author, epoch, first_seq))?;
+    }
+    txn.open_table(BATCH_BASES)?
+        .retain_in(range, |_, _| false)?;
+    Ok(())
 }
 
 /// `Same` or `Conflict` when a stored batch of the author and epoch holds one of the batch's
@@ -94,11 +167,37 @@ fn end_of(batch: &SignedBatch) -> u128 {
 }
 
 pub(super) fn remove_folder(txn: &WriteTransaction, folder: &str) -> Result<(), StoreError> {
-    let mut table = txn.open_table(BATCHES)?;
     let low = (folder, &[0; FINGERPRINT_LEN], 0, 0);
     let high = (folder, &[0xff; FINGERPRINT_LEN], u64::MAX, u64::MAX);
-    table.retain_in(low..=high, |_, _| false)?;
+    txn.open_table(BATCHES)?
+        .retain_in(low..=high, |_, _| false)?;
+    if has_bases(txn)? {
+        txn.open_table(BATCH_BASES)?
+            .retain_in(low..=high, |_, _| false)?;
+    }
     Ok(())
+}
+
+/// Attaches the stored `BaseInfo` to a base's first batch.
+fn with_base(txn: &ReadTransaction, mut batch: SignedBatch) -> Result<SignedBatch, StoreError> {
+    if batch.first_seq != 1 {
+        return Ok(batch);
+    }
+    let table = match txn.open_table(BATCH_BASES) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(batch),
+        Err(error) => return Err(error.into()),
+    };
+    let key = (
+        batch.folder.as_str(),
+        batch.author.as_bytes(),
+        batch.epoch,
+        batch.first_seq,
+    );
+    if let Some(value) = table.get(key)? {
+        batch.base = Some(decode(BATCH_BASES_NAME, value.value())?);
+    }
+    Ok(batch)
 }
 
 pub(super) fn from(
@@ -121,7 +220,7 @@ pub(super) fn from(
     if let Some(row) = covering {
         let batch: SignedBatch = decode(BATCHES_NAME, row?.1.value())?;
         if end_of(&batch) > u128::from(seq) {
-            batches.push(batch);
+            batches.push(with_base(txn, batch)?);
         }
     }
     let later = (
@@ -132,7 +231,7 @@ pub(super) fn from(
         if batches.len() >= limit {
             break;
         }
-        batches.push(decode(BATCHES_NAME, row?.1.value())?);
+        batches.push(with_base(txn, decode(BATCHES_NAME, row?.1.value())?)?);
     }
     Ok(batches)
 }

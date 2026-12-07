@@ -95,6 +95,20 @@ pub enum Op {
     Override {
         node: usize,
     },
+    /// `node` signs and sends what it committed (M2 decision 3).
+    Ack {
+        node: usize,
+    },
+    /// `node`'s planner gets the acks it holds, and may compact and prune (M2 decision 2).
+    Compact {
+        node: usize,
+    },
+    /// `node` goes silent for `days`; past the spec's limit peers stop counting it (M2
+    /// decision 4).
+    Absent {
+        node: usize,
+        days: u64,
+    },
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
@@ -200,6 +214,10 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
             Op::Write { node, name: name("b.txt"), content }
         }),
         1 => (0..4usize).prop_map(|node| Op::Override { node }),
+        3 => (0..4usize).prop_map(|node| Op::Ack { node }),
+        3 => (0..4usize).prop_map(|node| Op::Compact { node }),
+        1 => (0..4usize, prop_oneof![Just(30u64), Just(120u64)])
+            .prop_map(|(node, days)| Op::Absent { node, days }),
     ]
 }
 
@@ -340,6 +358,9 @@ pub fn apply(sim: &mut Sim, op: &Op) {
         Op::Override { node } => {
             sim.handle(node, Event::Override);
         }
+        Op::Ack { node } => sim.send_ack(node),
+        Op::Compact { node } => sim.feed_acks(node),
+        Op::Absent { node, days } => sim.absent(node, days),
         Op::RejectPaused => {
             for node in 0..sim.nodes.len() {
                 if matches!(sim.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {

@@ -6,7 +6,7 @@
 //! the next store format step or `syncroh store vacuum`. Rows keep the key and value of the
 //! table they came from, so moving one back needs no conversion.
 
-use redb::{ReadableTableMetadata, TableDefinition, WriteTransaction};
+use redb::{ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction};
 use syncroh_core::crypto::FINGERPRINT_LEN;
 
 use super::StoreError;
@@ -30,4 +30,19 @@ pub(super) fn vacuum(txn: &WriteTransaction) -> Result<u64, StoreError> {
     removed += batches.len()?;
     batches.retain(|_, _| false)?;
     Ok(removed)
+}
+
+/// Whether compaction archived a batch, or a base is stored; the archive may have been
+/// vacuumed since, but a stored base stays.
+pub(super) fn holds_compacted_batches(txn: &WriteTransaction) -> Result<bool, StoreError> {
+    let tables: Vec<String> = txn
+        .list_tables()?
+        .map(|table| table.name().to_owned())
+        .collect();
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    if has(BATCH_ARCHIVE_NAME) && !txn.open_table(BATCH_ARCHIVE)?.is_empty()? {
+        return Ok(true);
+    }
+    let bases = super::batches::BATCH_BASES;
+    Ok(has(super::batches::BATCH_BASES_NAME) && !txn.open_table(bases)?.is_empty()?)
 }

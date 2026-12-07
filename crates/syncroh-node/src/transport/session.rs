@@ -55,7 +55,8 @@ const BULK_CAPACITY: usize = 16;
 const RELAY_CAPACITY: usize = 64;
 
 pub(crate) enum Outgoing {
-    Message(Message),
+    /// Boxed: a message holding a batch is far larger than a flush.
+    Message(Box<Message>),
     /// Answered once everything queued before it is written.
     Flush(oneshot::Sender<()>),
 }
@@ -108,7 +109,7 @@ impl Link {
     /// Queues an answer, waiting for room.
     pub(crate) async fn answer(&self, message: Message) -> Result<(), SessionError> {
         self.bulk
-            .send(Outgoing::Message(message))
+            .send(Outgoing::Message(Box::new(message)))
             .await
             .map_err(|_| SessionError::Closed)
     }
@@ -149,7 +150,7 @@ impl Session {
     /// read the batch's folder.
     pub fn send_batch(&self, batch: SignedBatch) -> Result<(), SessionError> {
         self.check_readable(&batch)?;
-        self.link.push(Message::PushedBatch(batch))
+        self.link.push(Message::pushed_batch(batch))
     }
 
     /// Queues another author's batch to pass on (decision 51) without waiting, on a queue of
@@ -158,7 +159,7 @@ impl Session {
     /// folder.
     pub fn relay_batch(&self, batch: SignedBatch) -> Result<bool, SessionError> {
         self.check_readable(&batch)?;
-        self.link.offer(Message::PushedBatch(batch))
+        self.link.offer(Message::pushed_batch(batch))
     }
 
     fn check_readable(&self, batch: &SignedBatch) -> Result<(), SessionError> {
@@ -431,8 +432,8 @@ fn spawn_writer(
         loop {
             let next = tokio::select! {
                 biased;
-                Some(message) = control_queue.recv() => Outgoing::Message(message),
-                Some(message) = relay_queue.recv() => Outgoing::Message(message),
+                Some(message) = control_queue.recv() => Outgoing::Message(Box::new(message)),
+                Some(message) = relay_queue.recv() => Outgoing::Message(Box::new(message)),
                 Some(item) = bulk_queue.recv() => item,
                 else => break,
             };

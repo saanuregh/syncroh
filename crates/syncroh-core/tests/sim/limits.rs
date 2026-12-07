@@ -13,11 +13,13 @@ use syncroh_core::paths::InvalidReason;
 /// only it knows. That is a receive-only device (in the final spec), or a device holding a
 /// live file under a name that clashes in case with another here. Its record is left out only
 /// when it has the very version every other node agrees on, and those nodes hold one record.
+/// Send-only nodes that hold the path back (`held_back`) are not compared.
 pub(crate) fn unpublishable_result(
     sim: &Sim,
     states: &[PlannerState],
     path: &NfcPath,
     records: &[Option<FileRecord>],
+    held_back: &[bool],
 ) -> bool {
     let receive_only = &sim.specs.last().expect("a spec").folders[FOLDER].receive_only;
     let cannot_publish = |node: usize| {
@@ -31,6 +33,9 @@ pub(crate) fn unpublishable_result(
     let mut skipped = Vec::new();
     let mut rest = Vec::new();
     for (node, record) in records.iter().enumerate() {
+        if held_back[node] {
+            continue;
+        }
         if cannot_publish(node) {
             skipped.push(record);
         } else {
@@ -40,8 +45,18 @@ pub(crate) fn unpublishable_result(
     let Some(agreed) = rest.first() else {
         return false;
     };
+    // A base signs records again under new sequences (M2 decision 2).
+    let same_record = |a: &Option<FileRecord>, b: &Option<FileRecord>| match (a, b) {
+        (Some(a), Some(b)) => {
+            FileRecord {
+                sequence: b.sequence,
+                ..a.clone()
+            } == *b
+        }
+        _ => a == b,
+    };
     !skipped.is_empty()
-        && rest.iter().all(|record| record == agreed)
+        && rest.iter().all(|record| same_record(record, agreed))
         && skipped.iter().all(|record| {
             record.as_ref().map(|r| &r.version) == agreed.as_ref().map(|r| &r.version)
         })

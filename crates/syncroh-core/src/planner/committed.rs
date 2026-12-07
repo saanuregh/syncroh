@@ -24,8 +24,8 @@ impl Planner {
     /// Per author and epoch, the next sequence `S` such that every record of that author and
     /// epoch below `S` is committed to the index, with this device's own current epoch at
     /// its next sequence. Never above what [`Planner::batch_request`] lists, and never lower
-    /// than before in the same planner epoch ([`Planner::epoch`]), which an index reset
-    /// changes.
+    /// than before in the same planner epoch ([`Planner::epoch`]), which an index reset or a
+    /// compaction changes. Epochs a base replaced are left out.
     pub fn committed_progress(&self) -> Vec<(Fingerprint, u64, u64)> {
         let mut progress: Vec<(Fingerprint, u64, u64)> = self
             .progress

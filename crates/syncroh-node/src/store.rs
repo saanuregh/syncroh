@@ -24,6 +24,7 @@ mod archive;
 mod batches;
 mod envelope;
 mod folder;
+mod history;
 mod known;
 mod log;
 mod meta;
@@ -33,6 +34,7 @@ mod proposals;
 
 pub use acks::StoredAck;
 pub use batches::BatchOutcome;
+pub use history::FolderHistory;
 pub use migrate::{MIGRATIONS, Migration};
 
 use std::collections::BTreeMap;
@@ -97,6 +99,11 @@ pub enum StoreError {
          run an older build, enroll this device again with an empty state directory"
     )]
     LogSnapshotTooNew(u32),
+    #[error(
+        "this device compacted index history, which format version {0} cannot serve; to run \
+         an older build, enroll this device again with an empty state directory"
+    )]
+    CompactedTooNew(u32),
     #[error("log entry in the index store")]
     Log(#[from] LogError),
     #[error("migrating the index store from format version {from} to {to}")]
@@ -253,7 +260,10 @@ impl Store {
         self.write(Durability::Immediate, |txn| {
             folder::save(txn, folder, state)?;
             for batch in batches {
-                if batches::put(txn, batch)? == BatchOutcome::Conflict {
+                if matches!(
+                    batches::put(txn, batch)?,
+                    BatchOutcome::Conflict | BatchOutcome::Replaced
+                ) {
                     return Err(StoreError::BatchConflict {
                         author: batch.author,
                         epoch: batch.epoch,
@@ -272,13 +282,24 @@ impl Store {
         folder::load(&self.db.begin_read()?, folder)
     }
 
-    /// Whether the folder has a saved state from another store epoch, as after a roll-back:
+    /// Whether the folder has a saved state from an older store epoch, as after a roll-back:
     /// the driver must treat it as an index reset rather than restore it. `false` for a folder
-    /// never saved.
+    /// never saved. A folder that compacted its history signs in an epoch above the store's
+    /// (M2 decision 2), and a roll-back refuses such a store, so only an older one is stale.
     pub fn folder_state_is_stale(&self, folder: &str) -> Result<bool, StoreError> {
         let txn = self.db.begin_read()?;
         let store_epoch = meta::epoch(&txn.open_table(META)?)?;
-        Ok(folder::epoch(&txn, folder)?.is_some_and(|epoch| epoch != store_epoch))
+        Ok(folder::epoch(&txn, folder)?.is_some_and(|epoch| epoch < store_epoch))
+    }
+
+    /// The history a planner tracks for compaction, rebuilt from the folder's stored batches
+    /// and bases, for a state saved before the planner tracked it.
+    pub fn folder_history(
+        &self,
+        folder: &str,
+        me: &Fingerprint,
+    ) -> Result<FolderHistory, StoreError> {
+        history::of(&self.db.begin_read()?, folder, me)
     }
 
     /// Removes the folder's state, hash cache, batches and acknowledgements in one durable
@@ -316,7 +337,8 @@ impl Store {
 
     /// Stores a relayed batch to serve later. Only for batches that passed
     /// `SignedBatch::verify`: the store compares records, not signatures. A conflicting batch
-    /// is not stored.
+    /// is not stored, nor one of an epoch a stored base replaced. Storing a base archives its
+    /// author's replaced epochs in the same commit.
     pub fn put_batch(&self, batch: &SignedBatch) -> Result<BatchOutcome, StoreError> {
         self.write(Durability::Immediate, |txn| batches::put(txn, batch))
     }

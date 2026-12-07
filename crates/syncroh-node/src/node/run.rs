@@ -271,6 +271,7 @@ impl Engine {
                 _ = save.tick() => {
                     self.save_dirty().await;
                     self.send_acks(false).await;
+                    self.feed_acks(false).await;
                 }
                 _ = purge.tick() => self.daily_cleanup(),
                 _ = pull.tick() => self.pull_all(),

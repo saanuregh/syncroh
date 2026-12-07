@@ -42,6 +42,9 @@ fn crash_state(k: u64) -> PlannerState {
         copy_waits: Vec::new(),
         out_of_sync: Vec::new(),
         uncommitted: Vec::new(),
+        bases: Vec::new(),
+        own_records: Vec::new(),
+        sources: Vec::new(),
     }
 }
 

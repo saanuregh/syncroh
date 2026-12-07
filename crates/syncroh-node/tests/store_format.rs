@@ -231,10 +231,14 @@ fn migration_up_down_keeps_old_data() {
 }
 
 /// The tables store format 2 adds.
-const FORMAT_2_TABLES: [&str; 7] = [
+const FORMAT_2_TABLES: [&str; 11] = [
     "ackers",
     "acks",
     "batch_archive",
+    "batch_bases",
+    "folder_bases",
+    "folder_own_records",
+    "folder_sources",
     "folder_uncommitted",
     "log_archive",
     "out_of_sync",
@@ -249,11 +253,14 @@ fn format_2_up_down_keeps_m1_data() {
     let path = db_path(&dir);
     let store = Store::open_with(&path, &[]).unwrap();
     assert_eq!(store.format_version(), 1);
-    // M1 had no send-only folders and kept no uncommitted sequences.
+    // M1 had no send-only folders and kept no uncommitted sequences or compaction history.
     let state = PlannerState {
         epoch: store.epoch().unwrap(),
         out_of_sync: Vec::new(),
         uncommitted: Vec::new(),
+        bases: Vec::new(),
+        own_records: Vec::new(),
+        sources: Vec::new(),
         ..sample_state()
     };
     store.save_folder_state("photos", &state).unwrap();
@@ -395,6 +402,9 @@ fn rolling_back_keeps_out_of_sync_records_as_pending() {
         pending,
         out_of_sync: Vec::new(),
         uncommitted: Vec::new(),
+        bases: Vec::new(),
+        own_records: Vec::new(),
+        sources: Vec::new(),
         ..state
     };
     assert_eq!(store.load_folder_state("photos").unwrap(), Some(expected));
@@ -419,6 +429,7 @@ fn stored_bytes_are_pinned() {
         first_seq: 1,
         records: records(1, 2),
         signature: signature.clone(),
+        base: None,
     };
     let root = key(50);
     let mut signatures = SignatureList::new();

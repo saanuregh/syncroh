@@ -22,8 +22,11 @@ mod planner_support;
 mod bugs_disk;
 mod bugs_merge;
 mod check;
+mod compaction;
+mod compaction_sweep;
 mod fs;
 mod guard_lift;
+mod history;
 mod lifecycle;
 mod limits;
 mod net;
@@ -32,6 +35,7 @@ mod review;
 mod review_clash;
 mod review_limits;
 mod review_sweep;
+mod sched;
 mod sim;
 mod spec;
 mod watch;
@@ -98,6 +102,14 @@ proptest! {
     }
 
     #[test]
+    fn sim_deleted_stays_deleted((seed, ops) in scenario(ALL)) {
+        let (sim, settled) = run(seed, &ops);
+        prop_assert!(settled, "never went quiet");
+        let broken = check::deleted_stays_deleted(&sim);
+        prop_assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    #[test]
     fn sim_vectors_monotonic((seed, ops) in scenario(ALL)) {
         let (sim, _) = run(seed, &ops);
         prop_assert!(sim.violations.is_empty(), "{:#?}", sim.violations);
@@ -150,11 +162,13 @@ fn sim_index_reset_does_not_resurrect() {
         sim.heal();
         assert!(sim.drain(), "seed {seed}: never settled after the reset");
 
+        // The drain's acknowledgements may prune the tombstone (M2 decision 5).
         let x = path("x.txt");
         for node in &sim.nodes {
-            let entry = node.planner.entry(&x).expect("x.txt is known");
             assert!(
-                entry.record.deleted,
+                node.planner
+                    .entry(&x)
+                    .is_none_or(|entry| entry.record.deleted),
                 "seed {seed}: {} resurrected x.txt",
                 node.name
             );

@@ -94,6 +94,7 @@ mod tests {
             folders: BTreeMap::new(),
             approvals: 1,
             policy_sets: vec![Vec::new()],
+            absence_limit_days: syncroh_core::spec::DEFAULT_ABSENCE_LIMIT_DAYS,
         }
     }
 

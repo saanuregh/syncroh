@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use super::{
-    AuthorProgress, AuthorState, ClonedAuthor, Command, Held, PauseReason, Phase, Planner,
-    PlannerConfig, PlannerState, ScanScope,
+    AuthorProgress, AuthorState, ClonedAuthor, Command, Held, KnownBase, OwnRecord, PathSources,
+    PauseReason, Phase, Planner, PlannerConfig, PlannerState, RecordSource, ScanScope,
 };
 use crate::crypto::SigningKey;
 use crate::guard::DeleteGuard;
@@ -79,6 +79,22 @@ impl Planner {
         }
         planner.refused = state.refused_batches;
         planner.restore_uncommitted(state.uncommitted);
+        for known in state.bases {
+            planner.bases.insert(known.author, known.base);
+        }
+        for own in state.own_records {
+            planner
+                .own_records
+                .insert(own.record.path.clone(), (own.epoch, own.record));
+        }
+        for path in state.sources {
+            let sources = path
+                .sources
+                .into_iter()
+                .map(|source| ((source.author, source.epoch), source.oldest))
+                .collect();
+            planner.sources.insert(path.path, sources);
+        }
         planner.restore_copy_waits(state.copy_waits);
         if state.cloned_identity {
             planner.phase = Phase::Stopped;
@@ -145,6 +161,34 @@ impl Planner {
             copy_waits: self.saved_copy_waits(),
             out_of_sync: self.out_of_sync_records().cloned().collect(),
             uncommitted: self.saved_uncommitted(),
+            bases: self
+                .bases
+                .iter()
+                .map(|(&author, &base)| KnownBase { author, base })
+                .collect(),
+            own_records: self
+                .own_records
+                .values()
+                .map(|(epoch, record)| OwnRecord {
+                    epoch: *epoch,
+                    record: record.clone(),
+                })
+                .collect(),
+            sources: self
+                .sources
+                .iter()
+                .map(|(path, sources)| PathSources {
+                    path: path.clone(),
+                    sources: sources
+                        .iter()
+                        .map(|(&(author, epoch), oldest)| RecordSource {
+                            author,
+                            epoch,
+                            oldest: oldest.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }

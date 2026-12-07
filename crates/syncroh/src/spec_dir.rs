@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use syncroh_node::api::fingerprint_text;
 use syncroh_node::syncroh_core::log::LogHash;
 use syncroh_node::syncroh_core::spec::{
-    CLUSTER_FILE, ClusterSpec, DeviceEntry, FolderEntry, POLICY_SUFFIX, SpecFile, SpecFiles,
-    parse_spec_dir,
+    CLUSTER_FILE, ClusterSpec, DEFAULT_ABSENCE_LIMIT_DAYS, DeviceEntry, FolderEntry, POLICY_SUFFIX,
+    SpecFile, SpecFiles, parse_spec_dir,
 };
 use syncroh_node::text::hex;
 
@@ -96,6 +96,9 @@ pub fn render(spec: &ClusterSpec) -> String {
     }
     if spec.min_version != 1 {
         let _ = writeln!(text, "min_version = {}", spec.min_version);
+    }
+    if spec.absence_limit_days != DEFAULT_ABSENCE_LIMIT_DAYS {
+        let _ = writeln!(text, "absence_limit_days = {}", spec.absence_limit_days);
     }
     let _ = writeln!(text, "admins = {}", list(&spec.admins));
     for device in &spec.devices {
@@ -266,6 +269,12 @@ pub fn diff(old: &ClusterSpec, new: &ClusterSpec) -> Vec<String> {
         lines.push(format!(
             "~ min_version {} -> {}",
             old.min_version, new.min_version
+        ));
+    }
+    if old.absence_limit_days != new.absence_limit_days {
+        lines.push(format!(
+            "~ absence_limit_days {} -> {}",
+            old.absence_limit_days, new.absence_limit_days
         ));
     }
     let old_policies = by_name(&old.policies, |policy| &policy.name);

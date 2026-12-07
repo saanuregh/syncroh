@@ -14,6 +14,8 @@ use crate::wire;
 
 pub const MAX_BATCH_RECORDS: usize = 1000;
 const BATCH_DOMAIN: &str = "index-batch";
+/// Base chunks sign another message, so every other batch keeps its M1 bytes and signature.
+const BASE_DOMAIN: &str = "index-base";
 
 /// The first 8 bytes of a device fingerprint, big-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -207,6 +209,8 @@ pub enum BatchError {
     SequenceOverflow { index: usize },
     #[error("the batch's public key does not match its author fingerprint")]
     AuthorMismatch,
+    #[error("a base must be the first batch of the epoch after the one it replaces")]
+    MisplacedBase,
     #[error("encoding the batch failed")]
     Encode(#[source] postcard::Error),
     #[error("batch signature")]
@@ -230,6 +234,61 @@ pub struct SignedBatch {
     pub records: Vec<FileRecord>,
     #[serde(with = "wire::signature")]
     pub signature: Signature,
+    /// Set on the first batch of a base (M2 decision 2) and covered by its signature. Never
+    /// part of the encoding, so every other batch keeps its M1 bytes: the wire and the store
+    /// carry a base's first batch as a [`BaseChunk`], and encoding a batch with a base fails.
+    #[serde(skip_deserializing, serialize_with = "refuse_base")]
+    pub base: Option<BaseInfo>,
+}
+
+/// What the first batch of a base states. A base is an author's compaction of its own history:
+/// a new epoch, `replaced_epoch + 1`, from sequence 1, holding the author's records that were
+/// still current in its index. Every older epoch of the author is replaced: refused and never
+/// served again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseInfo {
+    pub replaced_epoch: u64,
+    /// One past the last sequence the author signed in `replaced_epoch`.
+    pub final_seq: u64,
+    /// How many records the base holds, from sequence 1; they may span several batches.
+    pub records: u64,
+}
+
+/// The first batch of a base as the wire and the store carry it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseChunk {
+    pub batch: SignedBatch,
+    pub base: BaseInfo,
+}
+
+impl BaseChunk {
+    /// `None` for a batch that is not the first of a base.
+    pub fn of(batch: &SignedBatch) -> Option<BaseChunk> {
+        let base = batch.base?;
+        Some(BaseChunk {
+            batch: SignedBatch {
+                base: None,
+                ..batch.clone()
+            },
+            base,
+        })
+    }
+
+    pub fn into_batch(self) -> SignedBatch {
+        SignedBatch {
+            base: Some(self.base),
+            ..self.batch
+        }
+    }
+}
+
+fn refuse_base<S: serde::Serializer>(base: &Option<BaseInfo>, s: S) -> Result<S::Ok, S::Error> {
+    match base {
+        None => s.serialize_unit(),
+        Some(_) => Err(serde::ser::Error::custom(
+            "the first batch of a base is encoded as a BaseChunk",
+        )),
+    }
 }
 
 /// The signed bytes: postcard of these fields, crypto values as their raw bytes.
@@ -255,31 +314,49 @@ impl SignedBatch {
         first_seq: u64,
         records: Vec<FileRecord>,
     ) -> Result<SignedBatch, BatchError> {
+        Self::sign_with(key, cluster_id, folder, epoch, first_seq, records, None)
+    }
+
+    /// Signs the first batch of a base, in epoch `base.replaced_epoch + 1` from sequence 1.
+    pub fn sign_base(
+        key: &SigningKey,
+        cluster_id: &Fingerprint,
+        folder: String,
+        records: Vec<FileRecord>,
+        base: BaseInfo,
+    ) -> Result<SignedBatch, BatchError> {
+        let epoch = base
+            .replaced_epoch
+            .checked_add(1)
+            .ok_or(BatchError::MisplacedBase)?;
+        Self::sign_with(key, cluster_id, folder, epoch, 1, records, Some(base))
+    }
+
+    fn sign_with(
+        key: &SigningKey,
+        cluster_id: &Fingerprint,
+        folder: String,
+        epoch: u64,
+        first_seq: u64,
+        records: Vec<FileRecord>,
+        base: Option<BaseInfo>,
+    ) -> Result<SignedBatch, BatchError> {
         let author_key = key.public();
         let author = author_key.fingerprint();
-        check_records(first_seq, &records)?;
-        let message = BatchMessage::new(
-            cluster_id,
-            &author,
-            &author_key,
-            &folder,
-            epoch,
-            first_seq,
-            &records,
-        )
-        .encode()?;
-        let signature = key
-            .sign(BATCH_DOMAIN, &message)
-            .map_err(BatchError::Crypto)?;
-        Ok(SignedBatch {
+        let mut batch = SignedBatch {
             author,
             author_key,
             folder,
             epoch,
             first_seq,
             records,
-            signature,
-        })
+            signature: Signature::from_bytes(key.public().alg(), Vec::new()),
+            base,
+        };
+        batch.check_shape()?;
+        let (domain, message) = batch.message(cluster_id)?;
+        batch.signature = key.sign(domain, &message).map_err(BatchError::Crypto)?;
+        Ok(batch)
     }
 
     /// Checks that the key belongs to the author and signed these records for this cluster.
@@ -288,8 +365,27 @@ impl SignedBatch {
         if self.author_key.fingerprint() != self.author {
             return Err(BatchError::AuthorMismatch);
         }
+        self.check_shape()?;
+        let (domain, message) = self.message(cluster_id)?;
+        verify(&self.author_key, domain, &message, &self.signature).map_err(BatchError::Crypto)
+    }
+
+    fn check_shape(&self) -> Result<(), BatchError> {
         check_records(self.first_seq, &self.records)?;
-        let message = BatchMessage::new(
+        if let Some(base) = &self.base {
+            let count = u64::try_from(self.records.len()).unwrap_or(u64::MAX);
+            let placed = self.first_seq == 1
+                && base.replaced_epoch.checked_add(1) == Some(self.epoch)
+                && count <= base.records;
+            if !placed {
+                return Err(BatchError::MisplacedBase);
+            }
+        }
+        Ok(())
+    }
+
+    fn message(&self, cluster_id: &Fingerprint) -> Result<(&'static str, Vec<u8>), BatchError> {
+        let batch = BatchMessage::new(
             cluster_id,
             &self.author,
             &self.author_key,
@@ -297,10 +393,12 @@ impl SignedBatch {
             self.epoch,
             self.first_seq,
             &self.records,
-        )
-        .encode()?;
-        verify(&self.author_key, BATCH_DOMAIN, &message, &self.signature)
-            .map_err(BatchError::Crypto)
+        );
+        let encoded = match &self.base {
+            None => (BATCH_DOMAIN, postcard::to_allocvec(&batch)),
+            Some(base) => (BASE_DOMAIN, postcard::to_allocvec(&(batch, base))),
+        };
+        Ok((encoded.0, encoded.1.map_err(BatchError::Encode)?))
     }
 }
 
@@ -324,10 +422,6 @@ impl<'a> BatchMessage<'a> {
             first_seq,
             records,
         }
-    }
-
-    fn encode(&self) -> Result<Vec<u8>, BatchError> {
-        postcard::to_allocvec(self).map_err(BatchError::Encode)
     }
 }
 

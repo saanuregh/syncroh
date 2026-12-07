@@ -26,6 +26,7 @@ impl Sim {
         self.nodes[node].seen_versions.clear();
         self.nodes[node].seen_progress.clear();
         self.nodes[node].seen_committed.clear();
+        self.forget_dropped(node);
         if state.guard.paused_by.is_none() {
             self.nodes[node].guard_hold = false;
         }
@@ -67,6 +68,10 @@ impl Sim {
         entry.seen_versions.clear();
         entry.seen_progress.clear();
         entry.store.clear();
+        self.forget_dropped(node);
+        if let Some(acks) = self.history.acks.get_mut(node) {
+            acks.clear();
+        }
         self.handle(node, Event::IndexReset { epoch });
     }
 }

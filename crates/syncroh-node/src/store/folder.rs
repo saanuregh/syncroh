@@ -7,7 +7,8 @@
 //! entry, unsent record, pending record, issued record, (author, epoch) progress, held local
 //! delete, path under the resync rules, refused batch and conflict copy a resolution waits
 //! for in the tables below, and a send-only device's out-of-sync records per path in
-//! `out_of_sync` and the sequences received but not committed in `folder_uncommitted` (both
+//! `out_of_sync`, the sequences received but not committed in `folder_uncommitted`, and the
+//! history compaction tracks in `folder_bases`, `folder_own_records` and `folder_sources` (all
 //! store format 2).
 
 use std::collections::BTreeMap;
@@ -49,6 +50,16 @@ const COPY_WAITS: &str = "folder_copy_waits";
 pub(super) const OUT_OF_SYNC: &str = "out_of_sync";
 /// Row key: author fingerprint, then epoch and sequence big-endian.
 pub(super) const UNCOMMITTED: &str = "folder_uncommitted";
+/// Row key: the author fingerprint.
+pub(super) const BASES: &str = "folder_bases";
+/// Row key: the path.
+pub(super) const OWN_RECORDS: &str = "folder_own_records";
+/// Row key: the path.
+pub(super) const SOURCES: &str = "folder_sources";
+/// The row tables store format 2 added; a store written before one of them lacks it until a
+/// save needs it.
+pub(super) const FORMAT_2_ROW_TABLES: [&str; 5] =
+    [OUT_OF_SYNC, UNCOMMITTED, BASES, OWN_RECORDS, SOURCES];
 
 const ROW_TABLES: [&str; 9] = [
     ENTRIES,
@@ -98,7 +109,7 @@ pub(super) fn remove(
     for name in ROW_TABLES.iter().chain(extra) {
         replace_rows(txn, name, folder, Rows::new())?;
     }
-    for name in [OUT_OF_SYNC, UNCOMMITTED] {
+    for name in FORMAT_2_ROW_TABLES {
         if has_table(txn, name)? {
             replace_rows(txn, name, folder, Rows::new())?;
         }
@@ -130,6 +141,9 @@ pub(super) fn save(
         copy_waits,
         out_of_sync,
         uncommitted,
+        bases,
+        own_records,
+        sources,
     } = state;
     let scalars = encode(&Scalars {
         epoch: *epoch,
@@ -195,18 +209,31 @@ pub(super) fn save(
         .map(|wait| Ok((path_key(wait.copy.path.as_str()), encode(wait)?)))
         .collect::<Result<Rows, StoreError>>()?;
     replace_rows(txn, COPY_WAITS, folder, copy_rows)?;
-    if !uncommitted.is_empty() || has_table(txn, UNCOMMITTED)? {
-        let rows = uncommitted
-            .iter()
-            .map(|item| {
-                let mut key = item.author.as_bytes().to_vec();
-                key.extend_from_slice(&item.epoch.to_be_bytes());
-                key.extend_from_slice(&item.sequence.to_be_bytes());
-                Ok((key, encode(item)?))
-            })
-            .collect::<Result<Rows, StoreError>>()?;
-        replace_rows(txn, UNCOMMITTED, folder, rows)?;
-    }
+    let uncommitted_rows = uncommitted
+        .iter()
+        .map(|item| {
+            let mut key = item.author.as_bytes().to_vec();
+            key.extend_from_slice(&item.epoch.to_be_bytes());
+            key.extend_from_slice(&item.sequence.to_be_bytes());
+            Ok((key, encode(item)?))
+        })
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_format_2_rows(txn, UNCOMMITTED, folder, uncommitted_rows)?;
+    let base_rows = bases
+        .iter()
+        .map(|known| Ok((known.author.as_bytes().to_vec(), encode(known)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_format_2_rows(txn, BASES, folder, base_rows)?;
+    let own_rows = own_records
+        .iter()
+        .map(|own| Ok((path_key(own.record.path.as_str()), encode(own)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_format_2_rows(txn, OWN_RECORDS, folder, own_rows)?;
+    let source_rows = sources
+        .iter()
+        .map(|path| Ok((path_key(path.path.as_str()), encode(path)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_format_2_rows(txn, SOURCES, folder, source_rows)?;
     if out_of_sync.is_empty() && !has_table(txn, OUT_OF_SYNC)? {
         return Ok(());
     }
@@ -260,15 +287,41 @@ pub(super) fn load(
         refused_batches: decode_rows(txn, REFUSED, folder)?,
         copy_waits: decode_rows(txn, COPY_WAITS, folder)?,
         out_of_sync: load_out_of_sync(txn, folder)?,
-        uncommitted: match txn.open_table(row_table(UNCOMMITTED)) {
-            Ok(table) => folder_rows(&table, folder)?
-                .values()
-                .map(|value| decode(UNCOMMITTED, value))
-                .collect::<Result<_, _>>()?,
-            Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
-            Err(error) => return Err(error.into()),
-        },
+        uncommitted: decode_format_2_rows(txn, UNCOMMITTED, folder)?,
+        bases: decode_format_2_rows(txn, BASES, folder)?,
+        own_records: decode_format_2_rows(txn, OWN_RECORDS, folder)?,
+        sources: decode_format_2_rows(txn, SOURCES, folder)?,
     }))
+}
+
+/// [`replace_rows`] for a format 2 table, which a store without it gets only once a row is
+/// due.
+fn replace_format_2_rows(
+    txn: &WriteTransaction,
+    name: &'static str,
+    folder: &str,
+    rows: Rows,
+) -> Result<(), StoreError> {
+    if rows.is_empty() && !has_table(txn, name)? {
+        return Ok(());
+    }
+    replace_rows(txn, name, folder, rows)
+}
+
+/// The folder's rows of a format 2 table, none when the store lacks it.
+fn decode_format_2_rows<T: serde::de::DeserializeOwned>(
+    txn: &ReadTransaction,
+    name: &'static str,
+    folder: &str,
+) -> Result<Vec<T>, StoreError> {
+    match txn.open_table(row_table(name)) {
+        Ok(table) => folder_rows(&table, folder)?
+            .values()
+            .map(|value| decode(name, value))
+            .collect(),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// For a roll back to format 1, which has no send-only folders: every out-of-sync record

@@ -1,0 +1,105 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What `Node::status` reports.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use iroh::EndpointId;
+use syncroh_core::crypto::Fingerprint;
+use syncroh_core::log::LogHash;
+use syncroh_core::paths::NfcPath;
+use syncroh_core::planner::{PauseReason, StatusEvent};
+
+use crate::keys::KeyBackend;
+
+/// What [`Node::status`] reports.
+#[derive(Clone, Debug)]
+pub struct NodeStatus {
+    pub device: Fingerprint,
+    /// False while the device waits for a member to bring it the membership log (headless
+    /// enrollment); no folder runs until then.
+    pub enrolled: bool,
+    pub endpoint_id: EndpointId,
+    pub key_backend: KeyBackend,
+    pub peers: Vec<PeerStatus>,
+    pub folders: Vec<FolderStatus>,
+    /// The membership log heads each device last announced to this one, connected or not:
+    /// which spec version it runs (decision 26).
+    pub log_heads: BTreeMap<Fingerprint, Vec<LogHash>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub device: Fingerprint,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderStatus {
+    pub id: String,
+    pub path: PathBuf,
+    pub state: FolderState,
+    /// Scans, steps, fetches or pulls are in progress.
+    pub busy: bool,
+    /// Content waiting for a peer to fetch it from.
+    pub pending_fetches: usize,
+    /// Conflict copies this node made since it started.
+    pub conflicts: Vec<NfcPath>,
+    /// Paths the last scans could not see (mount boundaries, unreadable, NFC twins).
+    pub not_scanned: Vec<NfcPath>,
+    /// The latest planner reports, oldest first.
+    pub reports: Vec<StatusEvent>,
+    /// Deletes the delete guard holds until `syncroh folder resume`.
+    pub held_deletes: Detail,
+    /// This device's changes the policy refused (a receive-only device's edits, say), which
+    /// stay local and unsent (decision 47).
+    pub unsent: Detail,
+    /// Paths where an incoming conflicting edit waits until this device holds the file
+    /// (decision 68).
+    pub waiting_scan: Detail,
+    /// On a send-only device, paths whose incoming changes it did not apply (M2 decision 19).
+    pub out_of_sync: Detail,
+    /// Counted members that have not acknowledged all of this device's current epoch, which
+    /// compacting it waits for (M2 decision 2); empty until the first acknowledgements arrive.
+    pub compaction_waits: Vec<Fingerprint>,
+    /// Members silent past the spec's absence limit, which compaction no longer waits for (M2
+    /// decision 4).
+    pub absent: Vec<Fingerprint>,
+}
+
+/// How many paths are in some state, and the first [`Detail::SAMPLE`] of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Detail {
+    pub count: usize,
+    pub sample: Vec<NfcPath>,
+}
+
+impl Detail {
+    pub const SAMPLE: usize = 10;
+
+    pub(crate) fn of<'a>(paths: impl Iterator<Item = &'a NfcPath>) -> Detail {
+        let mut detail = Detail::default();
+        for path in paths {
+            if detail.sample.len() < Detail::SAMPLE {
+                detail.sample.push(path.clone());
+            }
+            detail.count += 1;
+        }
+        detail
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderState {
+    Running,
+    Paused(PauseReason),
+    /// The folder has saved state, but `.syncroh/identity` in its directory is missing or
+    /// names another folder or device, as when the path points at another folder's directory
+    /// or at an unmounted disk's mount point; it stays stopped until the directory is right.
+    IdentityMismatch,
+    /// The folder could not start or hit an error it cannot continue past.
+    Failed(String),
+}

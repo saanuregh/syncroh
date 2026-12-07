@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use syncroh_core::guard::GuardState;
 use syncroh_core::planner::{
-    Command, Event, PauseReason, Planner, PlannerConfig, PlannerState, ScanScope,
+    COMPACT_MIN_RECORDS, Command, Event, PauseReason, Planner, PlannerConfig, PlannerState,
+    ScanScope,
 };
 use tracing::info;
 
@@ -135,10 +136,22 @@ impl Engine {
     ) -> Result<Vec<Command>, Opened> {
         let rules = IgnoreRules::new(&config.ignore).map_err(|error| Opened::failed(&error))?;
         let (store, id) = (self.store.clone(), config.id.clone());
+        let me = self.me;
         let saved = blocking(move || {
             let known = store.load_known::<CachedHash>(&id)?;
             let stale = store.folder_state_is_stale(&id)?;
-            let state = store.load_folder_state(&id)?;
+            let mut state = store.load_folder_state(&id)?;
+            // A state saved before the planner tracked its history (M2 decision 2) gets it
+            // from the stored batches.
+            if let Some(state) = state.as_mut()
+                && state.sources.is_empty()
+                && !state.entries.is_empty()
+            {
+                let history = store.folder_history(&id, &me)?;
+                state.bases = history.bases;
+                state.own_records = history.own_records;
+                state.sources = history.sources;
+            }
             Ok::<_, crate::store::StoreError>((known, stale, state, store.epoch()?))
         })
         .await
@@ -180,6 +193,7 @@ impl Engine {
             guard: config.delete_guard,
             mtime_tolerance_ns: config.mtime_tolerance_ns(),
             is_ignored: rules.matcher(),
+            compact_min_records: COMPACT_MIN_RECORDS,
         };
         let key = self.key.clone();
         let (planner, commands) = match state {
@@ -191,8 +205,8 @@ impl Engine {
                 // An empty index that keeps the clone stop and the cloned authors: a stopped
                 // folder stays stopped (the reset is then ignored), and refused authors stay
                 // refused until the spec changes, as across any restart. The guard's window,
-                // held deletes, refused batches, copy waits, out-of-sync records and
-                // uncommitted sequences go with the index they belong to.
+                // held deletes, refused batches, copy waits, out-of-sync records, uncommitted
+                // sequences and the tracked history go with the index they belong to.
                 let kept = PlannerState {
                     epoch,
                     next_seq: 1,
@@ -211,6 +225,9 @@ impl Engine {
                     copy_waits: Vec::new(),
                     out_of_sync: Vec::new(),
                     uncommitted: Vec::new(),
+                    bases: Vec::new(),
+                    own_records: Vec::new(),
+                    sources: Vec::new(),
                 };
                 let (planner, restored) = Planner::restore(planner_config, key, &self.spec, kept);
                 let paused: Vec<Command> = restored

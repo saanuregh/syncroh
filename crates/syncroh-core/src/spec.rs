@@ -4,7 +4,7 @@
 
 //! The cluster spec: `cluster.toml` plus `*.cedar` policy files (decisions 26, 43, 50).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,11 @@ const ENDPOINT_ID_LEN: usize = 32;
 /// The protocol version a spec with send-only devices needs: version-1 log entries cannot
 /// carry `send_only`, and M1 devices would not hold back.
 pub const SEND_ONLY_VERSION: u32 = 2;
+/// How long a member may stay silent before it stops counting for compaction (M2 decision 4).
+pub const DEFAULT_ABSENCE_LIMIT_DAYS: u32 = 90;
+/// The protocol version a spec with another absence limit needs: version-1 log entries cannot
+/// carry it.
+pub const ABSENCE_LIMIT_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpecError {
@@ -60,6 +65,13 @@ pub enum SpecError {
     InvalidApprovals(u32),
     #[error("min_version must be at least 1")]
     InvalidMinVersion,
+    #[error("absence_limit_days must be at least 1")]
+    InvalidAbsenceLimit,
+    #[error(
+        "an absence_limit_days other than {DEFAULT_ABSENCE_LIMIT_DAYS} needs min_version \
+         {ABSENCE_LIMIT_VERSION} or above"
+    )]
+    AbsenceLimitNeedsVersion,
     #[error("policy file name {0:?} must end in .cedar and contain no path separator")]
     InvalidPolicyName(String),
 }
@@ -90,6 +102,10 @@ pub struct ClusterSpec {
     /// The protocol version every member must run. Only version-2 log entries carry it
     /// (`log::Entry`); a version-1 entry's spec reads as 1.
     pub min_version: u32,
+    /// Days of silence after which a member stops counting for compaction and tombstone
+    /// pruning (M2 decision 4). Only version-2 log entries carry it; a version-1 entry's spec
+    /// reads as [`DEFAULT_ABSENCE_LIMIT_DAYS`].
+    pub absence_limit_days: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +150,8 @@ struct RawSpec {
     approvals: u32,
     #[serde(default = "default_min_version")]
     min_version: u32,
+    #[serde(default = "default_absence_limit")]
+    absence_limit_days: u32,
     #[serde(default)]
     admins: Vec<String>,
     #[serde(default, rename = "device")]
@@ -172,6 +190,10 @@ fn default_approvals() -> u32 {
 
 fn default_min_version() -> u32 {
     1
+}
+
+fn default_absence_limit() -> u32 {
+    DEFAULT_ABSENCE_LIMIT_DAYS
 }
 
 /// Parses and validates a spec directory. Unknown fields are errors, so a misspelt
@@ -233,13 +255,15 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
         approvals: raw.approvals,
         policies,
         min_version: raw.min_version,
+        absence_limit_days: raw.absence_limit_days,
     };
-    // Version-1 log entries cannot carry `send_only`, so using it raises the version every
-    // member must run, as `diff` then shows.
+    // Version-1 log entries cannot carry `send_only` or another absence limit, so using them
+    // raises the version every member must run, as `diff` then shows.
     if spec
         .folders
         .iter()
         .any(|folder| !folder.send_only.is_empty())
+        || spec.absence_limit_days != DEFAULT_ABSENCE_LIMIT_DAYS
     {
         spec.min_version = spec.min_version.max(SEND_ONLY_VERSION);
     }
@@ -280,6 +304,7 @@ impl ClusterSpec {
             approvals: 1,
             policies: Vec::new(),
             min_version: 1,
+            absence_limit_days: DEFAULT_ABSENCE_LIMIT_DAYS,
         }
     }
 
@@ -378,6 +403,14 @@ impl ClusterSpec {
         if self.min_version == 0 {
             return Err(SpecError::InvalidMinVersion);
         }
+        if self.absence_limit_days == 0 {
+            return Err(SpecError::InvalidAbsenceLimit);
+        }
+        if self.absence_limit_days != DEFAULT_ABSENCE_LIMIT_DAYS
+            && self.min_version < ABSENCE_LIMIT_VERSION
+        {
+            return Err(SpecError::AbsenceLimitNeedsVersion);
+        }
         let mut policy_names = BTreeSet::new();
         for policy in &self.policies {
             let stem = policy.name.strip_suffix(POLICY_SUFFIX).unwrap_or_default();
@@ -432,149 +465,6 @@ fn duplicate(kind: &'static str, value: &dyn std::fmt::Display) -> Result<(), Sp
     })
 }
 
-/// The spec a device enforces, with names resolved to fingerprints and groups expanded.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EffectiveSpec {
-    pub devices: BTreeMap<Fingerprint, EffectiveDevice>,
-    /// Devices listed as admins that also hold a live root-signed admin certificate.
-    pub admins: BTreeSet<Fingerprint>,
-    pub folders: BTreeMap<String, EffectiveFolder>,
-    pub approvals: u32,
-    /// A request is allowed only when every set allows it. Outside a fork there is one set;
-    /// during a fork there is one per branch and per common ancestor (decision 50).
-    pub policy_sets: Vec<Vec<PolicyFile>>,
-}
+mod effective;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EffectiveDevice {
-    pub name: String,
-    pub endpoint_id: [u8; ENDPOINT_ID_LEN],
-    pub groups: BTreeSet<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EffectiveFolder {
-    pub members: BTreeSet<Fingerprint>,
-    pub receive_only: BTreeSet<Fingerprint>,
-    pub send_only: BTreeSet<Fingerprint>,
-}
-
-impl EffectiveSpec {
-    pub(crate) fn resolve(spec: &ClusterSpec, certified: impl Fn(&Fingerprint) -> bool) -> Self {
-        let fingerprint_of = |name: &String| spec.device(name).map(|device| device.fingerprint);
-        let devices = spec
-            .devices
-            .iter()
-            .map(|device| {
-                let effective = EffectiveDevice {
-                    name: device.name.clone(),
-                    endpoint_id: device.endpoint_id,
-                    groups: device.groups.iter().cloned().collect(),
-                };
-                (device.fingerprint, effective)
-            })
-            .collect();
-        let folders = spec
-            .folders
-            .iter()
-            .map(|folder| {
-                let in_group = spec
-                    .devices
-                    .iter()
-                    .filter(|device| device.groups.iter().any(|g| folder.groups.contains(g)))
-                    .map(|device| device.fingerprint);
-                let effective = EffectiveFolder {
-                    members: folder
-                        .devices
-                        .iter()
-                        .filter_map(fingerprint_of)
-                        .chain(in_group)
-                        .collect(),
-                    receive_only: folder
-                        .receive_only
-                        .iter()
-                        .filter_map(fingerprint_of)
-                        .collect(),
-                    send_only: folder.send_only.iter().filter_map(fingerprint_of).collect(),
-                };
-                (folder.id.clone(), effective)
-            })
-            .collect();
-        EffectiveSpec {
-            devices,
-            admins: spec
-                .admins
-                .iter()
-                .filter_map(fingerprint_of)
-                .filter(|fingerprint| certified(fingerprint))
-                .collect(),
-            folders,
-            approvals: spec.approvals,
-            policy_sets: vec![spec.policies.clone()],
-        }
-    }
-
-    /// Keeps only what both sides grant and every restriction either side imposes. A device
-    /// whose endpoint id differs between the sides is dropped, since the change is a removal of
-    /// the old address plus an addition of the new one.
-    pub(crate) fn intersect(&self, other: &EffectiveSpec) -> EffectiveSpec {
-        let devices: BTreeMap<_, _> = self
-            .devices
-            .iter()
-            .filter_map(|(fingerprint, mine)| {
-                let theirs = other.devices.get(fingerprint)?;
-                (mine.endpoint_id == theirs.endpoint_id).then(|| {
-                    let device = EffectiveDevice {
-                        name: mine.name.clone(),
-                        endpoint_id: mine.endpoint_id,
-                        groups: mine.groups.intersection(&theirs.groups).cloned().collect(),
-                    };
-                    (*fingerprint, device)
-                })
-            })
-            .collect();
-        let folders = self
-            .folders
-            .iter()
-            .filter_map(|(id, mine)| {
-                let theirs = other.folders.get(id)?;
-                let members: BTreeSet<_> = mine
-                    .members
-                    .intersection(&theirs.members)
-                    .filter(|fingerprint| devices.contains_key(fingerprint))
-                    .copied()
-                    .collect();
-                let restricted = |mine: &BTreeSet<Fingerprint>, theirs| {
-                    mine.union(theirs)
-                        .filter(|fingerprint| members.contains(fingerprint))
-                        .copied()
-                        .collect()
-                };
-                let folder = EffectiveFolder {
-                    receive_only: restricted(&mine.receive_only, &theirs.receive_only),
-                    send_only: restricted(&mine.send_only, &theirs.send_only),
-                    members,
-                };
-                Some((id.clone(), folder))
-            })
-            .collect();
-        let mut policy_sets = self.policy_sets.clone();
-        for set in &other.policy_sets {
-            if !policy_sets.contains(set) {
-                policy_sets.push(set.clone());
-            }
-        }
-        EffectiveSpec {
-            admins: self
-                .admins
-                .intersection(&other.admins)
-                .filter(|fingerprint| devices.contains_key(fingerprint))
-                .copied()
-                .collect(),
-            devices,
-            folders,
-            approvals: self.approvals.max(other.approvals),
-            policy_sets,
-        }
-    }
-}
+pub use effective::{EffectiveDevice, EffectiveFolder, EffectiveSpec};

@@ -212,8 +212,9 @@ impl EntryBody {
     }
 }
 
-/// A spec as version-1 entries encode it: [`ClusterSpec`] without `min_version`, and folders
-/// without `send_only`, which needs `min_version` 2 and so a version-2 entry.
+/// A spec as version-1 entries encode it: [`ClusterSpec`] without `min_version` and
+/// `absence_limit_days`, and folders without `send_only`, which need `min_version` 2 and so a
+/// version-2 entry.
 #[derive(Serialize, Deserialize)]
 struct SpecV1 {
     format: u32,
@@ -277,6 +278,7 @@ impl From<SpecV1> for ClusterSpec {
             approvals: spec.approvals,
             policies: spec.policies,
             min_version: FIRST_VERSION,
+            absence_limit_days: crate::spec::DEFAULT_ABSENCE_LIMIT_DAYS,
         }
     }
 }

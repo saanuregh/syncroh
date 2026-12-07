@@ -150,10 +150,17 @@ impl Engine {
     }
 
     /// Stores the epoch a planner moved to; every other folder resets onto it, because the
-    /// store has one epoch per device and a saved state on any other epoch counts as stale.
+    /// store has one epoch per device and a saved state on an older epoch counts as stale. The
+    /// new epoch is also above every folder's own, which compaction may have raised past the
+    /// store's (M2 decision 2), so no folder signs again in an epoch it used.
     async fn raise_epoch(&mut self, folder: &str, seen: u64, epoch: u64) -> Result<(), String> {
         let store = self.store.clone();
-        let stored = blocking(move || store.bump_epoch_past(seen))
+        let past = self
+            .folders
+            .values()
+            .filter_map(|runtime| runtime.planner.as_ref().map(|planner| planner.epoch()))
+            .fold(seen, u64::max);
+        let stored = blocking(move || store.bump_epoch_past(past))
             .await
             .map_err(|error| format!("storing a new epoch failed: {error}"))?;
         info!(

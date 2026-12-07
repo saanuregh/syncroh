@@ -5,6 +5,10 @@
 //! This device's signed acknowledgements (M2 decision 3), and what the members of a folder
 //! acknowledged.
 //!
+//! What the other members acknowledged goes to each folder's planner as `Event::Acks` when it
+//! changed, and at least every [`ACK_EVERY`], so the planner compacts and prunes (M2 decisions
+//! 2 to 5). A member silent past the spec's absence limit is marked absent there.
+//!
 //! Right after each save, a folder whose committed progress changed sends a new
 //! acknowledgement, at most every [`ACK_EVERY`]; the first after the folder starts goes at
 //! once, as does a changed one when a `sync_once` call is answered or after an index reset.
@@ -16,6 +20,7 @@ use std::time::Duration;
 
 use syncroh_core::ack::{AckedProgress, SignedAck};
 use syncroh_core::crypto::Fingerprint;
+use syncroh_core::planner::{Event, MemberAck};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -26,6 +31,13 @@ use crate::transport::blocking;
 
 const ACK_EVERY: Duration = Duration::from_secs(10 * 60);
 const ACK_HEARTBEAT: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY_S: u64 = 24 * 60 * 60;
+
+/// The acknowledgements a folder's planner last got.
+pub(super) struct AcksFed {
+    acks: Vec<MemberAck>,
+    at: Instant,
+}
 
 /// The acknowledgement a folder last sent.
 pub(super) struct AckSent {
@@ -101,6 +113,65 @@ impl Engine {
             if let Err(error) = self.transport.publish_ack(ack).await {
                 warn!(error = %crate::text::error_chain(&error), "sending an acknowledgement");
             }
+        }
+    }
+}
+
+impl Engine {
+    /// Hands each running folder's planner what the folder's other current members
+    /// acknowledged, when that changed, at least every [`ACK_EVERY`], and always when `synced`
+    /// (a `sync_once` call is answered).
+    pub(super) async fn feed_acks(&mut self, synced: bool) {
+        if !self.enrolled {
+            return;
+        }
+        let limit_s = u64::from(self.spec.absence_limit_days).saturating_mul(DAY_S);
+        let now_s = now().as_secs();
+        let running: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|(_, runtime)| runtime.planner.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in running {
+            let (store, folder) = (self.store.clone(), id.clone());
+            let stored = match blocking(move || store.folder_acks(&folder)).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    warn!(folder = id, error = %crate::text::error_chain(&error), "reading acknowledgements");
+                    continue;
+                }
+            };
+            let members = self.spec.folders.get(&id).map(|folder| &folder.members);
+            let acks: Vec<MemberAck> = stored
+                .into_iter()
+                .filter(|ack| {
+                    ack.acker != self.me
+                        && self.spec.devices.contains_key(&ack.acker)
+                        && members.is_some_and(|members| members.contains(&ack.acker))
+                })
+                .map(|ack| MemberAck {
+                    member: ack.acker,
+                    absent: now_s.saturating_sub(ack.heard_s) > limit_s,
+                    progress: ack.progress,
+                })
+                .collect();
+            let Some(runtime) = self.folders.get_mut(&id) else {
+                continue;
+            };
+            let due = synced
+                || runtime
+                    .acks_fed
+                    .as_ref()
+                    .is_none_or(|fed| fed.acks != acks || fed.at.elapsed() >= ACK_EVERY);
+            if !due {
+                continue;
+            }
+            runtime.acks_fed = Some(AcksFed {
+                acks: acks.clone(),
+                at: Instant::now(),
+            });
+            self.feed(&id, Event::Acks(acks)).await;
         }
     }
 }
