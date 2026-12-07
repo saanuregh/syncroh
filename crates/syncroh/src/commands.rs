@@ -284,6 +284,7 @@ fn folder_line(folder: &FolderRow) -> String {
         ("not-scanned", folder.not_scanned),
         ("held-deletes", folder.held_deletes.count),
         ("not-sent", folder.unsent.count),
+        ("waiting-scan", folder.waiting_scan.count),
     ] {
         if count > 0 {
             line += &format!(" {label}={count}");
@@ -314,6 +315,16 @@ fn folder_details(folder: &FolderRow) {
             if unsent.count == 1 { "it" } else { "them" }
         );
         sample_lines(unsent);
+    }
+    let waiting = &folder.waiting_scan;
+    if waiting.count > 0 {
+        out!(
+            "  {} file{} with a conflicting incoming edit that waits until this device scans \
+             the file; the next scan merges it",
+            waiting.count,
+            plural(waiting.count)
+        );
+        sample_lines(waiting);
     }
 }
 

@@ -192,6 +192,7 @@ async fn folder_rows_of(
                 shared_with,
                 held_deletes: path_sample(&folder.held_deletes),
                 unsent: path_sample(&folder.unsent),
+                waiting_scan: path_sample(&folder.waiting_scan),
             }
         })
         .collect())

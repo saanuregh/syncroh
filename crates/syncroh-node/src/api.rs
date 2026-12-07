@@ -40,7 +40,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -257,6 +257,8 @@ pub struct FolderRow {
     pub held_deletes: PathSample,
     /// This device's edits the policy refuses (receive-only, say), kept local and unsent.
     pub unsent: PathSample,
+    /// Paths where an incoming conflicting edit waits until this device scans the file.
+    pub waiting_scan: PathSample,
 }
 
 /// A count of paths and the first few of them.

@@ -272,6 +272,11 @@ impl FolderRuntime {
                 .as_ref()
                 .map(|planner| Detail::of(planner.unsent()))
                 .unwrap_or_default(),
+            waiting_scan: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.waiting_scan()))
+                .unwrap_or_default(),
         }
     }
 }

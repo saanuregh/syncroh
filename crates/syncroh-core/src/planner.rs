@@ -304,6 +304,12 @@ impl Planner {
         self.unsent.keys()
     }
 
+    /// Paths where incoming conflicting records wait until this device scans the file or can
+    /// create its name (decision 68).
+    pub fn waiting_scan(&self) -> impl Iterator<Item = &NfcPath> {
+        self.unmerged.keys()
+    }
+
     /// The content hash and path of every file the index holds as present on this device,
     /// without copying the index, for serving block requests.
     pub fn content_paths(&self) -> impl Iterator<Item = ([u8; 32], &NfcPath)> {

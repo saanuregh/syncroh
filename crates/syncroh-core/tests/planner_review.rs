@@ -431,3 +431,31 @@ fn repeated_gap_asks_peers_once() {
         "a new place asks again"
     );
 }
+
+/// Decision 68 across a restart. Before its first scan this device stores `peer`'s `a.txt` as a
+/// placeholder awaiting the scan; `desk`'s concurrent version then waits unmerged. The saved
+/// state keeps it with the pending records, and the restored planner's scan merges it against
+/// the file on disk, keeping both versions.
+#[test]
+fn held_record_is_reported_and_survives_restart() {
+    let world = World::new();
+    let mut planner = world.planner();
+    let theirs = record(&world.peer, "a.txt", Some(1), 10);
+    let concurrent = record(&world.desk, "a.txt", Some(2), 20);
+    planner.handle(at(1), batch(&world, &world.peer, 1, vec![theirs]));
+    planner.handle(at(2), batch(&world, &world.desk, 1, vec![concurrent]));
+    let waiting: Vec<_> = planner.waiting_scan().cloned().collect();
+    assert_eq!(waiting, vec![path("a.txt")]);
+
+    let spec = world.spec(Vec::new());
+    let (mut restored, commands) = restore(&world, world.config(), &spec, planner.state());
+    assert!(commands.contains(&Command::Rescan(ScanScope::Full)));
+
+    let commands = restored.handle(at(3), full_scan(vec![file("a.txt", 1, 10)]));
+    assert_eq!(restored.waiting_scan().count(), 0);
+    let fetches = fetched(&commands);
+    assert!(
+        fetches.iter().any(|(_, content)| *content == hash(2)),
+        "desk's version is fetched, so both versions are kept: {commands:?}"
+    );
+}
