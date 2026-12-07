@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
@@ -14,6 +15,7 @@ use syncroh_core::guard::{DeleteBatch, DeleteSource, GuardState};
 use syncroh_core::index::{
     DeviceShort, FileRecord, IndexEntry, Kind, LocalState, SignedBatch, VersionVector,
 };
+use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{
     AuthorProgress, AuthorState, ClonedAuthor, PlannerState, RefusedBatch, WaitingCopy,
@@ -199,4 +201,41 @@ pub fn table_names(path: &Path) -> Vec<String> {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Stands in for the scanner's cache value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub content: [u8; 32],
+}
+
+pub fn known(size: u64) -> Known {
+    Known {
+        size,
+        mtime_ns: -1,
+        content: [size as u8; 32],
+    }
+}
+
+pub fn log_entries() -> Vec<Entry> {
+    let root = key(50);
+    let mut genesis = Entry::new(
+        LogHash::ZERO,
+        EntryBody::Genesis {
+            root: root.public(),
+            cluster_name: "home".to_owned(),
+        },
+    );
+    genesis.sign(&root).unwrap();
+    let mut cert = Entry::new(
+        genesis.hash().unwrap(),
+        EntryBody::AdminCert {
+            device: fp(&key(1)),
+            key: key(1).public(),
+        },
+    );
+    cert.sign(&root).unwrap();
+    vec![genesis, cert]
 }
