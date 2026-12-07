@@ -10,10 +10,12 @@
 //! only, so whether it is stored never depends on arrival order. After every arrival,
 //! `liveness` recomputes from the whole set of stored entries which ones take effect.
 
+mod branches;
 mod entry;
 mod liveness;
 mod rotation;
 mod rules;
+mod threshold;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -21,9 +23,9 @@ use std::sync::Arc;
 use entry::check_version;
 pub use entry::{ENTRY_VERSION, Entry, EntryBody, EntryBodyOf, FIRST_VERSION, LogHash};
 use liveness::Bits;
-use rules::{
-    authorities, check_min_version, check_signatures, check_spec, demoted, signers, with_spec,
-};
+use rules::{check_signatures, signers};
+pub use threshold::{Approvals, THRESHOLD_VERSION, removals_only};
+use threshold::{Threshold, node_approvals};
 
 use crate::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey};
 use crate::spec::{ClusterSpec, EffectiveSpec, SpecError};
@@ -100,6 +102,18 @@ pub enum LogError {
     CompetingRotations,
     #[error("min_version may not go down: the log requires {from}, the spec says {to}")]
     MinVersionLowered { from: u32, to: u32 },
+    #[error(
+        "this {kind} needs {required} admin approval(s) or the recovery words; it has {signed}"
+    )]
+    NeedsApprovals {
+        kind: &'static str,
+        signed: usize,
+        required: usize,
+    },
+    #[error("the proposal builds on {0}, which is not this device's log head")]
+    NotOnHead(LogHash),
+    #[error("the entry is in the log already")]
+    AlreadyInLog,
     #[error("{0} entries are not supported by this version")]
     Unsupported(&'static str),
     #[error("log entry has trailing bytes")]
@@ -118,8 +132,9 @@ pub enum Accepted {
     Extended,
     /// The entry takes effect on another branch; cluster changes freeze until a merge.
     Forked,
-    /// The entry is stored but has no effect: its signer was revoked by an entry it does not
-    /// precede, or it is built on such an entry.
+    /// The entry is stored but has no effect: a signer was revoked by an entry it does not
+    /// precede (for an entry held to an approval threshold, so many that too few remain), or
+    /// it is built on such an entry.
     Inert,
     AlreadyKnown,
 }
@@ -173,6 +188,8 @@ struct Node {
     revokes: BTreeSet<Fingerprint>,
     /// The device a root-signed admin certificate (re)certifies.
     certifies: Option<Fingerprint>,
+    /// `None` for an entry that is not held to an approval threshold (`threshold.rs`).
+    threshold: Option<Threshold>,
 }
 
 /// Verified entries from genesis, indexed in arrival order (parents before children).
@@ -250,6 +267,7 @@ impl Log {
             resolves_toward: None,
             revokes: BTreeSet::new(),
             certifies: None,
+            threshold: None,
         };
         Ok(Log {
             nodes: vec![node],
@@ -319,11 +337,18 @@ impl Log {
     /// Signs `body` on top of the head and accepts it. While the log is forked only
     /// revocations and merges may be created, since cluster changes are frozen (decision 28).
     pub fn append(&mut self, body: EntryBody, signer: &SigningKey) -> Result<Entry, LogError> {
-        self.check_unfrozen(&body)?;
-        let mut entry = Entry::new(self.head(), body);
+        let mut entry = self.next_entry(body)?;
         entry.sign(signer)?;
         self.accept(entry.clone())?;
         Ok(entry)
+    }
+
+    /// `body` as an unsigned entry on the head, at the version [`Entry::with_approvals`]
+    /// picks for the current `approvals`; refused while cluster changes are frozen.
+    pub fn next_entry(&self, body: EntryBody) -> Result<Entry, LogError> {
+        self.check_unfrozen(&body)?;
+        let approvals = self.current_spec().approvals;
+        Ok(Entry::with_approvals(self.head(), approvals, body))
     }
 
     /// While the log is forked only revocations and merges may be created (decision 28).
@@ -378,8 +403,32 @@ impl Log {
         })
     }
 
-    /// Stores a statically valid entry; returns its index and whether it extends the head.
+    /// Stores a statically valid entry that meets its threshold; returns its index and
+    /// whether it extends the head.
     fn insert(&mut self, entry: Entry) -> Result<Option<(usize, bool)>, LogError> {
+        let Some((node, extends_head)) = self.prepare(entry)? else {
+            return Ok(None);
+        };
+        let approvals = node_approvals(&node);
+        if !approvals.complete() {
+            return Err(LogError::NeedsApprovals {
+                kind: node.entry.body.kind(),
+                signed: approvals.signed,
+                required: approvals.required,
+            });
+        }
+        let index = self.nodes.len();
+        self.index.insert(node.hash, index);
+        self.nodes.push(node);
+        if extends_head {
+            self.head = index;
+        }
+        Ok(Some((index, extends_head)))
+    }
+
+    /// Checks `entry` against its own branch, apart from its threshold, and builds its node;
+    /// `None` for an entry already stored.
+    fn prepare(&self, entry: Entry) -> Result<Option<(Node, bool)>, LogError> {
         check_version(entry.version)?;
         let hash = entry.hash()?;
         if self.index.contains_key(&hash) {
@@ -406,7 +455,7 @@ impl Log {
         if !extends_head && side_entries >= MAX_SIDE_ENTRIES {
             return Err(LogError::TooManySideEntries);
         }
-        let (state, revokes) = self.next_state(&entry, hash, &parents)?;
+        let (state, revokes, threshold) = self.next_state(&entry, hash, &parents)?;
         let (root, rotates_from) = match &entry.body {
             EntryBody::RootRotate { .. } => {
                 let old = self.nodes[parents[0]].state.root.fingerprint();
@@ -422,18 +471,17 @@ impl Log {
             _ => None,
         };
         let new_root = state.root.fingerprint();
-        let index = self.nodes.len();
         let mut ancestors = Bits::default();
         for &parent in &parents {
             ancestors.union_with(&self.nodes[parent].ancestors);
         }
-        ancestors.insert(index);
+        ancestors.insert(self.nodes.len());
         let signer_list = entry.signatures.entries().iter().map(|(fp, _)| *fp);
         let certifies = match &entry.body {
             EntryBody::AdminCert { device, .. } => Some(*device),
             _ => None,
         };
-        self.nodes.push(Node {
+        let node = Node {
             hash,
             root,
             root_signed: signer_list.clone().any(|fp| fp == root),
@@ -448,154 +496,8 @@ impl Log {
             state,
             revokes,
             certifies,
-        });
-        self.index.insert(hash, index);
-        if extends_head {
-            self.head = index;
-        }
-        Ok(Some((index, extends_head)))
-    }
-
-    /// Checks `entry` against its own branch and returns the branch state after it, plus the
-    /// admin keys it revokes or demotes.
-    fn next_state(
-        &self,
-        entry: &Entry,
-        hash: LogHash,
-        parents: &[usize],
-    ) -> Result<(TrustState, BTreeSet<Fingerprint>), LogError> {
-        let parent = &self.nodes[parents[0]].state;
-        let needed = entry.body.needed_version();
-        if entry.version < needed {
-            return Err(LogError::NeedsVersion {
-                kind: entry.body.kind(),
-                needed,
-            });
-        }
-        match &entry.body {
-            EntryBody::Genesis { .. } => Err(LogError::UnexpectedGenesis),
-            EntryBody::AdminCert { device, key } => {
-                check_signatures(entry, hash, &signers([&parent.root]))?;
-                if key.fingerprint() != *device {
-                    return Err(LogError::CertificateKeyMismatch(*device));
-                }
-                let mut next = parent.clone();
-                next.certificates.insert(*device, key.clone());
-                Ok((next, BTreeSet::new()))
-            }
-            EntryBody::AdminRevoke { device } => {
-                check_signatures(entry, hash, &authorities(parent, &parent.effective()))?;
-                let mut next = parent.clone();
-                if next.certificates.remove(device).is_none() {
-                    return Err(LogError::NotAnAdmin(*device));
-                }
-                let spec = Arc::make_mut(&mut next.spec);
-                let revoked: BTreeSet<_> = spec
-                    .devices
-                    .iter()
-                    .filter(|d| d.fingerprint == *device)
-                    .map(|d| d.name.clone())
-                    .collect();
-                spec.admins.retain(|name| !revoked.contains(name));
-                Ok((next, BTreeSet::from([*device])))
-            }
-            EntryBody::SpecUpdate { spec } => {
-                check_signatures(entry, hash, &authorities(parent, &parent.effective()))?;
-                check_spec(spec, entry.parent, &parent.certificates)?;
-                check_min_version(spec, parent.spec.min_version)?;
-                let demoted = demoted(parent.admin_fingerprints(), spec);
-                Ok((
-                    with_spec(parent, spec, parent.certificates.clone(), &demoted),
-                    demoted,
-                ))
-            }
-            EntryBody::Merge { other_parent, spec } => {
-                let (first, second) = (parents[0], parents[1]);
-                if self.is_ancestor(first, second) || self.is_ancestor(second, first) {
-                    return Err(LogError::NotAFork(entry.parent, *other_parent));
-                }
-                let (side, competing) = self.merge_side(entry, first, second)?;
-                let rooted = &self.nodes[side].state;
-                let other = &self.nodes[second].state;
-                // Competing rotations: the side whose root signs is the only state kept.
-                let (allowed, certificates, before) = if competing {
-                    let allowed = authorities(rooted, &rooted.effective());
-                    (
-                        allowed,
-                        rooted.certificates.clone(),
-                        rooted.admin_fingerprints(),
-                    )
-                } else {
-                    let effective = self.combined(&[first, second]);
-                    let mut allowed = authorities(parent, &effective);
-                    allowed.remove(&parent.root.fingerprint());
-                    allowed.insert(rooted.root.fingerprint(), rooted.root.clone());
-                    let mut before = parent.admin_fingerprints();
-                    before.extend(other.admin_fingerprints());
-                    (allowed, self.merged_certificates(first, second), before)
-                };
-                check_signatures(entry, hash, &allowed)?;
-                check_spec(spec, entry.parent, &certificates)?;
-                check_min_version(spec, parent.spec.min_version.max(other.spec.min_version))?;
-                let demoted = demoted(before, spec);
-                Ok((with_spec(rooted, spec, certificates, &demoted), demoted))
-            }
-            EntryBody::RootRotate { new_root } => Ok((
-                self.rotated_state(entry, hash, parents[0], new_root)?,
-                BTreeSet::new(),
-            )),
-            EntryBody::Snapshot { .. } | EntryBody::TombstoneAck { .. } => {
-                Err(LogError::Unsupported(entry.body.kind()))
-            }
-        }
-    }
-
-    /// Certificates on either branch, minus any that existed at a common ancestor and are gone
-    /// on either branch. Certificates are only added by root-signed entries, so a root
-    /// certificate on one branch survives the merge, and every revocation on either side holds.
-    fn merged_certificates(&self, first: usize, second: usize) -> BTreeMap<Fingerprint, PublicKey> {
-        let (a, b) = (&self.nodes[first].state, &self.nodes[second].state);
-        let mut certificates = a.certificates.clone();
-        certificates.extend(b.certificates.clone());
-        for common in self.newest_common_ancestors(&[first, second]) {
-            for fp in self.nodes[common].state.certificates.keys() {
-                if !a.certificates.contains_key(fp) || !b.certificates.contains_key(fp) {
-                    certificates.remove(fp);
-                }
-            }
-        }
-        certificates
-    }
-
-    /// Intersects the effective specs of `tips` and of their newest common ancestors.
-    fn combined(&self, tips: &[usize]) -> EffectiveSpec {
-        let mut effective = self.nodes[tips[0]].state.effective();
-        if tips.len() > 1 {
-            let points = tips[1..].iter().copied();
-            for point in points.chain(self.newest_common_ancestors(tips)) {
-                effective = effective.intersect(&self.nodes[point].state.effective());
-            }
-        }
-        effective
-    }
-
-    /// Common ancestors that are not parents of another common ancestor, ordered by hash. The
-    /// common set is closed under ancestry, so anything older is a parent of some member.
-    fn newest_common_ancestors(&self, tips: &[usize]) -> Vec<usize> {
-        let mut common = self.nodes[tips[0]].ancestors.clone();
-        for &tip in &tips[1..] {
-            common.intersect_with(&self.nodes[tip].ancestors);
-        }
-        let older: BTreeSet<_> = common
-            .iter()
-            .flat_map(|i| self.nodes[i].parents.iter().copied())
-            .collect();
-        let mut newest: Vec<_> = common.iter().filter(|i| !older.contains(i)).collect();
-        newest.sort_by_key(|&i| self.nodes[i].hash);
-        newest
-    }
-
-    fn is_ancestor(&self, ancestor: usize, of: usize) -> bool {
-        self.nodes[of].ancestors.contains(ancestor)
+            threshold,
+        };
+        Ok(Some((node, extends_head)))
     }
 }

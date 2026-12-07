@@ -272,6 +272,15 @@ impl Shared {
             let error = SessionError::Unexpected("log entries before enrollment");
             return (LogUpdate::default(), Err(error));
         };
+        self.apply_entries_to(log, entries)
+    }
+
+    /// Blocking. [`Shared::apply_entries`] for a caller that holds the log lock.
+    pub(crate) fn apply_entries_to(
+        &self,
+        log: &mut Log,
+        entries: Vec<Entry>,
+    ) -> (LogUpdate, Result<(), SessionError>) {
         let mut added = Vec::new();
         let mut result = Ok(());
         for entry in entries {
@@ -362,8 +371,7 @@ impl Shared {
             return;
         }
         let trust = self.trust();
-        let links: Vec<Arc<Link>> = lock(&self.sessions).values().cloned().collect();
-        for link in links {
+        for link in self.links() {
             if trust.device_for_endpoint(&link.endpoint_id) != Some(link.peer) {
                 link.conn.close(
                     VarInt::from_u32(close_code::NOT_ENROLLED),
@@ -407,6 +415,11 @@ impl Shared {
                 .close(VarInt::from_u32(close_code::REPLACED), b"replaced");
         }
         Ok(())
+    }
+
+    /// Every registered session.
+    pub(crate) fn links(&self) -> Vec<Arc<Link>> {
+        lock(&self.sessions).values().cloned().collect()
     }
 
     /// Removes `link` if it is still the device's session; returns whether it was.

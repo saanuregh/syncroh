@@ -12,6 +12,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::LogError;
+use super::threshold::THRESHOLD_VERSION;
 use crate::crypto::{FINGERPRINT_LEN, Fingerprint, PublicKey, SignatureList, SigningKey, sha384};
 use crate::spec::{
     ClusterSpec, DeviceEntry, FINGERPRINT_PREFIX, FolderEntry, PolicyFile, SpecError, decode_hex,
@@ -309,6 +310,27 @@ impl Entry {
             body,
             signatures: SignatureList::new(),
         }
+    }
+
+    /// An unsigned entry for a log whose effective `approvals` is given: as [`Entry::new`],
+    /// except that with `approvals` above 1 a change held to the approval threshold (a spec
+    /// update, merge or admin revocation) is version 2 and its spec's `min_version` at least
+    /// 2, so it is checked under the M2 rules and only M2 devices take it.
+    pub fn with_approvals(parent: LogHash, approvals: u32, mut body: EntryBody) -> Entry {
+        if approvals <= 1 {
+            return Entry::new(parent, body);
+        }
+        let version = match &mut body {
+            EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => {
+                spec.min_version = spec.min_version.max(THRESHOLD_VERSION);
+                THRESHOLD_VERSION
+            }
+            EntryBody::AdminRevoke { .. } => THRESHOLD_VERSION,
+            _ => FIRST_VERSION,
+        };
+        let mut entry = Entry::new(parent, body);
+        entry.version = entry.version.max(version);
+        entry
     }
 
     /// SHA-384 over a domain prefix and the postcard encoding of version, parent and body.

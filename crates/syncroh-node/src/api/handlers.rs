@@ -6,7 +6,8 @@
 //! (`device remove`, `folder share`, `admin demote`) edit the head's spec and apply it, as
 //! `cluster apply` would (decision 20); `admin promote` is composed by the CLI from
 //! `cluster export`, `PrepareAdminApply` and `ClusterApply`, since it needs the root, and
-//! `root rotate` likewise from `PrepareRootRotate` and `RootRotate`.
+//! `root rotate` likewise from `PrepareRootRotate` and `RootRotate`. A change that needs more
+//! admins' approvals than this device's becomes a proposal (`proposals.rs`).
 
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
@@ -24,9 +25,9 @@ use crate::node::{Detail, FolderState, Node, NodeError, NodeStatus, ReloadOutcom
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
 
-type Answer = Result<Reply, ApiError>;
+pub(super) type Answer = Result<Reply, ApiError>;
 
-fn failed(error: impl std::error::Error + 'static) -> ApiError {
+pub(super) fn failed(error: impl std::error::Error + 'static) -> ApiError {
     ApiError::from_error(&error)
 }
 
@@ -87,6 +88,8 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
             })
         }
         Command::ClusterApply { spec, root_signed } => apply(node, spec, root_signed).await,
+        Command::ProposalList => super::proposals::list(node).await,
+        Command::ProposalApprove { id } => super::proposals::approve(node, id).await,
         Command::ClusterStatus => cluster_status(node).await,
         Command::PrepareRootRotate => {
             let plan = node.rotation_plan().await.map_err(failed)?;
@@ -131,7 +134,7 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
     }
 }
 
-async fn log(node: &Node) -> Result<Log, ApiError> {
+pub(super) async fn log(node: &Node) -> Result<Log, ApiError> {
     node.log().await.map_err(|error| match error {
         NodeError::Log(LogError::Empty) => ApiError::new(
             "this device holds no membership log yet; an admin must add it to the cluster \
@@ -293,12 +296,7 @@ async fn device_list(node: &Node) -> Answer {
 }
 
 async fn apply_checked(node: &Node, spec: ClusterSpec) -> Answer {
-    let entry = node.apply_spec(spec).await.map_err(failed)?;
-    let head = entry.hash().map_err(failed)?;
-    Ok(Reply::Applied {
-        entries: 1,
-        head: head.to_string(),
-    })
+    super::proposals::apply_or_propose(node, spec).await
 }
 
 async fn apply(node: &Node, spec: ClusterSpec, root_signed: Vec<Entry>) -> Answer {

@@ -23,6 +23,8 @@ use syncroh_core::index::SignedBatch;
 use syncroh_core::log::LogHash;
 use syncroh_core::planner::BatchRequest;
 
+use crate::proposals::Proposal;
+
 pub use hello::{
     HelloError, Party, Role, Transcript, sign_enrolling_hello, sign_hello, verify_enrolling_hello,
     verify_hello,
@@ -90,14 +92,18 @@ pub enum Message {
     /// One signed batch sent unasked: the sender's own new batch, or another author's that it
     /// relays (decision 51). Only these are relayed further; answers to a request are not.
     PushedBatch(SignedBatch),
+    /// An open M-of-N proposal with the signatures the sender holds, sent only between
+    /// effective admins: the sender's own new proposal or approval, every open one when a
+    /// session starts, or one passed on that brought signatures (`transport::proposals`).
+    Proposal(Box<Proposal>),
 }
 
 /// The size limit of the message whose encoding starts with `tag`. Unknown tags get the
 /// smallest limit; decoding then rejects them.
 pub fn frame_limit(tag: u8) -> usize {
     match tag {
-        3 | 6 | 9 | 12 => MAX_FRAME, // LogEntries, Batch, Blocks, PushedBatch
-        2 | 5 => MEDIUM_FRAME,       // LogRequest, RequestBatches
+        3 | 6 | 9 | 12 | 13 => MAX_FRAME, // LogEntries, Batch, Blocks, PushedBatch, Proposal
+        2 | 5 => MEDIUM_FRAME,            // LogRequest, RequestBatches
         _ => SMALL_FRAME,
     }
 }
@@ -266,10 +272,11 @@ mod tests {
             let body = postcard::to_allocvec(&message).unwrap();
             assert_eq!(frame_limit(body[0]), limit, "{message:?}");
         }
-        // Hello is tag 0, Batch tag 6 and PushedBatch tag 12; they need keys to build, so only
-        // their tags are checked.
+        // Hello is tag 0, Batch tag 6, PushedBatch tag 12 and Proposal tag 13; they need keys
+        // to build, so only their tags are checked.
         assert_eq!(frame_limit(0), SMALL_FRAME);
         assert_eq!(frame_limit(6), MAX_FRAME);
         assert_eq!(frame_limit(12), MAX_FRAME);
+        assert_eq!(frame_limit(13), MAX_FRAME);
     }
 }

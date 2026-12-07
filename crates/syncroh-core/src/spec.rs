@@ -47,7 +47,7 @@ pub enum SpecError {
     UnknownGroup { folder: String, group: String },
     #[error("folder {folder:?}: receive-only device {device:?} is not a member of the folder")]
     ReceiveOnlyNotMember { folder: String, device: String },
-    #[error("approvals must be at least 1 and at most the number of admins, got {0}")]
+    #[error("approvals must be at least 1, got {0}")]
     InvalidApprovals(u32),
     #[error("min_version must be at least 1")]
     InvalidMinVersion,
@@ -328,7 +328,7 @@ impl ClusterSpec {
                 unique(&mut receive_only, "receive-only device", name)?;
             }
         }
-        if self.approvals == 0 || self.approvals as usize > self.admins.len().max(1) {
+        if self.approvals == 0 {
             return Err(SpecError::InvalidApprovals(self.approvals));
         }
         if self.min_version == 0 {

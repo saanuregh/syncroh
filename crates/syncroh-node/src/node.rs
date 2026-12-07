@@ -23,6 +23,7 @@ mod folder;
 mod locator;
 mod open;
 mod peers;
+mod proposals;
 mod rotation;
 mod run;
 mod scans;
@@ -40,7 +41,7 @@ use iroh::endpoint::Endpoint;
 use iroh::{EndpointId, SecretKey};
 use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
-use syncroh_core::log::{Entry, Log, LogError, LogHash};
+use syncroh_core::log::{Entry, Log, LogError, LogHash, THRESHOLD_VERSION};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{Event, PauseReason, StatusEvent};
 use syncroh_core::spec::ClusterSpec;
@@ -59,6 +60,7 @@ use crate::transport::{
 
 pub use admin::AdminPlan;
 use control::Control;
+pub use proposals::ApplyOutcome;
 pub use rotation::RotationPlan;
 use run::Engine;
 pub use state_dir::create_state_dir;
@@ -495,15 +497,21 @@ impl Node {
     /// `cluster apply`: signs `spec` with this device's key (an admin's, for the log to accept
     /// it), appends it to the log, stores it, and hands it to the transport and every
     /// planner. The spec's `base` must be the current head (decision 50), and it must pass
-    /// [`crate::spec_rules::check`].
+    /// [`crate::spec_rules::check`]. With `approvals` above 1 the entry is version 2
+    /// ([`Entry::with_approvals`]) and must meet its approval threshold.
     pub async fn apply_spec(&self, spec: ClusterSpec) -> Result<Entry, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
-        let gate = self.version_gate(spec.min_version);
+        let gate = self.version_gate(spec.min_version.max(THRESHOLD_VERSION));
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
         let entry = blocking(move || -> Result<Entry, NodeError> {
             let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
-            rotation::gate_below(&log, spec.min_version, gate)?;
+            let needed = if log.current_spec().approvals > 1 {
+                spec.min_version.max(THRESHOLD_VERSION)
+            } else {
+                spec.min_version
+            };
+            rotation::gate_below(&log, needed, gate)?;
             let entry = log.apply(spec, &key)?;
             store.put_log_entries(std::slice::from_ref(&entry))?;
             Ok(entry)

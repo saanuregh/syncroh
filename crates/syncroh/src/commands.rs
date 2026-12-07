@@ -404,10 +404,16 @@ fn reloaded(reply: Reply) -> Result<()> {
     Ok(())
 }
 
-/// Prints an apply's result; used by every command that edits the cluster spec.
+/// Prints an apply's result, or the proposal it became; used by every command that edits the
+/// cluster spec.
 pub fn applied(reply: Reply) -> Result<()> {
-    let Reply::Applied { entries, head } = reply else {
-        return Err(unexpected(reply));
+    let (entries, head) = match reply {
+        Reply::Applied { entries, head } => (entries, head),
+        Reply::Proposed(row) => {
+            crate::proposals::proposed(&row);
+            return Ok(());
+        }
+        other => return Err(unexpected(other)),
     };
     out!(
         "applied {entries} log entr{}, head {head}",

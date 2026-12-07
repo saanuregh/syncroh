@@ -27,6 +27,8 @@ pub mod server;
 
 #[cfg(unix)]
 mod handlers;
+#[cfg(unix)]
+mod proposals;
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -41,7 +43,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 8;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -107,10 +109,18 @@ pub enum Command {
     },
     /// Appends `root_signed` (the signed entries of an [`Reply::AdminPlan`], or none), then
     /// `spec`: signed here with this device's admin key unless the last root-signed entry is
-    /// already the spec update.
+    /// already the spec update. Without root-signed entries, a change that needs more admins'
+    /// approvals than this one's becomes a proposal ([`Reply::Proposed`]).
     ClusterApply {
         spec: ClusterSpec,
         root_signed: Vec<Entry>,
+    },
+    /// The open proposals.
+    ProposalList,
+    /// Adds this device's approval to an open proposal; [`Reply::Applied`] once it has every
+    /// approval it needs, otherwise [`Reply::Proposed`].
+    ProposalApprove {
+        id: LogHash,
     },
     ClusterStatus,
     /// What `root rotate` must sign; refused while the log is forked or a member must upgrade.
@@ -207,6 +217,9 @@ pub enum Reply {
         head: String,
     },
     ClusterStatus(ClusterStatusReply),
+    /// A change that waits for more admins' approvals.
+    Proposed(ProposalRow),
+    Proposals(Vec<ProposalRow>),
     Conflicts {
         rows: Vec<ConflictRow>,
         /// The `start` of the next page, if any.
@@ -310,6 +323,23 @@ pub struct ClusterStatusReply {
     pub folders: usize,
     /// One row per device in the head's spec.
     pub devices: Vec<DeviceHeadRow>,
+}
+
+/// An open proposal (plan M2 decision 10).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProposalRow {
+    pub id: LogHash,
+    /// The proposer's name in the head's spec, or its fingerprint (`sha384:...`).
+    pub proposer: String,
+    /// Every signer by name (or fingerprint), the proposer first.
+    pub signers: Vec<String>,
+    /// Signatures that count toward `required`: distinct effective admins.
+    pub approvals: usize,
+    pub required: usize,
+    pub created_s: u64,
+    pub expires_s: u64,
+    /// The proposed change; its parent is the log head.
+    pub body: EntryBody,
 }
 
 /// Which spec version a device runs: the log heads it last announced to this device.

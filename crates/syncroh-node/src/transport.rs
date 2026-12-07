@@ -27,6 +27,7 @@ mod discovery;
 mod enroll;
 mod live;
 mod log_sync;
+mod proposals;
 mod session;
 mod shared;
 
@@ -49,11 +50,13 @@ use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, error::Elapsed};
 
+use crate::proposals::ProposalError;
 use crate::protocol::{ALPN, FrameError, HelloError, Role};
 use crate::storage::FolderHandle;
 use crate::store::{BatchOutcome, Store, StoreError};
 
 pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint};
+pub use proposals::Submitted;
 pub use session::Session;
 pub(crate) use shared::Shared;
 
@@ -255,6 +258,10 @@ pub enum SessionError {
     Timeout(#[source] Elapsed),
     #[error("the session is closed")]
     Closed,
+    #[error("proposal")]
+    Proposal(#[from] ProposalError),
+    #[error("there is no open proposal {0}")]
+    NoProposal(LogHash),
 }
 
 impl SessionError {

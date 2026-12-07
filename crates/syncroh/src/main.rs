@@ -19,6 +19,7 @@ mod commands;
 mod daemon;
 mod init;
 mod paths;
+mod proposals;
 mod root;
 mod spec_dir;
 mod words;

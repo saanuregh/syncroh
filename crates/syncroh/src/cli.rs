@@ -150,12 +150,22 @@ pub enum ClusterCommand {
         #[arg(long)]
         rebase: bool,
     },
-    /// Sign a spec directory and append it to the membership log
+    /// Sign a spec directory and append it to the membership log; a change that needs more
+    /// admins' approvals (the spec's `approvals`) becomes a proposal for other admins
     Apply {
         dir: PathBuf,
-        /// Read the recovery words from this file when the spec adds an admin
+        /// Read the recovery words from this file when the spec adds an admin; with
+        /// approvals above 1, the recovery words then sign the change instead of other admins
         #[arg(long, value_name = "FILE")]
         words_file: Option<PathBuf>,
+    },
+    /// List the open proposals: changes that wait for more admins' approvals
+    Proposals,
+    /// Show an open proposal's changes and add this device's approval; the change is applied
+    /// once it has every approval it needs
+    Approve {
+        /// The proposal's id, or the start of it, as `cluster proposals` shows it
+        id: String,
     },
     /// Write the current spec to a directory
     Export {

@@ -4,8 +4,8 @@
 
 //! The index store: one redb file per device holding each folder's planner state, the signed
 //! batches this device serves, the membership log, the device epoch, the scanner's hash
-//! cache, the node's device record, the public keys of devices it has met, and archives of
-//! replaced log entries and batches.
+//! cache, the node's device record, the public keys of devices it has met, open M-of-N
+//! proposals, and archives of replaced log entries and batches.
 //!
 //! The store is synchronous; the node calls it from `spawn_blocking`. Every commit except the
 //! hash cache's is [`Durability::Immediate`], so such a method that returns `Ok` has reached
@@ -27,6 +27,7 @@ mod log;
 mod meta;
 mod migrate;
 mod peer_keys;
+mod proposals;
 
 pub use batches::BatchOutcome;
 pub use migrate::{MIGRATIONS, Migration};
@@ -42,6 +43,8 @@ use syncroh_core::index::SignedBatch;
 use syncroh_core::log::{Entry, LogError, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::PlannerState;
+
+use crate::proposals::Proposal;
 
 use meta::{DEVICE_RECORD_KEY, META, STORE_ID_KEY};
 
@@ -355,6 +358,22 @@ impl Store {
     /// The public key of a device this one has met, if any.
     pub fn peer_key(&self, fingerprint: &Fingerprint) -> Result<Option<PublicKey>, StoreError> {
         peer_keys::get(&self.db.begin_read()?, fingerprint)
+    }
+
+    /// Stores `proposal` under its id, replacing the copy stored before. Durable when it
+    /// returns.
+    pub fn put_proposal(&self, proposal: &Proposal) -> Result<(), StoreError> {
+        self.write(Durability::Immediate, |txn| proposals::put(txn, proposal))
+    }
+
+    /// Removes the proposals with these ids; missing ones are skipped.
+    pub fn remove_proposals(&self, ids: &[LogHash]) -> Result<(), StoreError> {
+        self.write(Durability::Immediate, |txn| proposals::remove(txn, ids))
+    }
+
+    /// Every stored proposal, open or not, by id.
+    pub fn proposals(&self) -> Result<Vec<Proposal>, StoreError> {
+        proposals::all(&self.db.begin_read()?)
     }
 
     /// Deletes every archived log entry and batch (`syncroh store vacuum`); returns how many

@@ -32,6 +32,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::index::SignedBatch;
+use syncroh_core::log::LogHash;
 use syncroh_core::planner::{BatchRequest, BlockRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -77,6 +78,8 @@ pub(crate) struct Link {
     pub(crate) serving_log: AtomicBool,
     /// A newer session with the same device took this one's place (`Shared::register`).
     pub(crate) replaced: AtomicBool,
+    /// This device's head when it last offered the peer its open proposals.
+    pub(crate) proposals_offered_at: std::sync::Mutex<Option<LogHash>>,
 }
 
 impl Link {
@@ -367,6 +370,7 @@ pub(super) fn start_link(
         serving_batches: AtomicBool::new(false),
         serving_log: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
+        proposals_offered_at: std::sync::Mutex::new(None),
     })
 }
 
@@ -384,6 +388,7 @@ pub(super) async fn go_live(
     let _ = link.push(Message::LogHeads {
         heads: shared.trust().heads.clone(),
     });
+    shared.offer_proposals(&link).await;
     let peer = link.peer;
     shared.emit(SessionEvent::PeerConnected { peer }).await;
     tokio::spawn(super::live::read_loop(shared.clone(), link.clone(), recv));

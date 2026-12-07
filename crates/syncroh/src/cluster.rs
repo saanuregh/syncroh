@@ -7,6 +7,8 @@
 //! `diff` compares a spec directory with the log head's spec and writes the head into the
 //! directory's `base`; `apply` sends the spec, and the daemon refuses it unless `base` is still
 //! the head (decision 50). An apply that adds an admin needs the recovery words (decision 54).
+//! With `approvals` above 1, a change that needs more approvals than this admin's becomes a
+//! proposal (`proposals.rs`), unless the recovery words sign it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -41,6 +43,8 @@ pub fn cluster(paths: &Paths, command: ClusterCommand) -> Result<()> {
             Ok(())
         }
         ClusterCommand::Status => status(paths),
+        ClusterCommand::Proposals => crate::proposals::list(paths),
+        ClusterCommand::Approve { id } => crate::proposals::approve(paths, &id),
     }
 }
 
@@ -137,7 +141,8 @@ pub fn submit(
         out!("{line}");
     }
     let new_admins = new_admins(head, &spec);
-    if new_admins.is_empty() {
+    let root_signs_spec = head.approvals > 1 && words_file.is_some();
+    if new_admins.is_empty() && !root_signs_spec {
         let command = Command::ClusterApply {
             spec,
             root_signed: Vec::new(),
@@ -162,14 +167,21 @@ pub fn submit(
             fingerprint_text(fingerprint)
         );
     }
+    let sign_spec_as_root = sign_spec_as_root || head.approvals > 1;
     if sign_spec_as_root {
-        out!(
-            "  the spec update itself, with every change listed above, since this device is \
-             not an admin"
-        );
+        let reason = if head.approvals > 1 {
+            format!("in place of {} admin approvals", head.approvals)
+        } else {
+            "since this device is not an admin".to_owned()
+        };
+        out!("  the spec update itself, with every change listed above, {reason}");
     }
     let names: Vec<&str> = new_admins.iter().map(|(name, _)| name.as_str()).collect();
-    let why = format!("adding admin {}", names.join(", "));
+    let why = if names.is_empty() {
+        "applying the change without other admins' approvals".to_owned()
+    } else {
+        format!("adding admin {}", names.join(", "))
+    };
     let seed = words::recovery_seed(words_file, &why)?;
     let key = SigningKey::from_seed(&seed, "root")?;
     drop(seed);
@@ -184,10 +196,17 @@ pub fn submit(
         parent = entry.hash()?;
         root_signed.push(entry);
     }
+    let mut spec = spec;
     if sign_spec_as_root {
         let mut signed = spec.clone();
         signed.base = Some(parent);
-        let mut entry = Entry::new(parent, EntryBody::SpecUpdate { spec: signed });
+        let body = EntryBody::SpecUpdate { spec: signed };
+        let mut entry = Entry::with_approvals(parent, head.approvals, body);
+        // The daemon compares the spec it applies with the signed one, whose min_version
+        // `with_approvals` may have raised.
+        if let EntryBody::SpecUpdate { spec: signed } = &entry.body {
+            spec.min_version = signed.min_version;
+        }
         entry.sign(&key)?;
         root_signed.push(entry);
     }
@@ -346,6 +365,15 @@ pub fn config(paths: &Paths, command: ConfigCommand) -> Result<()> {
     if let Some(problem) = spec_rules::missing_admin(&spec) {
         other_errors += 1;
         out!("{}: error: {problem}", dir.join(CLUSTER_FILE).display());
+    }
+    if spec.approvals as usize > spec.admins.len() {
+        out!(
+            "{}: warning: approvals = {} but the spec names {} admin(s); until there are that \
+             many, only the recovery words can make changes that need every approval",
+            dir.join(CLUSTER_FILE).display(),
+            spec.approvals,
+            spec.admins.len()
+        );
     }
     if let Some(config) = &config
         && spec.device(&config.device.name).is_none()

@@ -14,6 +14,7 @@ use super::archive::{BATCH_ARCHIVE, LOG_ARCHIVE};
 use super::envelope::encode;
 use super::folder::row_table;
 use super::meta::{self, META, META_NAME, STORE_ID_KEY};
+use super::proposals::PROPOSALS;
 use super::{StoreError, StoreId};
 
 /// One format step: `up` takes the store from version `n` to `n + 1`, where `n` is the
@@ -54,9 +55,6 @@ type AckKey = (
 /// Signed tombstone acknowledgements: [`AckKey`] to the envelope of the highest
 /// acknowledgement stored for that key.
 const ACKS: TableDefinition<AckKey, &[u8]> = TableDefinition::new("acks");
-/// Open M-of-N proposals: proposal id (a SHA-384 hash) to the envelope of the proposal with
-/// its signatures.
-const PROPOSALS: TableDefinition<&[u8; FINGERPRINT_LEN], &[u8]> = TableDefinition::new("proposals");
 /// A send-only device's incoming records it did not apply: (folder, path) to the envelope of
 /// the newest records for that path.
 const OUT_OF_SYNC: &str = "out_of_sync";

@@ -2,14 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The static checks of one entry against its branch: who may sign it and what its spec must
-//! satisfy.
+//! The static checks of one entry against its branch: who may sign it, what its spec must
+//! satisfy, and the branch state after it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::entry::SIGNATURE_DOMAIN;
-use super::{Entry, LogError, LogHash, TrustState};
+use super::threshold::{THRESHOLD_VERSION, Threshold, enforced, threshold};
+use super::{Entry, EntryBody, Log, LogError, LogHash, TrustState};
 use crate::crypto::{Fingerprint, PublicKey, verify};
 use crate::spec::{ClusterSpec, EffectiveSpec};
 
@@ -114,4 +115,122 @@ pub(super) fn check_spec(
         }
     }
     Ok(())
+}
+
+impl Log {
+    /// Checks `entry`'s signers and contents against its own branch and returns the branch
+    /// state after it, the admin keys it revokes or demotes, and its threshold when it is held
+    /// to one.
+    pub(super) fn next_state(
+        &self,
+        entry: &Entry,
+        hash: LogHash,
+        parents: &[usize],
+    ) -> Result<(TrustState, BTreeSet<Fingerprint>, Option<Threshold>), LogError> {
+        let parent = &self.nodes[parents[0]].state;
+        let needed = entry.body.needed_version();
+        if entry.version < needed {
+            return Err(LogError::NeedsVersion {
+                kind: entry.body.kind(),
+                needed,
+            });
+        }
+        let held = enforced(entry, &parent.spec);
+        let threshold_of = |effective: &EffectiveSpec| {
+            held.then(|| {
+                threshold(
+                    &entry.body,
+                    &parent.spec,
+                    &effective.admins,
+                    effective.approvals,
+                )
+            })
+        };
+        match &entry.body {
+            EntryBody::Genesis { .. } => Err(LogError::UnexpectedGenesis),
+            EntryBody::AdminCert { device, key } => {
+                check_signatures(entry, hash, &signers([&parent.root]))?;
+                if key.fingerprint() != *device {
+                    return Err(LogError::CertificateKeyMismatch(*device));
+                }
+                let mut next = parent.clone();
+                next.certificates.insert(*device, key.clone());
+                Ok((next, BTreeSet::new(), None))
+            }
+            EntryBody::AdminRevoke { device } => {
+                let effective = parent.effective();
+                check_signatures(entry, hash, &authorities(parent, &effective))?;
+                let mut next = parent.clone();
+                if next.certificates.remove(device).is_none() {
+                    return Err(LogError::NotAnAdmin(*device));
+                }
+                let spec = Arc::make_mut(&mut next.spec);
+                let revoked: BTreeSet<_> = spec
+                    .devices
+                    .iter()
+                    .filter(|d| d.fingerprint == *device)
+                    .map(|d| d.name.clone())
+                    .collect();
+                spec.admins.retain(|name| !revoked.contains(name));
+                if entry.version >= THRESHOLD_VERSION {
+                    spec.min_version = spec.min_version.max(THRESHOLD_VERSION);
+                }
+                Ok((next, BTreeSet::from([*device]), threshold_of(&effective)))
+            }
+            EntryBody::SpecUpdate { spec } => {
+                let effective = parent.effective();
+                check_signatures(entry, hash, &authorities(parent, &effective))?;
+                check_spec(spec, entry.parent, &parent.certificates)?;
+                check_min_version(spec, parent.spec.min_version)?;
+                let demoted = demoted(parent.admin_fingerprints(), spec);
+                Ok((
+                    with_spec(parent, spec, parent.certificates.clone(), &demoted),
+                    demoted,
+                    threshold_of(&effective),
+                ))
+            }
+            EntryBody::Merge { other_parent, spec } => {
+                let (first, second) = (parents[0], parents[1]);
+                if self.is_ancestor(first, second) || self.is_ancestor(second, first) {
+                    return Err(LogError::NotAFork(entry.parent, *other_parent));
+                }
+                let (side, competing) = self.merge_side(entry, first, second)?;
+                let rooted = &self.nodes[side].state;
+                let other = &self.nodes[second].state;
+                // Competing rotations: the side whose root signs is the only state kept.
+                let (effective, allowed, certificates, before) = if competing {
+                    let effective = rooted.effective();
+                    let allowed = authorities(rooted, &effective);
+                    let before = rooted.admin_fingerprints();
+                    (effective, allowed, rooted.certificates.clone(), before)
+                } else {
+                    let effective = self.combined(&[first, second]);
+                    let mut allowed = authorities(parent, &effective);
+                    allowed.remove(&parent.root.fingerprint());
+                    allowed.insert(rooted.root.fingerprint(), rooted.root.clone());
+                    let mut before = parent.admin_fingerprints();
+                    before.extend(other.admin_fingerprints());
+                    let certificates = self.merged_certificates(first, second);
+                    (effective, allowed, certificates, before)
+                };
+                check_signatures(entry, hash, &allowed)?;
+                check_spec(spec, entry.parent, &certificates)?;
+                check_min_version(spec, parent.spec.min_version.max(other.spec.min_version))?;
+                let demoted = demoted(before, spec);
+                Ok((
+                    with_spec(rooted, spec, certificates, &demoted),
+                    demoted,
+                    threshold_of(&effective),
+                ))
+            }
+            EntryBody::RootRotate { new_root } => Ok((
+                self.rotated_state(entry, hash, parents[0], new_root)?,
+                BTreeSet::new(),
+                None,
+            )),
+            EntryBody::Snapshot { .. } | EntryBody::TombstoneAck { .. } => {
+                Err(LogError::Unsupported(entry.body.kind()))
+            }
+        }
+    }
 }

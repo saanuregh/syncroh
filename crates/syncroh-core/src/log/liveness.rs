@@ -7,6 +7,8 @@
 //! - An entry is live when one of its parents is live (or the root signed it) and none of its
 //!   non-root signers is revoked by a counting revocation that the entry does not precede,
 //!   unless a root-signed certificate after that revocation and before the entry restores the key.
+//!   An entry held to an approval threshold (`threshold.rs`) needs instead the root's signature
+//!   or at least its required number of eligible signers that are not revoked that way.
 //! - A revocation counts when the root signed it (decision 50: root entries take precedence),
 //!   when it is live, or when its parents are live and every revocation of its own signer that
 //!   it does not precede is answered by it, i.e. revokes a signer of that revocation. The last
@@ -117,12 +119,22 @@ impl Log {
             let node = &self.nodes[index];
             live[index] = !self.tainted.contains(index)
                 && (node.root_signed || self.parents_live(index, &live))
-                && node
-                    .signers
-                    .iter()
-                    .all(|signer| self.revoking(signer, index, counting).next().is_none());
+                && self.signers_hold(index, counting);
         }
         live
+    }
+
+    fn signers_hold(&self, index: usize, counting: &BTreeSet<usize>) -> bool {
+        let node = &self.nodes[index];
+        let unrevoked =
+            |signer: &&Fingerprint| self.revoking(signer, index, counting).next().is_none();
+        match &node.threshold {
+            None => node.signers.iter().all(|signer| unrevoked(&signer)),
+            Some(threshold) => {
+                let holding = node.signers.iter().filter(unrevoked);
+                node.root_signed || threshold.approvals(holding, false).complete()
+            }
+        }
     }
 
     fn parents_live(&self, index: usize, live: &[bool]) -> bool {
