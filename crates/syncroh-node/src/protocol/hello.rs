@@ -10,13 +10,13 @@
 //! | bytes | field |
 //! | --- | --- |
 //! | 16 | `syncroh/hello/v1` |
-//! | 32 | exporter, label `syncroh/1`, empty context |
+//! | 32 | exporter, label `syncroh/2`, empty context |
 //! | 1 | signer role: 1 dialer, 2 acceptor, 3 enrolling dialer |
 //! | 32 | dialer EndpointId |
 //! | 32 | acceptor EndpointId |
 //! | 48 | dialer device fingerprint |
 //! | 48 | acceptor device fingerprint |
-//! | 48 | cluster root fingerprint |
+//! | 48 | cluster ID: the genesis root fingerprint (`cluster.id`) |
 //!
 //! Every field has a fixed size, so the layout needs no length prefixes. Parties are ordered by
 //! role rather than as "self" and "peer", so both sides build the same bytes except the role:
@@ -28,7 +28,7 @@
 //! enroll`) cannot know the acceptor's device fingerprint, which only the log holds. It signs
 //! the same layout with role byte 3 and 48 zero bytes as the acceptor fingerprint; every other
 //! field is as above, so the signature still binds this TLS session (exporter), both
-//! EndpointIds as TLS authenticated them, its own fingerprint and the pinned root. The
+//! EndpointIds as TLS authenticated them, its own fingerprint and the cluster ID. The
 //! acceptor answers with a normal role-2 hello, which the dialer checks against the key it
 //! presents and later against the log.
 //!
@@ -88,7 +88,7 @@ pub struct Transcript {
     pub exporter: [u8; 32],
     pub dialer: Party,
     pub acceptor: Party,
-    pub root: Fingerprint,
+    pub cluster_id: Fingerprint,
 }
 
 impl Transcript {
@@ -119,7 +119,7 @@ impl Transcript {
             &self.acceptor.endpoint_id,
             self.dialer.device.as_bytes(),
             acceptor_device.as_bytes(),
-            self.root.as_bytes(),
+            self.cluster_id.as_bytes(),
         ])
     }
 }
@@ -236,7 +236,7 @@ mod tests {
                 endpoint_id: [2; 32],
                 device: acceptor.public().fingerprint(),
             },
-            root: key(3).public().fingerprint(),
+            cluster_id: key(3).public().fingerprint(),
         };
         let zeroed = Transcript {
             acceptor: Party {

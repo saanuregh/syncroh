@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::session::Link;
-use super::{ContentLocator, Located, SessionError, SessionEvent, close_code};
+use super::{ClusterIdentity, ContentLocator, Located, SessionError, SessionEvent, close_code};
 use crate::protocol::{Message, Role};
 use crate::storage::FolderHandle;
 use crate::store::Store;
@@ -82,7 +82,10 @@ pub(crate) struct Shared {
     pub(crate) endpoint: Endpoint,
     pub(crate) identity: SigningKey,
     pub(crate) device: Fingerprint,
+    /// The pinned root the log is verified from.
     pub(crate) root: Fingerprint,
+    /// What hellos and batch signatures bind: the genesis root fingerprint.
+    pub(crate) cluster_id: Fingerprint,
     pub(crate) store: Arc<Store>,
     /// `None` until the device is enrolled (`super::enroll`).
     pub(crate) log: tokio::sync::Mutex<Option<Log>>,
@@ -95,6 +98,9 @@ pub(crate) struct Shared {
     /// The log heads each peer last announced, kept after it disconnects (decision 26:
     /// `cluster status` shows which spec version each device runs).
     peer_heads: Mutex<BTreeMap<Fingerprint, Vec<LogHash>>>,
+    /// The protocol version each peer announced in its last verified hello, kept after it
+    /// disconnects, for the version gate of cluster changes.
+    peer_protocols: Mutex<BTreeMap<Fingerprint, u16>>,
     next_link: AtomicU64,
     /// Setups of enrollment sessions, which an unenrolled device runs before it knows who
     /// dialed; at most [`MAX_ENROLLMENT_SETUPS`] at once.
@@ -110,7 +116,7 @@ impl Shared {
     pub(crate) fn new(
         endpoint: Endpoint,
         identity: SigningKey,
-        root: Fingerprint,
+        cluster: ClusterIdentity,
         store: Arc<Store>,
         content: ContentLocator,
         events: mpsc::Sender<SessionEvent>,
@@ -120,7 +126,7 @@ impl Shared {
         let (log, trust) = if entries.is_empty() && allow_unenrolled {
             (None, unenrolled_trust()?)
         } else {
-            let log = Log::verify_from_root(&root, &entries)?;
+            let log = Log::verify_from_root(&cluster.root, &entries)?;
             let spec = log.current_spec();
             // As after a log change: rules that fail to load deny everything until a later
             // entry fixes them, rather than keeping the daemon from starting. The planners
@@ -147,7 +153,8 @@ impl Shared {
             endpoint,
             device: identity.public().fingerprint(),
             identity,
-            root,
+            root: cluster.root,
+            cluster_id: cluster.id,
             store,
             log: tokio::sync::Mutex::new(log),
             trust: Mutex::new(Arc::new(trust)),
@@ -157,6 +164,7 @@ impl Shared {
             outboards: OutboardCache::default(),
             sessions: Mutex::default(),
             peer_heads: Mutex::default(),
+            peer_protocols: Mutex::default(),
             next_link: AtomicU64::new(0),
             enrollments: tokio::sync::Semaphore::new(MAX_ENROLLMENT_SETUPS),
             events,
@@ -216,6 +224,15 @@ impl Shared {
 
     pub(crate) fn peer_heads(&self) -> BTreeMap<Fingerprint, Vec<LogHash>> {
         lock(&self.peer_heads).clone()
+    }
+
+    /// Records the protocol version in `peer`'s verified hello.
+    pub(crate) fn note_peer_protocol(&self, peer: Fingerprint, version: u16) {
+        lock(&self.peer_protocols).insert(peer, version);
+    }
+
+    pub(crate) fn peer_protocols(&self) -> BTreeMap<Fingerprint, u16> {
+        lock(&self.peer_protocols).clone()
     }
 
     /// Stores the public key of a device whose hello verified, so an admin can later certify

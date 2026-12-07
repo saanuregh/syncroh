@@ -15,8 +15,8 @@ pub use std::time::Duration;
 pub use iroh::endpoint::{Connection, ConnectionError, Endpoint, presets::Empty};
 pub use iroh::{RelayMode, SecretKey};
 pub use syncroh_node::protocol::{
-    ALPN, BlocksRefusal, EXPORTER_LABEL, HelloError, MAX_FRAME, Message, Party, Role, SMALL_FRAME,
-    Transcript, encode_frame, read_frame, sign_hello, verify_hello, write_frame,
+    ALPN, BlocksRefusal, EXPORTER_LABEL, HelloError, MAX_FRAME, Message, PROTOCOL_VERSION, Party,
+    Role, SMALL_FRAME, Transcript, encode_frame, read_frame, sign_hello, verify_hello, write_frame,
 };
 pub use syncroh_node::scan::{IgnoreRules, ScanOptions, scan};
 pub use syncroh_node::storage::{FolderHandle, FolderSettings, LocalFs, Storage};
@@ -31,8 +31,8 @@ pub use syncroh_node::syncroh_core::planner::{BatchRequest, BlockRequest, ScanSc
 pub use syncroh_node::syncroh_core::spec::{ClusterSpec, SpecFile, SpecFiles, parse_spec_dir};
 pub use syncroh_node::transfer::{Fetched, TransferError};
 pub use syncroh_node::transport::{
-    ContentLocator, ContentPlace, Located, Session, SessionError, SessionEvent, Transport,
-    close_code, crypto_provider, quic_transport_config,
+    ClusterIdentity, ContentLocator, ContentPlace, Located, Session, SessionError, SessionEvent,
+    Transport, close_code, crypto_provider, quic_transport_config,
 };
 pub use tempfile::TempDir;
 pub use tokio::sync::mpsc;
@@ -173,8 +173,13 @@ pub async fn endpoint(secret: &SecretKey) -> Endpoint {
 }
 
 /// A node whose store holds `entries` and which serves the folder `photos` from what
-/// [`Node::share`] scanned.
+/// [`Node::share`] scanned. Its cluster ID is the root.
 pub async fn node(device: &Device, root: Fingerprint, entries: &[Entry]) -> Node {
+    node_in(device, ClusterIdentity { root, id: root }, entries).await
+}
+
+/// As [`node`], with a cluster ID that may differ from the pinned root.
+pub async fn node_in(device: &Device, cluster: ClusterIdentity, entries: &[Entry]) -> Node {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(Store::open(dir.path().join("index.redb")).unwrap());
     store.put_log_entries(entries).unwrap();
@@ -194,7 +199,7 @@ pub async fn node(device: &Device, root: Fingerprint, entries: &[Entry]) -> Node
     let (transport, events) = Transport::new(
         endpoint(&device.secret).await,
         device_key(device.key_seed),
-        root,
+        cluster,
         store.clone(),
         content,
     )

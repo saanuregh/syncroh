@@ -287,7 +287,7 @@ async fn setup(
         exporter,
         dialer,
         acceptor,
-        root: shared.root,
+        cluster_id: shared.cluster_id,
     };
     let hello = sign_hello(&shared.identity, &transcript, role).map_err(SessionError::Sign)?;
 
@@ -311,6 +311,7 @@ async fn setup(
     if role == Role::Acceptor {
         write_frame(&mut send, &Message::Hello(hello)).await?;
     }
+    shared.note_peer_protocol(peer, theirs.protocol);
     shared.remember_key(peer_key).await;
 
     let link = start_link(shared, conn, peer, role, send);

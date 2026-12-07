@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `syncroh/1` wire protocol: messages and their framing (decisions 12, 43).
+//! The `syncroh/2` wire protocol: messages and their framing (decisions 12, 43).
 //!
 //! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
 //! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
@@ -28,10 +28,11 @@ pub use hello::{
     verify_hello,
 };
 
-/// The ALPN of this protocol version; a later `syncroh/2` node offers both.
-pub const ALPN: &[u8] = b"syncroh/1";
-/// The version carried in [`Hello`].
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The ALPN of this protocol version.
+pub const ALPN: &[u8] = b"syncroh/2";
+/// The version carried in [`Hello`]; each device remembers what its peers announced, so a
+/// cluster change that needs a newer version waits until every member runs one.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// The largest frame body of any message: log entries, batches and block data.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Log and batch requests, which list hashes or per-author progress.
@@ -39,7 +40,7 @@ pub const MEDIUM_FRAME: usize = 1024 * 1024;
 /// Every other message, including the hello (about 7.3 KB) and block requests.
 pub const SMALL_FRAME: usize = 32 * 1024;
 /// The exporter label of the hello transcript.
-pub const EXPORTER_LABEL: &[u8] = b"syncroh/1";
+pub const EXPORTER_LABEL: &[u8] = b"syncroh/2";
 
 /// Variants are matched to their size limit by index in [`frame_limit`]; append new ones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

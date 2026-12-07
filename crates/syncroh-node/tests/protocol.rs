@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `syncroh/1` behaviour between in-process nodes: the plan's task 11 tests.
+//! `syncroh/2` behaviour between in-process nodes: the plan's task 11 tests.
 
 mod protocol_support;
 
@@ -82,7 +82,7 @@ async fn hello_rejects_reflected_transcript() {
             endpoint_id: b.endpoint_id(),
             device: b.fp(),
         },
-        root,
+        cluster_id: root,
     };
     let hello = sign_hello(&b.key, &transcript, Role::Acceptor).unwrap();
     verify_hello(&hello, &transcript, Role::Acceptor).unwrap();
@@ -309,7 +309,7 @@ async fn oversized_frame_rejected() {
                 endpoint_id: a.endpoint_id(),
                 device: a.fp(),
             },
-            root,
+            cluster_id: root,
         };
         let hello = sign_hello(&b.key, &transcript, Role::Dialer).unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -330,4 +330,75 @@ async fn oversized_frame_rejected() {
         "{accepted:?}"
     );
     assert_eq!(code, Some(close_code::FRAME_TOO_LARGE));
+}
+
+/// Hellos and batch signatures bind the cluster ID, not the pinned root: devices whose ID
+/// differs from their pin connect and take each other's batches, a device with another ID fails
+/// the hello, and a batch signed for the pin instead of the ID ends the session.
+#[tokio::test]
+async fn cluster_id_separate_from_pin() {
+    let (a, b) = (Device::new("a", 2), Device::new("b", 3));
+    let cluster = Cluster::new(&[&a, &b], &[("photos", &[&a, &b])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let id = device_key(9).public().fingerprint();
+    let cluster_ids = ClusterIdentity { root, id };
+    let node_a = node_in(&a, cluster_ids, &entries).await;
+    let mut node_b = node_in(&b, cluster_ids, &entries).await;
+    let signed_for_id = batch(&a, &id, "photos");
+    node_a.store.put_batch(&signed_for_id).unwrap();
+
+    let (dial, accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let session = dial.unwrap();
+    let a_side = accept.unwrap();
+    assert_eq!(
+        node_b.transport.peer_protocols().get(&a.fp()),
+        Some(&PROTOCOL_VERSION)
+    );
+    let request = BatchRequest {
+        folder: "photos".to_owned(),
+        seen: Default::default(),
+    };
+    session.request_batches(&request).unwrap();
+    match node_b
+        .event_where(|event| matches!(event, SessionEvent::RemoteBatch { .. }))
+        .await
+    {
+        SessionEvent::RemoteBatch { batch, stored, .. } => {
+            assert_eq!(batch, signed_for_id);
+            assert_eq!(stored, BatchOutcome::New);
+        }
+        _ => unreachable!(),
+    }
+
+    // Signed for the pin, the same records are a forgery here.
+    a_side.send_batch(batch(&a, &root, "photos")).unwrap();
+    let closed = tokio::time::timeout(WAIT, a_side.closed()).await.unwrap();
+    assert_eq!(close_code_from(closed), Some(close_code::PROTOCOL));
+
+    // A device of the same log whose ID is the root fails the hello either way round.
+    let node_b_root = node(&b, root, &entries).await;
+    let (dial, accept) = tokio::join!(node_b_root.connect(&a, &node_a), node_a.accept_one());
+    assert!(
+        matches!(
+            accept,
+            Err(SessionError::Hello(HelloError::BadSignature(_)))
+        ),
+        "{accept:?}"
+    );
+    assert_eq!(
+        close_code_of(&dial.unwrap_err()),
+        Some(close_code::HELLO_REJECTED)
+    );
+    let (dial, accept) = tokio::join!(node_a.connect(&b, &node_b_root), node_b_root.accept_one());
+    assert!(
+        matches!(
+            accept,
+            Err(SessionError::Hello(HelloError::BadSignature(_)))
+        ),
+        "{accept:?}"
+    );
+    assert_eq!(
+        close_code_of(&dial.unwrap_err()),
+        Some(close_code::HELLO_REJECTED)
+    );
 }

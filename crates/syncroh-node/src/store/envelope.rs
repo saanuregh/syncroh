@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 
 use super::StoreError;
 
-/// The format byte of every table in store format version 1.
+/// The format byte of every table, including those store format version 2 added.
 pub(super) const VALUE_FORMAT: u8 = 1;
 
 pub(super) fn wrap(payload: &[u8]) -> Vec<u8> {

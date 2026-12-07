@@ -12,34 +12,38 @@ use syncroh_core::crypto::{AlgorithmId, Signature, SignatureList, sha384};
 use syncroh_core::index::SignedBatch;
 use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::planner::PlannerState;
-use syncroh_node::store::{BatchOutcome, Migration, Store, StoreError};
+use syncroh_node::store::{BatchOutcome, MIGRATIONS, Migration, Store, StoreError};
 
-/// Added by the test-only migration to version 2.
-const FOLDER_STATE_V2: TableDefinition<&str, &[u8]> = TableDefinition::new("folder_state_v2");
+/// Added by the test-only migration to version 3.
+const FOLDER_STATE_V3: TableDefinition<&str, &[u8]> = TableDefinition::new("folder_state_v3");
 
-/// Test-only step to version 2: copies each folder's scalar row into a new table with a new
-/// value format, keeping the version 1 rows.
-fn up_to_2(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
+/// Test-only step to version 3: copies each folder's scalar row into a new table with a new
+/// value format, keeping the older rows.
+fn up_to_3(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
     let old = txn.open_table(FOLDER_STATE)?;
-    let mut new = txn.open_table(FOLDER_STATE_V2)?;
+    let mut new = txn.open_table(FOLDER_STATE_V3)?;
     for row in old.range(..)? {
         let (folder, value) = row?;
         let mut converted = value.value().to_vec();
-        converted[0] = 2;
+        converted[0] = 3;
         new.insert(folder.value(), converted.as_slice())?;
     }
     Ok(())
 }
 
-fn down_to_1(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
-    txn.delete_table(FOLDER_STATE_V2)?;
+fn down_to_2(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
+    txn.delete_table(FOLDER_STATE_V3)?;
     Ok(())
 }
 
-const TO_2: Migration = Migration {
-    up: up_to_2,
-    down: down_to_1,
-};
+/// The production migrations and the test-only step to version 3.
+const WITH_3: [Migration; 2] = [
+    MIGRATIONS[0],
+    Migration {
+        up: up_to_3,
+        down: down_to_2,
+    },
+];
 
 fn failing_up(_: &redb::WriteTransaction) -> Result<(), StoreError> {
     Err(StoreError::Corrupt("test migration fails"))
@@ -62,21 +66,21 @@ fn format_version_checked_on_open() {
     match Store::open(&path) {
         Err(StoreError::NewerFormat {
             found: 7,
-            supported: 1,
+            supported: 2,
         }) => {}
         other => panic!("expected NewerFormat, got {:?}", other.err()),
     }
-    match Store::open_with(&path, &[TO_2]) {
+    match Store::open_with(&path, &WITH_3) {
         Err(StoreError::NewerFormat {
             found: 7,
-            supported: 2,
+            supported: 3,
         }) => {}
         other => panic!("expected NewerFormat, got {:?}", other.err()),
     }
     let message = Store::open(&path).err().unwrap().to_string();
     assert!(message.contains("format version 7") && message.contains("untouched"));
     assert!(matches!(
-        Store::roll_back(&path, &[TO_2], 1),
+        Store::roll_back(&path, &WITH_3, 1),
         Err(StoreError::NewerFormat { found: 7, .. })
     ));
     assert!(std::fs::read(&path).unwrap() == file, "the file changed");
@@ -86,11 +90,11 @@ fn format_version_checked_on_open() {
     );
     assert_eq!(raw_get(&path, FOLDER_STATE, "photos"), state_row);
     assert_eq!(table_names(&path), names);
-    raw_set_format_version(&path, 1);
+    raw_set_format_version(&path, 2);
 
-    // A version 1 file without a newer table gets it on open, with no migration.
+    // A version 2 file without a newer table gets it on open, with no migration.
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.format_version(), 1);
+    assert_eq!(store.format_version(), 2);
     assert!(store.load_known::<Known>("photos").unwrap().is_empty());
     store.save_known("photos", &[(nfc("a"), known(1))]).unwrap();
     assert_eq!(store.load_known::<Known>("photos").unwrap().len(), 1);
@@ -98,21 +102,24 @@ fn format_version_checked_on_open() {
     let names = table_names(&path);
     assert!(names.contains(&"folder_known".to_owned()));
 
-    // A failing step leaves version 1 and its data in place.
-    let failing = Migration {
-        up: failing_up,
-        down: down_to_1,
-    };
+    // A failing step leaves version 2 and its data in place.
+    let failing = [
+        MIGRATIONS[0],
+        Migration {
+            up: failing_up,
+            down: down_to_2,
+        },
+    ];
     assert!(matches!(
-        Store::open_with(&path, &[failing]),
-        Err(StoreError::Migration { from: 1, to: 2, .. })
+        Store::open_with(&path, &failing),
+        Err(StoreError::Migration { from: 2, to: 3, .. })
     ));
     assert_eq!(table_names(&path), names);
-    assert_eq!(Store::open(&path).unwrap().format_version(), 1);
+    assert_eq!(Store::open(&path).unwrap().format_version(), 2);
 
     // Older than this build: migrated up.
-    let store = Store::open_with(&path, &[TO_2]).unwrap();
-    assert_eq!(store.format_version(), 2);
+    let store = Store::open_with(&path, &WITH_3).unwrap();
+    assert_eq!(store.format_version(), 3);
     assert_eq!(
         store.load_folder_state("photos").unwrap(),
         Some(sample_state())
@@ -120,15 +127,15 @@ fn format_version_checked_on_open() {
     drop(store);
     assert_eq!(
         raw_get(&path, META, "format_version"),
-        Some(2u32.to_be_bytes().to_vec())
+        Some(3u32.to_be_bytes().to_vec())
     );
-    assert!(raw_get(&path, FOLDER_STATE_V2, "photos").is_some());
+    assert!(raw_get(&path, FOLDER_STATE_V3, "photos").is_some());
 
     // A new file is created at the newest version directly.
     let fresh = dir.path().join("fresh.redb");
     assert_eq!(
-        Store::open_with(&fresh, &[TO_2]).unwrap().format_version(),
-        2
+        Store::open_with(&fresh, &WITH_3).unwrap().format_version(),
+        3
     );
 }
 
@@ -153,10 +160,10 @@ fn migration_up_down_keeps_old_data() {
     }
     let (epoch, id) = (store.epoch().unwrap(), store.store_id());
     drop(store);
-    let names_v1 = table_names(&path);
-    let row_v1 = raw_get(&path, FOLDER_STATE, "photos").unwrap();
+    let names_v2 = table_names(&path);
+    let row_v2 = raw_get(&path, FOLDER_STATE, "photos").unwrap();
 
-    let check_v1_data = |store: &Store| {
+    let check_v2_data = |store: &Store| {
         assert_eq!(
             store.load_folder_state("photos").unwrap(),
             Some(state.clone())
@@ -171,42 +178,42 @@ fn migration_up_down_keeps_old_data() {
 
     // Up, twice: the second open has nothing to do.
     for _ in 0..2 {
-        let store = Store::open_with(&path, &[TO_2]).unwrap();
-        assert_eq!(store.format_version(), 2);
-        check_v1_data(&store);
+        let store = Store::open_with(&path, &WITH_3).unwrap();
+        assert_eq!(store.format_version(), 3);
+        check_v2_data(&store);
         assert_eq!(store.epoch().unwrap(), epoch);
     }
-    let mut converted = row_v1.clone();
-    converted[0] = 2;
-    assert_eq!(raw_get(&path, FOLDER_STATE_V2, "photos"), Some(converted));
-    assert_eq!(raw_get(&path, FOLDER_STATE, "photos"), Some(row_v1.clone()));
+    let mut converted = row_v2.clone();
+    converted[0] = 3;
+    assert_eq!(raw_get(&path, FOLDER_STATE_V3, "photos"), Some(converted));
+    assert_eq!(raw_get(&path, FOLDER_STATE, "photos"), Some(row_v2.clone()));
 
-    // The version 1 build refuses the newer file until it is rolled back.
+    // The version 2 build refuses the newer file until it is rolled back.
     assert!(matches!(
         Store::open(&path),
-        Err(StoreError::NewerFormat { found: 2, .. })
+        Err(StoreError::NewerFormat { found: 3, .. })
     ));
 
     // Down, twice: the second roll-back has nothing to do. The first bumps the epoch, so the
     // driver sees the folder state as stale and resets rather than restoring it.
-    Store::roll_back(&path, &[TO_2], 1).unwrap();
+    Store::roll_back(&path, &WITH_3, 2).unwrap();
     let rolled_back = raw_get(&path, META, "epoch");
     let file = std::fs::read(&path).unwrap();
-    Store::roll_back(&path, &[TO_2], 1).unwrap();
+    Store::roll_back(&path, &WITH_3, 2).unwrap();
     assert!(
         std::fs::read(&path).unwrap() == file,
         "a no-op roll-back wrote"
     );
-    assert_eq!(table_names(&path), names_v1);
-    assert_eq!(raw_get(&path, FOLDER_STATE, "photos"), Some(row_v1.clone()));
+    assert_eq!(table_names(&path), names_v2);
+    assert_eq!(raw_get(&path, FOLDER_STATE, "photos"), Some(row_v2.clone()));
     assert_eq!(raw_get(&path, META, "epoch"), rolled_back);
     assert_eq!(
         raw_get(&path, META, "format_version"),
-        Some(1u32.to_be_bytes().to_vec())
+        Some(2u32.to_be_bytes().to_vec())
     );
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.format_version(), 1);
-    check_v1_data(&store);
+    assert_eq!(store.format_version(), 2);
+    check_v2_data(&store);
     assert!(store.epoch().unwrap() > epoch);
     assert!(store.folder_state_is_stale("photos").unwrap());
     drop(store);
@@ -214,18 +221,152 @@ fn migration_up_down_keeps_old_data() {
     // Each step on its own gives the same result when run twice.
     let db = Database::open(&path).unwrap();
     let txn = db.begin_write().unwrap();
-    up_to_2(&txn).unwrap();
-    up_to_2(&txn).unwrap();
-    down_to_1(&txn).unwrap();
-    down_to_1(&txn).unwrap();
+    up_to_3(&txn).unwrap();
+    up_to_3(&txn).unwrap();
+    down_to_2(&txn).unwrap();
+    down_to_2(&txn).unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    assert_eq!(table_names(&path), names_v2);
+}
+
+/// The tables store format 2 adds.
+const FORMAT_2_TABLES: [&str; 5] = [
+    "acks",
+    "batch_archive",
+    "log_archive",
+    "out_of_sync",
+    "proposals",
+];
+
+/// An M1 (format 1) store opened by this build gets the format 2 tables, empty, and keeps all
+/// its data; rolling back removes exactly those tables.
+#[test]
+fn format_2_up_down_keeps_m1_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open_with(&path, &[]).unwrap();
+    assert_eq!(store.format_version(), 1);
+    let state = PlannerState {
+        epoch: store.epoch().unwrap(),
+        ..sample_state()
+    };
+    store.save_folder_state("photos", &state).unwrap();
+    let a = key(1);
+    let batch = batch(&a, "photos", 10, 1, 2);
+    store.put_batch(&batch).unwrap();
+    let entries = log_entries();
+    store.put_log_entries(&entries).unwrap();
+    store.put_peer_key(&a.public()).unwrap();
+    store.save_known("photos", &[(nfc("a"), known(1))]).unwrap();
+    let (epoch, id) = (store.epoch().unwrap(), store.store_id());
+    drop(store);
+    let names_v1 = table_names(&path);
+    assert!(
+        FORMAT_2_TABLES
+            .iter()
+            .all(|name| !names_v1.contains(&(*name).to_owned()))
+    );
+
+    let check_v1_data = |store: &Store| {
+        assert_eq!(
+            store.load_folder_state("photos").unwrap(),
+            Some(state.clone())
+        );
+        assert_eq!(
+            store.batches_from("photos", &fp(&a), 10, 1, ALL).unwrap(),
+            vec![batch.clone()]
+        );
+        assert_eq!(store.log_entries().unwrap(), entries);
+        assert_eq!(store.peer_key(&fp(&a)).unwrap(), Some(a.public()));
+        assert_eq!(store.load_known::<Known>("photos").unwrap().len(), 1);
+        assert_eq!(store.store_id(), id);
+    };
+
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.format_version(), 2);
+        check_v1_data(&store);
+        assert_eq!(store.epoch().unwrap(), epoch);
+        assert_eq!(store.vacuum_archives().unwrap(), 0);
+    }
+    let mut names_v2 = names_v1.clone();
+    names_v2.extend(FORMAT_2_TABLES.map(str::to_owned));
+    names_v2.sort();
+    assert_eq!(table_names(&path), names_v2);
+    assert!(matches!(
+        Store::open_with(&path, &[]),
+        Err(StoreError::NewerFormat {
+            found: 2,
+            supported: 1
+        })
+    ));
+
+    Store::roll_back(&path, MIGRATIONS, 1).unwrap();
+    let file = std::fs::read(&path).unwrap();
+    Store::roll_back(&path, MIGRATIONS, 1).unwrap();
+    assert!(
+        std::fs::read(&path).unwrap() == file,
+        "a no-op roll-back wrote"
+    );
+    assert_eq!(table_names(&path), names_v1);
+    let store = Store::open_with(&path, &[]).unwrap();
+    assert_eq!(store.format_version(), 1);
+    check_v1_data(&store);
+    assert!(store.epoch().unwrap() > epoch);
+    drop(store);
+
+    // Each step on its own gives the same result when run twice.
+    let db = Database::open(&path).unwrap();
+    let txn = db.begin_write().unwrap();
+    for _ in 0..2 {
+        (MIGRATIONS[0].up)(&txn).unwrap();
+    }
+    for _ in 0..2 {
+        (MIGRATIONS[0].down)(&txn).unwrap();
+    }
     txn.commit().unwrap();
     drop(db);
     assert_eq!(table_names(&path), names_v1);
 }
 
-/// Pins the stored bytes of version 1, so a changed stored type (from syncroh-core too) fails
-/// here unless it comes with a migration and a new format byte. Long rows are pinned by their
-/// SHA-384; signatures are fixed bytes, since ML-DSA signing is randomized.
+/// `vacuum_archives` empties both archives and reports how many rows they held.
+#[test]
+fn vacuum_empties_the_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let entries = log_entries();
+    store.put_log_entries(&entries).unwrap();
+    assert_eq!(store.vacuum_archives().unwrap(), 0);
+    drop(store);
+
+    let db = Database::open(&path).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut log = txn.open_table(LOG_ARCHIVE).unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            log.insert(&[index as u8; 48], entry.to_bytes().unwrap().as_slice())
+                .unwrap();
+        }
+        let mut batches = txn.open_table(BATCH_ARCHIVE).unwrap();
+        batches
+            .insert(("photos", &[1; 48], 1, 1), [1u8].as_slice())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.vacuum_archives().unwrap(), 3);
+    assert_eq!(store.vacuum_archives().unwrap(), 0);
+    assert_eq!(store.log_entries().unwrap(), entries);
+}
+
+/// Pins the stored bytes of the tables version 1 created, so a changed stored type (from
+/// syncroh-core too) fails here unless it comes with a migration and a new format byte. Long
+/// rows are pinned by their SHA-384; signatures are fixed bytes, since ML-DSA signing is
+/// randomized.
 #[test]
 fn stored_bytes_are_pinned() {
     let dir = tempfile::tempdir().unwrap();

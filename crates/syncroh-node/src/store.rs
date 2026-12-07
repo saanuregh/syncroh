@@ -4,7 +4,8 @@
 
 //! The index store: one redb file per device holding each folder's planner state, the signed
 //! batches this device serves, the membership log, the device epoch, the scanner's hash
-//! cache, the node's device record and the public keys of devices it has met.
+//! cache, the node's device record, the public keys of devices it has met, and archives of
+//! replaced log entries and batches.
 //!
 //! The store is synchronous; the node calls it from `spawn_blocking`. Every commit except the
 //! hash cache's is [`Durability::Immediate`], so such a method that returns `Ok` has reached
@@ -17,6 +18,7 @@
 //! also creates any table added since the file was written; that needs no format change,
 //! because an older build never opens a table it does not know.
 
+mod archive;
 mod batches;
 mod envelope;
 mod folder;
@@ -353,6 +355,12 @@ impl Store {
     /// The public key of a device this one has met, if any.
     pub fn peer_key(&self, fingerprint: &Fingerprint) -> Result<Option<PublicKey>, StoreError> {
         peer_keys::get(&self.db.begin_read()?, fingerprint)
+    }
+
+    /// Deletes every archived log entry and batch (`syncroh store vacuum`); returns how many
+    /// rows were removed. Durable when it returns.
+    pub fn vacuum_archives(&self) -> Result<u64, StoreError> {
+        self.write(Durability::Immediate, archive::vacuum)
     }
 
     /// Every stored log entry in arrival order, which puts parents before children.

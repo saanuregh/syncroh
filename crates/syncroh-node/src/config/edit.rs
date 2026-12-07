@@ -70,9 +70,10 @@ pub fn remove_folder(path: &Path, id: &str) -> Result<(), ConfigError> {
     .commit()
 }
 
-/// Checks that `cluster.root` can be pinned in a file that pins none yet (`syncroh init`),
-/// keeping its comments: the file is not managed, pins no root, and stays valid. Returns the
-/// edited file, written only by [`PreparedEdit::commit`].
+/// Checks that `cluster.root` and `cluster.id` can be set to `root` in a file that pins no
+/// root yet (`syncroh init`, whose root is the genesis root), keeping its comments: the file is
+/// not managed, pins no root, names no other cluster ID, and stays valid. Returns the edited
+/// file, written only by [`PreparedEdit::commit`].
 pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedEdit, ConfigError> {
     prepare(path, |doc| {
         let cluster = doc
@@ -84,13 +85,22 @@ pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedE
             let pinned = parse_fingerprint(existing).ok();
             return Err(EditRefusal::RootExists(pinned, existing.to_owned()));
         }
-        cluster.insert("root", value(format!("sha384:{root}")));
+        let text = format!("sha384:{root}");
+        match cluster.get("id").and_then(Item::as_str) {
+            Some(id) if id != text => return Err(EditRefusal::OtherClusterId(id.to_owned())),
+            Some(_) => {}
+            None => {
+                cluster.insert("id", value(&text));
+            }
+        }
+        cluster.insert("root", value(text));
         Ok(())
     })
 }
 
-/// A new `syncroh.toml` naming this device and pinning `root`, validated, written only by
-/// [`PreparedEdit::commit`], which refuses to replace a file that appeared meanwhile.
+/// A new `syncroh.toml` naming this device and pinning `root` as root and cluster ID,
+/// validated, written only by [`PreparedEdit::commit`], which refuses to replace a file that
+/// appeared meanwhile.
 pub fn prepare_new_config(
     path: &Path,
     name: &str,
@@ -105,6 +115,7 @@ pub fn prepare_new_config(
     doc["device"] = Item::Table(device);
     let mut cluster = Table::new();
     cluster["root"] = value(format!("sha384:{root}"));
+    cluster["id"] = value(format!("sha384:{root}"));
     doc["cluster"] = Item::Table(cluster);
     let text = doc.to_string();
     let config = Config::parse(&text, path)?;
@@ -120,6 +131,7 @@ enum EditRefusal {
     NotFolderList,
     NotClusterTable,
     RootExists(Option<Fingerprint>, String),
+    OtherClusterId(String),
     Exists(String),
     Missing(String),
 }
@@ -241,6 +253,10 @@ fn prepare(
         EditRefusal::RootExists(None, text) => ConfigError::Invalid {
             path: path.to_owned(),
             message: format!("cluster.root: {text:?} is not a fingerprint"),
+        },
+        EditRefusal::OtherClusterId(id) => ConfigError::Invalid {
+            path: path.to_owned(),
+            message: format!("cluster.id {id:?} names another cluster than the new root"),
         },
         EditRefusal::Exists(id) => ConfigError::FolderExists {
             path: path.to_owned(),

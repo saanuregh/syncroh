@@ -10,7 +10,7 @@
 //!   directory of mode 0700 that belongs to the daemon's user.
 //! - Every connection's peer credentials must name the daemon's own user id; any other user is
 //!   sent one refusal and disconnected before a request is read. Root gets no exception.
-//! - Framing as in `syncroh/1`: a u32 big-endian length, then a postcard body of at most
+//! - Framing as in `syncroh/2`: a u32 big-endian length, then a postcard body of at most
 //!   [`MAX_API_FRAME`] bytes. The client sends a [`Request`] carrying [`API_VERSION`]; the
 //!   daemon answers each with one [`Response`]. A connection may carry several requests.
 //! - One daemon per state directory: it holds an exclusive lock on `daemon.lock` there while
@@ -40,7 +40,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 5;
+pub const API_VERSION: u32 = 6;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -133,6 +133,8 @@ pub enum Command {
     /// Waits for `Node::sync_once`: a scan of every folder, a pull from every connected peer,
     /// and the work they lead to.
     Sync,
+    /// Deletes the archived log entries and batches from the index store.
+    StoreVacuum,
 }
 
 pub type Response = Result<Reply, ApiError>;
@@ -211,6 +213,10 @@ pub enum Reply {
     /// What [`Command::Sync`] left: files still changing, as (folder, path).
     Synced {
         still_changing: Vec<(String, String)>,
+    },
+    /// For [`Command::StoreVacuum`]: the archived rows deleted.
+    Vacuumed {
+        rows: u64,
     },
 }
 

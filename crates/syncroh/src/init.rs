@@ -9,8 +9,9 @@
 //! written:
 //!
 //! 1. The config as it will be: a new file naming the device, or the existing file with
-//!    `cluster.root` added (comments kept), validated in memory with a placeholder root. A
-//!    managed (read-only) file must already pin the root; new words can never match it.
+//!    `cluster.root` and `cluster.id` added (comments kept), validated in memory with a
+//!    placeholder root. A managed (read-only) file must already pin the root; new words can
+//!    never match it.
 //! 2. The state directory: its lock, no membership log yet, and the device key, loaded or
 //!    created as `syncroh run` would. The first spec is validated with this device in it.
 //! 3. The root seed: read from `--words-file`, or generated, shown once on the terminal and
@@ -43,7 +44,7 @@ enum Current {
     Missing,
     /// Present but pinning no root yet, so it does not load as a [`Config`].
     Unrooted,
-    Rooted(Config),
+    Rooted(Box<Config>),
 }
 
 pub fn init(
@@ -123,6 +124,14 @@ pub fn init(
                 root: existing.cluster_root,
             });
         }
+        Current::Rooted(existing) if existing.cluster_id != root_fp => {
+            bail!(
+                "{} sets cluster.id = \"{}\", but a new cluster's ID is its root; remove \
+                 cluster.id there",
+                paths.config.display(),
+                fingerprint_text(&existing.cluster_id)
+            );
+        }
         _ => plan_config(paths, &current, new_file_name.as_deref(), &root_fp)?,
     };
     let entries = first_entries(
@@ -140,7 +149,7 @@ pub fn init(
         edit.commit().with_context(|| {
             format!(
                 "the cluster was created, but {} could not be written; set \
-                 cluster.root = \"{}\" there by hand",
+                 cluster.root = \"{1}\" and cluster.id = \"{1}\" there by hand",
                 paths.config.display(),
                 fingerprint_text(&root_fp)
             )
@@ -166,7 +175,7 @@ pub fn init(
 
 fn read_current(path: &Path) -> Result<Current> {
     match Config::load(path) {
-        Ok(config) => Ok(Current::Rooted(config)),
+        Ok(config) => Ok(Current::Rooted(Box::new(config))),
         Err(ConfigError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             Ok(Current::Missing)
         }

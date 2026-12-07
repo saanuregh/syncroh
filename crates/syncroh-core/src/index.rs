@@ -235,7 +235,8 @@ pub struct SignedBatch {
 /// The signed bytes: postcard of these fields, crypto values as their raw bytes.
 #[derive(Serialize)]
 struct BatchMessage<'a> {
-    cluster_root: &'a [u8],
+    /// The cluster ID: the genesis root fingerprint, which a root rotation does not change.
+    cluster_id: &'a [u8],
     author: &'a [u8],
     author_key_alg: u16,
     author_key: &'a [u8],
@@ -248,7 +249,7 @@ struct BatchMessage<'a> {
 impl SignedBatch {
     pub fn sign(
         key: &SigningKey,
-        cluster_root: &Fingerprint,
+        cluster_id: &Fingerprint,
         folder: String,
         epoch: u64,
         first_seq: u64,
@@ -258,7 +259,7 @@ impl SignedBatch {
         let author = author_key.fingerprint();
         check_records(first_seq, &records)?;
         let message = BatchMessage::new(
-            cluster_root,
+            cluster_id,
             &author,
             &author_key,
             &folder,
@@ -283,13 +284,13 @@ impl SignedBatch {
 
     /// Checks that the key belongs to the author and signed these records for this cluster.
     /// Whether the author is a member and may write the folder is the authorizer's check.
-    pub fn verify(&self, cluster_root: &Fingerprint) -> Result<(), BatchError> {
+    pub fn verify(&self, cluster_id: &Fingerprint) -> Result<(), BatchError> {
         if self.author_key.fingerprint() != self.author {
             return Err(BatchError::AuthorMismatch);
         }
         check_records(self.first_seq, &self.records)?;
         let message = BatchMessage::new(
-            cluster_root,
+            cluster_id,
             &self.author,
             &self.author_key,
             &self.folder,
@@ -305,7 +306,7 @@ impl SignedBatch {
 
 impl<'a> BatchMessage<'a> {
     fn new(
-        cluster_root: &'a Fingerprint,
+        cluster_id: &'a Fingerprint,
         author: &'a Fingerprint,
         author_key: &'a PublicKey,
         folder: &'a str,
@@ -314,7 +315,7 @@ impl<'a> BatchMessage<'a> {
         records: &'a [FileRecord],
     ) -> BatchMessage<'a> {
         BatchMessage {
-            cluster_root: cluster_root.as_bytes(),
+            cluster_id: cluster_id.as_bytes(),
             author: author.as_bytes(),
             author_key_alg: author_key.alg().id(),
             author_key: author_key.as_bytes(),

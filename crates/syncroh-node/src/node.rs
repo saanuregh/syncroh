@@ -26,6 +26,7 @@ mod peers;
 mod run;
 mod scans;
 mod sync;
+mod upgrade;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -50,7 +51,8 @@ use crate::scan::WatchSettings;
 use crate::storage::{StorageError, TrashEntry, TrashId};
 use crate::store::{Store, StoreError};
 use crate::transport::{
-    BindEndpointError, NetworkConfig, SessionError, Transport, bind_endpoint, blocking,
+    BindEndpointError, ClusterIdentity, NetworkConfig, SessionError, Transport, bind_endpoint,
+    blocking,
 };
 
 pub use admin::AdminPlan;
@@ -299,13 +301,17 @@ impl Node {
         let key = Arc::new(keys.signing_key()?);
         let device = key.public().fingerprint();
         let root = config.cluster_root;
+        let cluster = ClusterIdentity {
+            root,
+            id: config.cluster_id,
+        };
         let name = config.device.name.clone();
         let locator = locator::Locator::default();
         let (transport, events) = {
             let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
             let endpoint = endpoint.clone();
             blocking(move || {
-                Transport::awaiting_enrollment(endpoint, identity, root, store, content)
+                Transport::awaiting_enrollment(endpoint, identity, cluster, store, content)
             })
             .await?
         };

@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! iroh transport: the post-quantum TLS provider, the per-connection key-exchange check, and
-//! [`Transport`], which opens and accepts authenticated `syncroh/1` sessions between enrolled
+//! [`Transport`], which opens and accepts authenticated `syncroh/2` sessions between enrolled
 //! devices.
 //!
 //! [`Transport`] does no planning: it verifies what peers send (membership, hello, log entries,
@@ -291,7 +291,16 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     }
 }
 
-/// An iroh endpoint that speaks `syncroh/1` with the devices of one cluster. Cloning shares it.
+/// Which cluster a transport belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterIdentity {
+    /// The pinned root the membership log is verified from (`cluster.root`).
+    pub root: Fingerprint,
+    /// The genesis root fingerprint that hellos and batch signatures bind (`cluster.id`).
+    pub id: Fingerprint,
+}
+
+/// An iroh endpoint that speaks `syncroh/2` with the devices of one cluster. Cloning shares it.
 #[derive(Clone)]
 pub struct Transport {
     shared: Arc<Shared>,
@@ -305,11 +314,11 @@ impl Transport {
     pub fn new(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster_root: Fingerprint,
+        cluster: ClusterIdentity,
         store: Arc<Store>,
         content: ContentLocator,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
-        Transport::build(endpoint, identity, cluster_root, store, content, false)
+        Transport::build(endpoint, identity, cluster, store, content, false)
     }
 
     /// As [`Transport::new`], for a device whose store may hold no membership log yet: it
@@ -318,17 +327,17 @@ impl Transport {
     pub fn awaiting_enrollment(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster_root: Fingerprint,
+        cluster: ClusterIdentity,
         store: Arc<Store>,
         content: ContentLocator,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
-        Transport::build(endpoint, identity, cluster_root, store, content, true)
+        Transport::build(endpoint, identity, cluster, store, content, true)
     }
 
     fn build(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster_root: Fingerprint,
+        cluster: ClusterIdentity,
         store: Arc<Store>,
         content: ContentLocator,
         allow_unenrolled: bool,
@@ -337,7 +346,7 @@ impl Transport {
         let shared = Shared::new(
             endpoint,
             identity,
-            cluster_root,
+            cluster,
             store,
             content,
             events,
@@ -368,6 +377,12 @@ impl Transport {
     /// The log heads each device last announced to this one, connected or not.
     pub fn peer_heads(&self) -> std::collections::BTreeMap<Fingerprint, Vec<LogHash>> {
         self.shared.peer_heads()
+    }
+
+    /// The protocol version each device announced in its last verified hello to this one,
+    /// connected or not, since this transport started.
+    pub fn peer_protocols(&self) -> std::collections::BTreeMap<Fingerprint, u16> {
+        self.shared.peer_protocols()
     }
 
     /// Makes `folder` servable and fetchable under `id`, replacing an earlier handle.

@@ -102,7 +102,7 @@ impl World {
     pub fn config(&self) -> PlannerConfig {
         PlannerConfig {
             folder: FOLDER.to_owned(),
-            cluster_root: self.root,
+            cluster_id: self.root,
             epoch: 1,
             target: Target::default(),
             guard: GuardSettings::default(),

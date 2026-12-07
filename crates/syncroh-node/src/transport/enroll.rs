@@ -11,7 +11,7 @@
 //! 1. requires ML-KEM-1024 (checked before this module runs);
 //! 2. reads the dialer's hello and verifies it against the key it presents, over the usual
 //!    transcript: the TLS exporter, both EndpointIds (the dialer's as TLS authenticated it),
-//!    the presented key's fingerprint, this device's fingerprint and the pinned root. A valid
+//!    the presented key's fingerprint, this device's fingerprint and the cluster ID. A valid
 //!    signature shows the dialer holds that ML-DSA key and addressed this device in this
 //!    cluster on this connection;
 //! 3. answers with its own hello, which reveals only this device's public key, already
@@ -81,7 +81,7 @@ pub(super) async fn accept(
             endpoint_id: own_id,
             device: shared.device,
         },
-        root: shared.root,
+        cluster_id: shared.cluster_id,
     };
     let dialer_key = verify_hello(&theirs, &transcript, Role::Dialer)?;
     let hello =
@@ -91,6 +91,7 @@ pub(super) async fn accept(
         party: dialer,
         key: dialer_key,
         role: Role::Dialer,
+        protocol: theirs.protocol,
     };
     receive_log(shared, conn, peer, send, recv).await
 }
@@ -110,7 +111,7 @@ pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Sess
             // Unknown until the acceptor's hello; the variant transcript ignores it.
             device: shared.device,
         },
-        root: shared.root,
+        cluster_id: shared.cluster_id,
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = sign_enrolling_hello(&shared.identity, &transcript).map_err(SessionError::Sign)?;
@@ -122,6 +123,7 @@ pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Sess
         party: transcript.acceptor,
         key: acceptor_key,
         role: Role::Acceptor,
+        protocol: theirs.protocol,
     };
     receive_log(shared, conn, peer, send, recv).await
 }
@@ -131,6 +133,8 @@ struct Peer {
     party: Party,
     key: PublicKey,
     role: Role,
+    /// The protocol version its hello announced.
+    protocol: u16,
 }
 
 /// Steps 4 and 5 of the module docs, then the stored log and a live session. The peer runs
@@ -184,6 +188,7 @@ async fn receive_log(
     let update = blocking(move || worker.enroll(log, &entries)).await?;
     shared.log_updated(update, true).await;
     shared.note_peer_heads(peer.party.device, &heads);
+    shared.note_peer_protocol(peer.party.device, peer.protocol);
     shared.remember_key(peer.key).await;
     let own_role = peer.role.other();
     let link = start_link(shared, conn, peer.party.device, own_role, send);

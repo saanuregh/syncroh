@@ -109,6 +109,9 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
                     .collect(),
             })
         }
+        Command::StoreVacuum => Ok(Reply::Vacuumed {
+            rows: node.vacuum_store().await.map_err(failed)?,
+        }),
     }
 }
 

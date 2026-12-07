@@ -78,6 +78,8 @@ pub enum Command {
     Conflict(ConflictCommand),
     #[command(subcommand)]
     Trash(TrashCommand),
+    #[command(subcommand)]
+    Store(StoreCommand),
 }
 
 /// Devices in the cluster
@@ -202,4 +204,11 @@ pub enum TrashCommand {
     List { folder: String },
     /// Put a trash entry back, by its id or its path (the newest entry for that path)
     Restore { folder: String, entry: String },
+}
+
+/// The daemon's index store
+#[derive(Debug, Subcommand)]
+pub enum StoreCommand {
+    /// Delete the log entries and batches that snapshots and compaction replaced
+    Vacuum,
 }

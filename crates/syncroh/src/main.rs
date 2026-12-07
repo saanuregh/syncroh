@@ -64,6 +64,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Config(command) => cluster::config(&paths, command),
         Command::Conflict(command) => commands::conflict(&paths, command),
         Command::Trash(command) => commands::trash(&paths, command),
+        Command::Store(command) => commands::store(&paths, command),
     }
 }
 

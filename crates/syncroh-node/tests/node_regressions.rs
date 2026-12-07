@@ -422,7 +422,7 @@ async fn raw_enrollment(
             endpoint_id: *target.endpoint_id().as_bytes(),
             device: target.device(),
         },
-        root: *root,
+        cluster_id: *root,
     };
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     let hello = sign_hello(&key, &transcript, Role::Dialer).unwrap();

@@ -21,7 +21,7 @@ fn store_roundtrip() {
     let state = sample_state();
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.format_version(), 1);
+    assert_eq!(store.format_version(), 2);
     assert_eq!(store.load_folder_state("photos").unwrap(), None);
     store.save_folder_state("photos", &state).unwrap();
     assert_eq!(

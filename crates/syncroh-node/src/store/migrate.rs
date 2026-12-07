@@ -7,9 +7,12 @@
 //! single write transaction together with the version change, so a crash or a failing step
 //! leaves the previous version and data in place.
 
-use redb::WriteTransaction;
+use redb::{TableDefinition, WriteTransaction};
+use syncroh_core::crypto::FINGERPRINT_LEN;
 
+use super::archive::{BATCH_ARCHIVE, LOG_ARCHIVE};
 use super::envelope::encode;
+use super::folder::row_table;
 use super::meta::{self, META, META_NAME, STORE_ID_KEY};
 use super::{StoreError, StoreId};
 
@@ -32,8 +35,49 @@ pub struct Migration {
     pub down: fn(&WriteTransaction) -> Result<(), StoreError>,
 }
 
-/// The production migrations; empty while version 1 is the only format.
-pub const MIGRATIONS: &[Migration] = &[];
+/// The production migrations, in order: entry `n - 1` goes from version `n` to `n + 1`.
+pub const MIGRATIONS: &[Migration] = &[TO_2];
+
+/// Version 2 adds empty tables for M2's trust operations and changes no existing table.
+const TO_2: Migration = Migration {
+    up: up_to_2,
+    down: down_to_1,
+};
+
+/// (folder, acker, author, author epoch).
+type AckKey = (
+    &'static str,
+    &'static [u8; FINGERPRINT_LEN],
+    &'static [u8; FINGERPRINT_LEN],
+    u64,
+);
+/// Signed tombstone acknowledgements: [`AckKey`] to the envelope of the highest
+/// acknowledgement stored for that key.
+const ACKS: TableDefinition<AckKey, &[u8]> = TableDefinition::new("acks");
+/// Open M-of-N proposals: proposal id (a SHA-384 hash) to the envelope of the proposal with
+/// its signatures.
+const PROPOSALS: TableDefinition<&[u8; FINGERPRINT_LEN], &[u8]> = TableDefinition::new("proposals");
+/// A send-only device's incoming records it did not apply: (folder, path) to the envelope of
+/// the newest records for that path.
+const OUT_OF_SYNC: &str = "out_of_sync";
+
+fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
+    txn.open_table(LOG_ARCHIVE)?;
+    txn.open_table(BATCH_ARCHIVE)?;
+    txn.open_table(ACKS)?;
+    txn.open_table(PROPOSALS)?;
+    txn.open_table(row_table(OUT_OF_SYNC))?;
+    Ok(())
+}
+
+fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
+    txn.delete_table(LOG_ARCHIVE)?;
+    txn.delete_table(BATCH_ARCHIVE)?;
+    txn.delete_table(ACKS)?;
+    txn.delete_table(PROPOSALS)?;
+    txn.delete_table(row_table(OUT_OF_SYNC))?;
+    Ok(())
+}
 
 pub(super) fn supported_version(migrations: &[Migration]) -> u32 {
     u32::try_from(migrations.len()).map_or(u32::MAX, |steps| steps.saturating_add(1))

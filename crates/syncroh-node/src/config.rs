@@ -88,6 +88,10 @@ pub struct Config {
     pub device: DeviceConfig,
     /// `cluster.root`: the pinned root key fingerprint the membership log must verify from.
     pub cluster_root: Fingerprint,
+    /// `cluster.id`: the cluster's genesis root fingerprint, which never changes. Hellos and
+    /// batch signatures bind it. Defaults to `cluster.root`, which it equals until the root is
+    /// rotated.
+    pub cluster_id: Fingerprint,
     pub network: NetworkSettings,
     pub folders: Vec<FolderConfig>,
 }
@@ -186,6 +190,7 @@ struct RawDevice {
 #[serde(deny_unknown_fields)]
 struct RawCluster {
     root: String,
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +301,12 @@ impl RawConfig {
         }
         let cluster_root = parse_fingerprint(&self.cluster.root)
             .map_err(|error| invalid(format!("cluster.root: {error}")))?;
+        let cluster_id = match &self.cluster.id {
+            Some(id) => {
+                parse_fingerprint(id).map_err(|error| invalid(format!("cluster.id: {error}")))?
+            }
+            None => cluster_root,
+        };
         let relays = match self.network.relays {
             RawRelays::Name(name) if name == "n0" => Relays::N0,
             RawRelays::Name(name) if name == "none" => Relays::Disabled,
@@ -383,6 +394,7 @@ impl RawConfig {
                 key_file: self.device.key_file,
             },
             cluster_root,
+            cluster_id,
             network: NetworkSettings {
                 relays,
                 relay_token_file: self.network.relay_token_file,
@@ -449,4 +461,34 @@ pub fn is_managed(path: &Path) -> Result<bool, ConfigError> {
     #[cfg(not(unix))]
     let managed = meta.permissions().readonly();
     Ok(managed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprint_text(byte: &str) -> String {
+        format!("sha384:{}", byte.repeat(48))
+    }
+
+    fn parse(cluster: &str) -> Result<Config, ConfigError> {
+        let text = format!("[device]\nname = \"a\"\n\n[cluster]\n{cluster}");
+        Config::parse(&text, Path::new("syncroh.toml"))
+    }
+
+    /// An M1 config names only the root; the cluster ID is the root then.
+    #[test]
+    fn cluster_id_defaults_to_the_root() {
+        let (root, id) = (fingerprint_text("ab"), fingerprint_text("cd"));
+        let config = parse(&format!("root = {root:?}\n")).unwrap();
+        assert_eq!(config.cluster_id, config.cluster_root);
+        assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
+
+        let config = parse(&format!("root = {root:?}\nid = {id:?}\n")).unwrap();
+        assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
+        assert_eq!(config.cluster_id, parse_fingerprint(&id).unwrap());
+
+        let error = parse(&format!("root = {root:?}\nid = \"sha384:12\"\n")).unwrap_err();
+        assert!(error.to_string().contains("cluster.id"), "{error}");
+    }
 }

@@ -59,7 +59,8 @@ pub const COUNTER_AHEAD_LIMIT_SECS: u64 = 1 << 32;
 
 pub struct PlannerConfig {
     pub folder: String,
-    pub cluster_root: Fingerprint,
+    /// What batches are signed and checked for: the genesis root fingerprint.
+    pub cluster_id: Fingerprint,
     /// The local index database's epoch (decision 30); [`Planner::restore`] takes the saved one.
     pub epoch: u64,
     pub target: Target,

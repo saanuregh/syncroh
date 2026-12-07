@@ -46,7 +46,7 @@ impl Planner {
     /// so an old record never undoes a newer one.
     pub(super) fn on_batch(&mut self, now: Duration, batch: SignedBatch, out: &mut Vec<Command>) {
         let checked = batch
-            .verify(&self.config.cluster_root)
+            .verify(&self.config.cluster_id)
             .map_err(|error| RejectReason::BadSignature(error.to_string()))
             .and_then(|()| {
                 if batch.folder == self.config.folder {

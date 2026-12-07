@@ -110,7 +110,7 @@ impl Planner {
         for chunk in records.chunks(MAX_BATCH_RECORDS) {
             let signed = SignedBatch::sign(
                 &self.key,
-                &self.config.cluster_root,
+                &self.config.cluster_id,
                 self.config.folder.clone(),
                 self.config.epoch,
                 chunk[0].sequence,

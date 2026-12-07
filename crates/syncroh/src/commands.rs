@@ -16,7 +16,9 @@ use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
 use syncroh_node::syncroh_core::crypto::Seed;
 use syncroh_node::text::hex;
 
-use crate::cli::{AdminCommand, ConflictCommand, DeviceCommand, FolderCommand, TrashCommand};
+use crate::cli::{
+    AdminCommand, ConflictCommand, DeviceCommand, FolderCommand, StoreCommand, TrashCommand,
+};
 use crate::client::{expect_done, request, try_request, unexpected};
 use crate::paths::Paths;
 
@@ -481,6 +483,20 @@ pub fn trash(paths: &Paths, command: TrashCommand) -> Result<()> {
 }
 
 /// Every page of a folder's trash.
+pub fn store(paths: &Paths, command: StoreCommand) -> Result<()> {
+    match command {
+        StoreCommand::Vacuum => {
+            let reply = request(paths, Command::StoreVacuum)?;
+            let Reply::Vacuumed { rows } = reply else {
+                return Err(unexpected(reply));
+            };
+            let noun = if rows == 1 { "row" } else { "rows" };
+            out!("removed {rows} archived {noun}");
+            Ok(())
+        }
+    }
+}
+
 fn trash_rows(paths: &Paths, folder: &str) -> Result<Vec<TrashRow>> {
     let mut all = Vec::new();
     let mut start = Some(0);

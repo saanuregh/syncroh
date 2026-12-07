@@ -4,7 +4,8 @@
 
 //! Behaviour tests of the `syncroh` binary beyond the plan's five: admin promotion paths,
 //! per-device spec versions, config reload on change, conflict listing, quiet broken pipes,
-//! the signing-plan check, the admin rule, init's early checks and the socket directory rule.
+//! the signing-plan check, the admin rule, init's early checks, the socket directory rule and
+//! `store vacuum`.
 
 mod cli_support;
 
@@ -111,6 +112,21 @@ fn config_change_is_reloaded() {
     wait_until("the new folder runs", || {
         a.ok(&["folder", "list"]).contains("folder photos running")
     });
+    daemon.stop();
+}
+
+/// `init` names its root as the cluster ID too, and `store vacuum` asks the daemon to empty
+/// the store archives, of which a new cluster has none.
+#[test]
+fn new_cluster_id_and_store_vacuum() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    let root = a.init(7);
+    let config = fs::read_to_string(a.config_path()).unwrap();
+    assert!(config.contains(&format!("root = {root:?}")), "{config}");
+    assert!(config.contains(&format!("id = {root:?}")), "{config}");
+    let daemon = a.start();
+    assert_eq!(a.ok(&["store", "vacuum"]).trim(), "removed 0 archived rows");
     daemon.stop();
 }
 

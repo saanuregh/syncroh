@@ -35,6 +35,9 @@ pub const FOLDER_KNOWN: TableDefinition<(&str, &[u8]), &[u8]> =
 pub const BATCHES: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
     TableDefinition::new("batches");
 pub const LOG_ENTRIES: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("log_entries");
+pub const LOG_ARCHIVE: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("log_archive");
+pub const BATCH_ARCHIVE: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
+    TableDefinition::new("batch_archive");
 
 /// A `limit` for `batches_from` that returns everything.
 pub const ALL: usize = usize::MAX;

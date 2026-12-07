@@ -179,6 +179,9 @@ impl Engine {
         if config.cluster_root != self.config.cluster_root {
             outcome.needs_restart.push("cluster.root");
         }
+        if config.cluster_id != self.config.cluster_id {
+            outcome.needs_restart.push("cluster.id");
+        }
         if config.network != self.config.network {
             outcome.needs_restart.push("network");
         }
@@ -232,6 +235,7 @@ impl Engine {
         self.config = Config {
             device: self.config.device.clone(),
             cluster_root: self.config.cluster_root,
+            cluster_id: self.config.cluster_id,
             network: self.config.network.clone(),
             folders: config.folders,
         };

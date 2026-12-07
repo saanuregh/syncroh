@@ -225,7 +225,9 @@ async fn receive_batch(
         warn!(%peer, folder = batch.folder, "dropped a batch for a folder the peer may not read");
         return Ok(());
     }
-    batch.verify(&shared.root).map_err(SessionError::BadBatch)?;
+    batch
+        .verify(&shared.cluster_id)
+        .map_err(SessionError::BadBatch)?;
     let trust = shared.trust();
     if !trust.spec.devices.contains_key(&batch.author) {
         warn!(%peer, author = %batch.author, "dropped a batch by an author not in the spec");
