@@ -156,3 +156,33 @@ fn replaced_held_delete_keeps_the_pause() {
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
     assert!(planner.delete_guard_paused().is_some());
 }
+
+/// A held incoming delete whose file this device stops holding before the user rejects it
+/// (here the path became ignored) cannot be sent back. The delete is recorded without touching
+/// the disk, so this device agrees with its peers instead of keeping a live record they
+/// deleted.
+#[test]
+fn rejected_delete_of_a_file_no_longer_held_is_recorded() {
+    let world = World::new();
+    let all = names(200);
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(files(&all)));
+    let tombstones: Vec<FileRecord> = all[..150]
+        .iter()
+        .map(|name| {
+            let base = planner.entry(&path(name)).unwrap().record.clone();
+            edit(&world.peer, &base, None, 20, 20)
+        })
+        .collect();
+    planner.handle(at(20), batch(&world, &world.peer, 1, tombstones));
+    assert_eq!(planner.held_deletes().count(), 150);
+
+    let ignored = all[0].clone();
+    let matcher = IgnoreMatcher::new(move |path, _| path.as_str() == ignored);
+    planner.handle(at(25), Event::IgnoreChanged(matcher));
+    let commands = planner.handle(at(30), Event::GuardRejected);
+    assert!(trashed(&commands).is_empty(), "{commands:?}");
+    assert!(planner.entry(&path(&all[0])).unwrap().record.deleted);
+    assert!(!sent_paths(&commands).contains(&(all[0].clone(), false)));
+    assert_eq!(sent_paths(&commands).len(), 149);
+}

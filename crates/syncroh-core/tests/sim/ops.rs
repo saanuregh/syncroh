@@ -82,6 +82,9 @@ pub enum Op {
     },
     /// Every node the delete guard paused restarts before its user confirms.
     RestartPaused,
+    /// The user of every node the delete guard paused rejects its held deletes
+    /// (`syncroh folder reject`) instead of confirming them.
+    RejectPaused,
     /// On a case-insensitive node, the user writes `b.txt` and the index is reset, so the
     /// cluster's history of `B.txt` replays against a name that clashes with it.
     ClashReplay {
@@ -186,6 +189,7 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
         }),
         1 => (0..4usize).prop_map(|node| Op::Unreadable { node }),
         1 => Just(if mix.restarts { Op::RestartPaused } else { Op::Heal }),
+        1 => Just(Op::RejectPaused),
         1 => (1..3usize, 1..40u16).prop_map(move |(node, content)| if mix.resets {
             Op::ClashReplay { node, content }
         } else {
@@ -312,6 +316,15 @@ pub fn apply(sim: &mut Sim, op: &Op) {
             for node in 0..sim.nodes.len() {
                 if matches!(sim.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {
                     sim.restart(node);
+                }
+            }
+        }
+        Op::RejectPaused => {
+            for node in 0..sim.nodes.len() {
+                if matches!(sim.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {
+                    sim.nodes[node].paused = None;
+                    sim.nodes[node].guard_hold = false;
+                    sim.handle(node, Event::GuardRejected);
                 }
             }
         }

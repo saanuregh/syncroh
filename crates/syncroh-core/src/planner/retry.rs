@@ -231,7 +231,8 @@ impl Planner {
 
     /// Undoes the held deletes. A file deleted here is marked as awaiting a scan, so the
     /// rescan pulls it back from peers instead of sending its delete. A file a peer deleted
-    /// stays, and this device publishes it again over the delete, so peers fetch it back.
+    /// stays, and this device publishes it again over the delete, so peers fetch it back; one
+    /// this device no longer holds takes the delete, and one it may not write stays unsent.
     pub(super) fn on_guard_rejected(&mut self, now: Duration, out: &mut Vec<Command>) {
         if self.guard.paused_by().is_none() {
             return;
@@ -258,6 +259,12 @@ impl Planner {
                     let Some(version) = self.bumped(now, &merged, &path, out) else {
                         continue;
                     };
+                    // A device that may not write the path (receive-only, say) cannot send
+                    // the file back: it takes the delete into its index, as its peers have,
+                    // and keeps the file as an unsent local change (decision 47).
+                    if !self.allowed(&self.me, &path, false) {
+                        self.store(step.target.clone(), entry.local, entry.disk_name.clone());
+                    }
                     let record = FileRecord {
                         version,
                         sequence: 0,
@@ -265,7 +272,10 @@ impl Planner {
                     };
                     republished.push((record, entry.disk_name));
                 }
-                Held::Remote(_) => {}
+                // Nothing here to send back (ignored now, or not scanned since): the delete is
+                // recorded without touching the disk, so this device agrees with its peers. A
+                // file a later scan finds is published again as a newer edit.
+                Held::Remote(step) => self.store(step.target, entry.local, entry.disk_name),
             }
         }
         if !pulls.is_empty() {
