@@ -126,3 +126,33 @@ fn rejecting_incoming_deletes_republishes_the_files() {
         );
     }
 }
+
+/// Sweep regression (seed 1 at 16384 cases): a newer edit from a peer replaced the last held
+/// delete, so the pause lifted; applying the edit failed, the next scan saw the file gone, and
+/// its delete went out unconfirmed. Only a scan that finds the files back lifts the pause.
+#[test]
+fn replaced_held_delete_keeps_the_pause() {
+    let world = World::new();
+    let all = names(200);
+    let mut planner = tripped_by_local_deletes(&world, &all);
+    let held: Vec<String> = all[..160].to_vec();
+
+    let edits: Vec<FileRecord> = held
+        .iter()
+        .map(|name| {
+            let base = planner.entry(&path(name)).unwrap().record.clone();
+            edit(&world.peer, &base, Some(2), 30, 30)
+        })
+        .collect();
+    planner.handle(at(30), batch(&world, &world.peer, 1, edits));
+    assert_eq!(planner.held_deletes().count(), 0);
+    for name in &held {
+        planner.handle(at(31), Event::ApplyFailed { path: path(name) });
+    }
+    assert!(planner.delete_guard_paused().is_some());
+
+    let paths: Vec<&str> = held.iter().map(String::as_str).collect();
+    let commands = planner.handle(at(40), scan_of(&paths, Vec::new()));
+    assert!(sent_paths(&commands).is_empty(), "{commands:?}");
+    assert!(planner.delete_guard_paused().is_some());
+}

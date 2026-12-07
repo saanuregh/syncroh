@@ -383,6 +383,15 @@ impl Sim {
             );
         }
         self.check_monotonic(node, spec_change);
+        // The planner lifts a guard pause by itself once a scan finds every held file back,
+        // as the node mirrors it.
+        let entry = &mut self.nodes[node];
+        if entry.guard_hold && entry.planner.delete_guard_paused().is_none() {
+            entry.guard_hold = false;
+            if matches!(entry.paused, Some(PauseReason::DeleteGuard(_))) {
+                entry.paused = None;
+            }
+        }
         self.route(node, commands);
         rejected
     }

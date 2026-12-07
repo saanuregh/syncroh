@@ -23,6 +23,7 @@ mod bugs_disk;
 mod bugs_merge;
 mod check;
 mod fs;
+mod guard_lift;
 mod lifecycle;
 mod limits;
 mod net;

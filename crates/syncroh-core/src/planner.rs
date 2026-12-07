@@ -225,7 +225,7 @@ impl Planner {
         if self.phase == Phase::Stopped {
             return out;
         }
-        let held_before = !self.held.is_empty();
+        let scan_with_holds = matches!(event, Event::Scanned(_)) && !self.held.is_empty();
         match event {
             Event::MarkerMissing => self.stop(PauseReason::MarkerMissing, &mut out),
             Event::SpecChanged(spec) => self.set_spec(&spec, &mut out),
@@ -240,12 +240,7 @@ impl Planner {
             Event::IndexReset { epoch } => self.reset(epoch, &mut out),
             Event::PullDone { answered } => self.pull_done(answered, &mut out),
         }
-        // The last held delete went away (its file came back, or a newer record replaced it):
-        // nothing is left to confirm, so the pause lifts. Only during a run: after a restart,
-        // held incoming deletes wait to merge again and are not in `held` yet.
-        if held_before && self.held.is_empty() && self.guard.paused_by().is_some() {
-            self.guard.resume();
-        }
+        self.lift_guard_if_released(scan_with_holds);
         // Resolutions are published before waiting records merge, so those merge against the
         // published record rather than the unsigned one it replaces.
         self.publish_resolutions(now, &mut out);
@@ -254,6 +249,22 @@ impl Planner {
             self.publish_resolutions(now, &mut out);
         }
         out
+    }
+
+    /// A scan found every file whose delete the guard held back on disk: nothing is left to
+    /// confirm, so the pause lifts. Only a scan does this, so the disk is known to hold them; a
+    /// newer record that replaced a held delete leaves the pause, since applying it may still
+    /// fail and the next scan see the file gone again. Incoming deletes waiting to merge again
+    /// (as after a restart, before they are held) keep it too.
+    fn lift_guard_if_released(&mut self, scan_with_holds: bool) {
+        let incoming_delete_waits = self.waiting.values().flatten().any(|record| record.deleted);
+        if scan_with_holds
+            && self.held.is_empty()
+            && !incoming_delete_waits
+            && self.guard.paused_by().is_some()
+        {
+            self.guard.resume();
+        }
     }
 
     fn stop(&mut self, reason: PauseReason, out: &mut Vec<Command>) {
