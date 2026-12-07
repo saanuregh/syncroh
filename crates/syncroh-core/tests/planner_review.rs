@@ -246,6 +246,7 @@ fn path_under_an_unknown_subtree_keeps_the_resync_rules() {
             scope: ScanScope::Full,
             found: Vec::new(),
             unknown: vec![path("sub")],
+            started: None,
         }),
     );
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");

@@ -151,6 +151,7 @@ pub fn scan(
             scope: scope.clone(),
             found: Vec::new(),
             unknown: unseen,
+            started: None,
         },
         unhashed: Vec::new(),
         invalid: Vec::new(),

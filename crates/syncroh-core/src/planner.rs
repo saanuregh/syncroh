@@ -35,6 +35,7 @@ mod names;
 mod publish;
 mod receive;
 mod retry;
+mod scan_window;
 mod send_only;
 mod state;
 mod tree;
@@ -148,6 +149,7 @@ pub struct Planner {
     pulls_completed: u64,
     /// Paths a scan found below a step in flight, rescanned once nothing above them is busy.
     deferred_scans: BTreeSet<NfcPath>,
+    scan_window: scan_window::ScanWindow,
     /// Paths with a tree conflict, and `pulls_completed` when it was first seen.
     tree_conflicts: BTreeMap<NfcPath, u64>,
     /// Batches refused because their author could not write a path, in arrival order.
@@ -219,6 +221,7 @@ impl Planner {
             cloned_identity: false,
             pulls_completed: 0,
             deferred_scans: BTreeSet::new(),
+            scan_window: Default::default(),
             tree_conflicts: BTreeMap::new(),
             refused: Vec::new(),
             gap_requests: BTreeMap::new(),

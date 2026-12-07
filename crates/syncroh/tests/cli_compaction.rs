@@ -108,11 +108,12 @@ fn compaction_prunes_deletes_and_a_new_device_gets_the_current_files() {
         .filter(|index| !DELETED.contains(index))
         .map(|index| (name(index), "second".to_owned()))
         .collect();
-    // A `sync` scan on a device while it still writes fetched files can count them as
-    // deleted (a scan that started before a write is read after it committed), so the
-    // receivers are left to their watchers until they hold everything.
+    // `sync` on the receivers while they still write fetched files: a scan that started
+    // before a write must not count the file as deleted.
     wait_until("b and c hold a's current files", || {
-        sync(&a);
+        for device in [&a, &b, &c] {
+            sync(device);
+        }
         files(&b) == current && files(&c) == current
     });
     wait_until("a compacts once b and c acknowledged its history", || {

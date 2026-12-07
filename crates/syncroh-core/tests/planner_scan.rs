@@ -27,6 +27,7 @@ fn unknown_paths_are_kept_not_deleted() {
         scope: ScanScope::Full,
         found: vec![dir("photos", 10), file("top.txt", 3, 10)],
         unknown: vec![path("photos")],
+        started: None,
     });
     let commands = planner.handle(at(1), unreadable);
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
@@ -44,6 +45,7 @@ fn unknown_paths_are_kept_not_deleted() {
         scope: ScanScope::Paths(vec![path("top.txt")]),
         found: Vec::new(),
         unknown: vec![path("top.txt")],
+        started: None,
     });
     let commands = planner.handle(at(2), twin);
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
@@ -96,4 +98,69 @@ fn chmod_changes_the_expected_disk_state() {
         panic!("expected one replace: {commands:?}");
     };
     assert!(matches!(plan.expected, DiskState::File { exec: true, .. }));
+}
+
+/// A scan runs while steps run, so a file a step writes after the scan listed its directory is
+/// missing from the scan's result although `Applied` for it arrived first. That stale view must
+/// not become a local delete: the scan began before the write (`ScanResult::started`).
+#[test]
+fn a_scan_that_began_before_a_write_does_not_delete_the_written_file() {
+    let world = World::new();
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(Vec::new()));
+    let started = planner.scan_started();
+    let remote = record(&world.peer, "new.jpg", Some(3), 10);
+    planner.handle(at(1), batch(&world, &world.peer, 1, vec![remote]));
+    let commands = planner.handle(at(2), Event::BlocksReady { content: hash(3) });
+    assert_eq!(replaces(&commands).len(), 1, "{commands:?}");
+    planner.handle(
+        at(3),
+        Event::Applied {
+            path: path("new.jpg"),
+        },
+    );
+
+    let stale = Event::Scanned(ScanResult {
+        started: Some(started),
+        ..scan_result(ScanScope::Full, Vec::new())
+    });
+    let commands = planner.handle(at(4), stale);
+    assert!(sent_paths(&commands).is_empty(), "{commands:?}");
+    assert!(
+        commands.contains(&Command::Rescan(ScanScope::Paths(vec![path("new.jpg")]))),
+        "the path is scanned again: {commands:?}"
+    );
+    assert!(!planner.entry(&path("new.jpg")).unwrap().record.deleted);
+}
+
+/// The same race the other way round: the scan read the old version just before a step
+/// replaced it. Its older content must not be published as a local edit over the newer one.
+#[test]
+fn a_scan_that_read_a_replaced_file_does_not_publish_the_old_version() {
+    let world = World::new();
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(vec![file("a.jpg", 2, 10)]));
+    let base = planner.entry(&path("a.jpg")).unwrap().record.clone();
+    let started = planner.scan_started();
+    let newer = edit(&world.peer, &base, Some(3), 20, 20);
+    planner.handle(at(1), batch(&world, &world.peer, 1, vec![newer]));
+    let commands = planner.handle(at(2), Event::BlocksReady { content: hash(3) });
+    assert_eq!(replaces(&commands).len(), 1, "{commands:?}");
+    planner.handle(
+        at(3),
+        Event::Applied {
+            path: path("a.jpg"),
+        },
+    );
+
+    let stale = Event::Scanned(ScanResult {
+        started: Some(started),
+        ..scan_result(ScanScope::Full, vec![file("a.jpg", 2, 10)])
+    });
+    let commands = planner.handle(at(4), stale);
+    assert!(sent_paths(&commands).is_empty(), "{commands:?}");
+    assert_eq!(
+        planner.entry(&path("a.jpg")).unwrap().record.content,
+        Some(hash(3))
+    );
 }

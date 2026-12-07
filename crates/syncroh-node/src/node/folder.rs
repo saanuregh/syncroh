@@ -111,6 +111,8 @@ pub(super) struct FolderRuntime {
     /// made (watcher and retry requests are not required for `sync_once`).
     pub(super) scan_requested: u64,
     pub(super) scan_running_upto: u64,
+    /// The planner's stamp when the running scan started (`Planner::scan_started`).
+    pub(super) scan_started: Option<u64>,
     pub(super) scan_done: u64,
     pub(super) scan_required: u64,
     /// The last pull round started and finished, by id.
@@ -159,6 +161,7 @@ impl FolderRuntime {
             scan_queue: Vec::new(),
             scan_requested: 0,
             scan_running_upto: 0,
+            scan_started: None,
             scan_done: 0,
             scan_required: 0,
             rounds_started: 0,

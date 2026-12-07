@@ -41,6 +41,7 @@ pub(super) fn newest(records: Vec<FileRecord>) -> Vec<FileRecord> {
 
 impl Planner {
     pub(super) fn on_applied(&mut self, path: &NfcPath) {
+        self.note_step_finished(path);
         let fetching = self.ops.get(path).is_some_and(|op| op.fetch.is_some());
         if fetching {
             return;
@@ -66,6 +67,7 @@ impl Planner {
     }
 
     pub(super) fn on_apply_failed(&mut self, path: NfcPath, out: &mut Vec<Command>) {
+        self.note_step_finished(&path);
         let Some(op) = self.ops.remove(&path) else {
             return;
         };

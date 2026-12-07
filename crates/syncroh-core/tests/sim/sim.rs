@@ -452,6 +452,7 @@ impl Sim {
                 scope,
                 found,
                 unknown,
+                started: None,
             }),
         );
     }

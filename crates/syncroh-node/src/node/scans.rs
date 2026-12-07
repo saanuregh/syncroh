@@ -113,6 +113,10 @@ impl Engine {
         let scope = merge_scopes(std::mem::take(&mut runtime.scan_queue));
         runtime.scan_running = true;
         runtime.scan_running_upto = runtime.scan_requested;
+        runtime.scan_started = runtime
+            .planner
+            .as_ref()
+            .map(|planner| planner.scan_started());
         let (known, store, internal) = (
             runtime.known.clone(),
             self.store.clone(),
@@ -157,7 +161,9 @@ impl Engine {
         match outcome {
             Ok(output) => {
                 runtime.known = output.known;
-                let report = output.report;
+                let mut report = output.report;
+                // Steps ran during the scan; the planner rescans the paths they finished at.
+                report.result.started = runtime.scan_started;
                 unhashed = report.unhashed.clone();
                 // A `sync_once` waiting on this scan gets its one retry without the backoff.
                 let urgent = self.sync_waits_on_scan(folder, generation, upto);

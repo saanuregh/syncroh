@@ -146,11 +146,17 @@ pub fn file(name: &str, content: u8, mtime_s: i64) -> ScannedFile {
 }
 
 pub fn full_scan(files: Vec<ScannedFile>) -> Event {
-    Event::Scanned(ScanResult {
-        scope: ScanScope::Full,
+    Event::Scanned(scan_result(ScanScope::Full, files))
+}
+
+/// A scan of `scope` that found `files`, saw everything, and ran with no step in flight.
+pub fn scan_result(scope: ScanScope, files: Vec<ScannedFile>) -> ScanResult {
+    ScanResult {
+        scope,
         found: files,
         unknown: Vec::new(),
-    })
+        started: None,
+    }
 }
 
 /// A record authored by `author`, live with `content` or a tombstone when `None`.
@@ -241,11 +247,10 @@ pub fn touches_disk(command: &Command) -> bool {
 }
 
 pub fn scan_of(paths: &[&str], files: Vec<ScannedFile>) -> Event {
-    Event::Scanned(ScanResult {
-        scope: ScanScope::Paths(paths.iter().map(|name| path(name)).collect()),
-        found: files,
-        unknown: Vec::new(),
-    })
+    Event::Scanned(scan_result(
+        ScanScope::Paths(paths.iter().map(|name| path(name)).collect()),
+        files,
+    ))
 }
 
 pub fn dir(name: &str, mtime_s: i64) -> ScannedFile {

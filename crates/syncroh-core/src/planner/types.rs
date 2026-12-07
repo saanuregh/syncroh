@@ -94,6 +94,9 @@ pub struct ScanResult {
     /// unreadable directory, a name that shares its NFC form with another. Index entries there
     /// are kept as they are, never deleted or pulled.
     pub unknown: Vec<NfcPath>,
+    /// `Planner::scan_started` when the scan began; paths a step finished at since then are
+    /// scanned again instead of trusted. `None` when no step can run during the scan.
+    pub started: Option<u64>,
 }
 
 impl ScanResult {

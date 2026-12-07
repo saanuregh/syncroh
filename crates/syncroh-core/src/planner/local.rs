@@ -44,7 +44,14 @@ impl Planner {
             }));
         }
         let cancelled = self.drop_fetches_overtaken(&scan);
-        let parked = self.check_failed(&scan, out);
+        let finished = self.finished_during(&scan);
+        let mut parked = self.check_failed(&scan, out);
+        parked.extend(finished.iter().cloned());
+        if !finished.is_empty() {
+            out.push(Command::Rescan(ScanScope::Paths(
+                finished.into_iter().collect(),
+            )));
+        }
         let mut plan = ScanPlan::default();
         let mut seen = BTreeSet::new();
         for file in std::mem::take(&mut scan.found) {
@@ -94,6 +101,7 @@ impl Planner {
                     && self.waiting.contains_key(*path)
                     && !seen.contains(*path)
                     && scan.covers(path)
+                    && !parked.contains(*path)
                     && !self.ops.contains_key(*path)
             })
             .map(|(path, _)| path.clone())
