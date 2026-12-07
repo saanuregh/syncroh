@@ -70,6 +70,46 @@
         }
       );
 
+      apps = forAllSystems (
+        pkgs:
+        let
+          sweep = pkgs.writeShellApplication {
+            name = "sim-sweep";
+            runtimeInputs = [
+              (setup pkgs).toolchain
+              pkgs.stdenv.cc
+            ];
+            text = ''
+              if [ ! -f crates/syncroh-core/tests/sim/main.rs ]; then
+                echo "run this from the syncroh checkout" >&2
+                exit 1
+              fi
+              export PROPTEST_CASES="''${PROPTEST_CASES:-16384}"
+              for seed in default 1 7 77 99 31337 424242; do
+                echo "sim sweep: seed $seed, $PROPTEST_CASES cases"
+                if [ "$seed" = default ]; then
+                  run=(env -u PROPTEST_RNG_SEED)
+                else
+                  run=(env PROPTEST_RNG_SEED="$seed")
+                fi
+                if ! "''${run[@]}" cargo test --locked --release -p syncroh-core --test sim; then
+                  echo "sim sweep failed at seed $seed" >&2
+                  exit 1
+                fi
+              done
+              echo "sim sweep passed"
+            '';
+          };
+        in
+        {
+          sim-sweep = {
+            type = "app";
+            program = "${sweep}/bin/sim-sweep";
+            meta.description = "Run the simulator at 16384 cases on fixed seeds";
+          };
+        }
+      );
+
       nixosModules = {
         syncroh =
           { lib, pkgs, ... }:
