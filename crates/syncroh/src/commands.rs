@@ -319,8 +319,8 @@ fn folder_details(folder: &FolderRow) {
     let waiting = &folder.waiting_scan;
     if waiting.count > 0 {
         out!(
-            "  {} file{} with a conflicting incoming edit that waits until this device scans \
-             the file; the next scan merges it",
+            "  {} file{} with a conflicting incoming edit that waits until this device has \
+             scanned the file, or for a newer edit where it cannot create the name",
             waiting.count,
             plural(waiting.count)
         );

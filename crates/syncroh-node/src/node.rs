@@ -205,7 +205,8 @@ pub struct FolderStatus {
     /// This device's changes the policy refused (a receive-only device's edits, say), which
     /// stay local and unsent (decision 47).
     pub unsent: Detail,
-    /// Paths where an incoming conflicting edit waits until this device scans the file (decision 68).
+    /// Paths where an incoming conflicting edit waits until this device holds the file
+    /// (decision 68).
     pub waiting_scan: Detail,
 }
 

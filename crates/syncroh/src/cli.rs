@@ -58,7 +58,7 @@ pub enum Command {
     Run,
     /// Show this device, its peers and folders
     Status {
-        /// Also list each folder's held deletes, unsent local edits and edits waiting for a scan in detail
+        /// Also list each folder's held deletes, unsent and waiting edits in detail
         #[arg(short, long)]
         verbose: bool,
     },

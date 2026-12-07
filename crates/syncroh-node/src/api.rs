@@ -257,7 +257,7 @@ pub struct FolderRow {
     pub held_deletes: PathSample,
     /// This device's edits the policy refuses (receive-only, say), kept local and unsent.
     pub unsent: PathSample,
-    /// Paths where an incoming conflicting edit waits until this device scans the file.
+    /// Paths where an incoming conflicting edit waits until this device holds the file.
     pub waiting_scan: PathSample,
 }
 
