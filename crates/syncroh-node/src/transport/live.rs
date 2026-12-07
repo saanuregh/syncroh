@@ -92,8 +92,9 @@ async fn handle(
                 return Err(SessionError::Unexpected("log end without a request"));
             };
             // Heads the peer announced while this request was answered were not requested;
-            // ask again, but only after an answer that brought entries, so a peer announcing
-            // heads it never sends cannot keep the exchange going.
+            // ask again, but only after an answer that brought entries the log placed, so a
+            // peer announcing heads it never sends, or that this log ignores, cannot keep the
+            // exchange going.
             let trust = shared.trust();
             let lacking = shared
                 .peer_heads()

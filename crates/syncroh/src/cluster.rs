@@ -2,13 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `cluster diff|apply|export|status` and the offline `config check`.
+//! `cluster diff|apply|export|status|snapshot` and the offline `config check`.
 //!
 //! `diff` compares a spec directory with the log head's spec and writes the head into the
 //! directory's `base`; `apply` sends the spec, and the daemon refuses it unless `base` is still
 //! the head (decision 50). An apply that adds an admin needs the recovery words (decision 54).
 //! With `approvals` above 1, a change that needs more approvals than this admin's becomes a
-//! proposal (`proposals.rs`), unless the recovery words sign it.
+//! proposal (`proposals.rs`), unless the recovery words sign it. While cluster changes are
+//! frozen (a fork, or a refused late entry), `apply` merges this device's head with the other
+//! branch, two branches at a time; `diff` names the head it merges with. `snapshot` signs the
+//! daemon's snapshot of the log head with the root key rebuilt from the recovery words, as
+//! `root rotate` does, so the daemon prunes the entries before it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -45,6 +49,44 @@ pub fn cluster(paths: &Paths, command: ClusterCommand) -> Result<()> {
         ClusterCommand::Status => status(paths),
         ClusterCommand::Proposals => crate::proposals::list(paths),
         ClusterCommand::Approve { id } => crate::proposals::approve(paths, &id),
+        ClusterCommand::Snapshot { words_file } => snapshot(paths, words_file.as_deref()),
+    }
+}
+
+fn snapshot(paths: &Paths, words_file: Option<&Path>) -> Result<()> {
+    let plan = request(paths, Command::PrepareSnapshot)?;
+    let Reply::SnapshotPlan {
+        entry: mut snapshot,
+        root,
+    } = plan
+    else {
+        return Err(unexpected(plan));
+    };
+    out!(
+        "the recovery words will sign a snapshot of log head {}; the entries before it are \
+         pruned on every device",
+        snapshot.parent
+    );
+    let seed = words::recovery_seed(words_file, "taking a log snapshot")?;
+    let key = SigningKey::from_seed(&seed, "root")?;
+    drop(seed);
+    if fingerprint_text(&key.public().fingerprint()) != root {
+        bail!(
+            "these recovery words are not the cluster's current root {root}; nothing was changed"
+        );
+    }
+    snapshot.sign(&key)?;
+    drop(key);
+    match request(paths, Command::Snapshot { entry: snapshot })? {
+        Reply::Snapshotted { head, archived } => {
+            out!(
+                "snapshot {head} appended; {archived} log entr{} archived (`syncroh store \
+                 vacuum` deletes them)",
+                if archived == 1 { "y" } else { "ies" }
+            );
+            Ok(())
+        }
+        other => Err(unexpected(other)),
     }
 }
 
@@ -74,6 +116,12 @@ fn diff(paths: &Paths, dir: &Path, rebase: bool) -> Result<()> {
     let head_hash = head
         .base
         .context("the daemon sent a spec without its head")?;
+    if let Some(other) = merge_target(paths)? {
+        out!(
+            "note: cluster changes are frozen; applying will merge this device's head with \
+             conflicting head {other}"
+        );
+    }
     let mut undone = Vec::new();
     if let Some(base) = spec.base.filter(|base| *base != head_hash) {
         out!("note: the spec was based on {base}; comparing with the current head");
@@ -118,11 +166,19 @@ fn apply(paths: &Paths, dir: &Path, words_file: Option<&Path>) -> Result<()> {
         );
     }
     let head = head_spec(paths)?;
-    if spec_dir::diff(&head, &spec).is_empty() {
+    if spec_dir::diff(&head, &spec).is_empty() && merge_target(paths)?.is_none() {
         out!("no changes; nothing to apply");
         return Ok(());
     }
     submit(paths, &head, spec, words_file)
+}
+
+/// The head an apply merges with while cluster changes are frozen, if any.
+fn merge_target(paths: &Paths) -> Result<Option<String>> {
+    match request(paths, Command::ClusterStatus)? {
+        Reply::ClusterStatus(status) => Ok(status.merge_with),
+        other => Err(unexpected(other)),
+    }
 }
 
 /// Shows the changes from `head` to `spec`, then applies it. One that adds admins needs the
@@ -309,7 +365,7 @@ fn status(paths: &Paths) -> Result<()> {
         out!("device {:<16} {version} {}", device.name, flags.join(","));
     }
     for other in &status.other_heads {
-        out!("conflicting head {other}: cluster changes are frozen until a merged spec is applied");
+        out!("conflicting head {other}: cluster changes are frozen until a merge is applied");
     }
     Ok(())
 }

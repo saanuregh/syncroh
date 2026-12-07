@@ -6,8 +6,9 @@
 //! (`device remove`, `folder share`, `admin demote`) edit the head's spec and apply it, as
 //! `cluster apply` would (decision 20); `admin promote` is composed by the CLI from
 //! `cluster export`, `PrepareAdminApply` and `ClusterApply`, since it needs the root, and
-//! `root rotate` likewise from `PrepareRootRotate` and `RootRotate`. A change that needs more
-//! admins' approvals than this device's becomes a proposal (`proposals.rs`).
+//! `root rotate` likewise from `PrepareRootRotate` and `RootRotate`, and `cluster snapshot`
+//! from `PrepareSnapshot` and `Snapshot`. A change that needs more admins' approvals than this
+//! device's becomes a proposal (`proposals.rs`).
 
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
@@ -107,6 +108,18 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
             })
         }
         Command::AdminDemote { name } => admin_demote(node, &name).await,
+        Command::PrepareSnapshot => {
+            let plan = node.snapshot_plan().await.map_err(failed)?;
+            Ok(Reply::SnapshotPlan {
+                entry: plan.entry,
+                root: fingerprint_text(&plan.root),
+            })
+        }
+        Command::Snapshot { entry } => {
+            let head = entry.hash().map_err(failed)?.to_string();
+            let archived = node.apply_snapshot(entry).await.map_err(failed)?;
+            Ok(Reply::Snapshotted { head, archived })
+        }
         Command::ConflictList { start } => conflict_list(node, start).await,
         Command::TrashList { folder, start } => trash_list(node, &folder, start).await,
         Command::TrashRestore { folder, id } => {
@@ -187,7 +200,9 @@ async fn status(node: &Node) -> Answer {
             .map(Log::head_root)
             .filter(|root| *root != node.pinned_root())
             .map(|root| fingerprint_text(&root)),
-        competing_root_rotations: log.is_some_and(|log| log.competing_rotations()),
+        competing_root_rotations: log.as_ref().is_some_and(Log::competing_rotations),
+        pruned_history_conflict: node.history_conflict(),
+        log_entries: log.map_or(0, |log| log.entries().count()),
     }))
 }
 
@@ -301,7 +316,7 @@ async fn apply_checked(node: &Node, spec: ClusterSpec) -> Answer {
 
 async fn apply(node: &Node, spec: ClusterSpec, root_signed: Vec<Entry>) -> Answer {
     if root_signed.is_empty() {
-        return apply_checked(node, spec).await;
+        return super::proposals::apply_or_merge(node, spec).await;
     }
     let entries = node
         .apply_root_signed(spec, root_signed)
@@ -428,6 +443,7 @@ async fn cluster_status(node: &Node) -> Answer {
             .fork()
             .map(|fork| fork.other_heads.iter().map(ToString::to_string).collect())
             .unwrap_or_default(),
+        merge_with: log.merge_target().map(|hash| hash.to_string()),
         admins: spec.admins.clone(),
         folders: spec.folders.len(),
         devices,

@@ -88,6 +88,11 @@ pub enum StoreError {
     LogParentMissing(LogHash),
     #[error("a genesis log entry must have the all-zero parent and be the first entry stored")]
     LogGenesisNotFirst,
+    #[error(
+        "the membership log starts from a snapshot, which format version {0} cannot read; to \
+         run an older build, enroll this device again with an empty state directory"
+    )]
+    LogSnapshotTooNew(u32),
     #[error("log entry in the index store")]
     Log(#[from] LogError),
     #[error("migrating the index store from format version {from} to {to}")]
@@ -385,6 +390,20 @@ impl Store {
     /// Every stored log entry in arrival order, which puts parents before children.
     pub fn log_entries(&self) -> Result<Vec<Entry>, StoreError> {
         log::entries(&self.db.begin_read()?)
+    }
+
+    /// Makes the stored log `kept`, which starts from a snapshot, in one durable commit: every
+    /// other stored entry, and every entry of `replaced` (received in the same batch, then
+    /// pruned), moves to the log archive. Returns how many entries were archived.
+    pub fn rebase_log(&self, kept: &[Entry], replaced: &[Entry]) -> Result<usize, StoreError> {
+        self.write(Durability::Immediate, |txn| {
+            log::rebase(txn, kept, replaced)
+        })
+    }
+
+    /// The hashes of the archived log entries, which a log from a snapshot treats as pruned.
+    pub fn archived_log_hashes(&self) -> Result<Vec<LogHash>, StoreError> {
+        log::archived_hashes(&self.db.begin_read()?)
     }
 
     fn write<T>(

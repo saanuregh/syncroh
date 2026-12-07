@@ -381,6 +381,12 @@ impl Transport {
         self.shared.trust().spec.clone()
     }
 
+    /// A late entry for pruned history this device refused, which freezes cluster changes
+    /// until a merge names it ([`syncroh_core::log::Log::refused_late`]).
+    pub fn refused_late(&self) -> Option<LogHash> {
+        self.shared.trust().refused_late
+    }
+
     /// The log heads each device last announced to this one, connected or not.
     pub fn peer_heads(&self) -> std::collections::BTreeMap<Fingerprint, Vec<LogHash>> {
         self.shared.peer_heads()

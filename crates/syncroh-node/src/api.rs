@@ -18,9 +18,10 @@
 //!   replaced, unless a live daemon still answers on it.
 //!
 //! The recovery words and the root key never cross the socket: for a change that needs the
-//! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan) or a
-//! [`RotationPlan`](Reply::RotationPlan), signs its entries in its own short-lived process,
-//! and sends only the signed entries ([`Command::ClusterApply`], [`Command::RootRotate`]).
+//! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan), a
+//! [`RotationPlan`](Reply::RotationPlan) or a [`SnapshotPlan`](Reply::SnapshotPlan), signs
+//! its entries in its own short-lived process, and sends only the signed entries
+//! ([`Command::ClusterApply`], [`Command::RootRotate`], [`Command::Snapshot`]).
 
 #[cfg(unix)]
 pub mod server;
@@ -43,7 +44,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 8;
+pub const API_VERSION: u32 = 9;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -132,6 +133,13 @@ pub enum Command {
     AdminDemote {
         name: String,
     },
+    /// The snapshot of the log head for the root to sign; refused while the log is forked
+    /// or a member must upgrade.
+    PrepareSnapshot,
+    /// Appends a snapshot signed by the head's root and prunes the entries before it.
+    Snapshot {
+        entry: Entry,
+    },
     /// One page of conflict copies, from row `start`; [`Reply::Conflicts`] names the next.
     ConflictList {
         start: usize,
@@ -211,6 +219,18 @@ pub enum Reply {
         /// The genesis root (`sha384:...`), which stays the cluster ID.
         cluster_id: String,
     },
+    /// For [`Command::PrepareSnapshot`].
+    SnapshotPlan {
+        /// The unsigned snapshot.
+        entry: Entry,
+        /// The head branch's root (`sha384:...`), which alone signs it.
+        root: String,
+    },
+    /// For [`Command::Snapshot`]: the new head and the entries moved to the archive.
+    Snapshotted {
+        head: String,
+        archived: usize,
+    },
     /// Log entries appended, and the new head.
     Applied {
         entries: usize,
@@ -272,7 +292,16 @@ pub struct StatusReply {
     /// The head's root (`sha384:...`) when it is not the root this daemon is pinned to.
     pub root_rotated_to: Option<String>,
     pub competing_root_rotations: bool,
+    /// An entry arrived for history this device pruned and was refused; cluster changes
+    /// are frozen until a merge.
+    pub pruned_history_conflict: bool,
+    /// Entries in the membership log; `status` suggests a snapshot above
+    /// [`SNAPSHOT_SUGGESTED_ENTRIES`].
+    pub log_entries: usize,
 }
+
+/// The log size from which `status` suggests `cluster snapshot`.
+pub const SNAPSHOT_SUGGESTED_ENTRIES: usize = 1000;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceRow {
@@ -319,6 +348,8 @@ pub struct ClusterStatusReply {
     pub entries: usize,
     /// The other branch heads while cluster changes conflict (decision 28).
     pub other_heads: Vec<String>,
+    /// What `cluster apply` merges with while cluster changes are frozen.
+    pub merge_with: Option<String>,
     pub admins: Vec<String>,
     pub folders: usize,
     /// One row per device in the head's spec.

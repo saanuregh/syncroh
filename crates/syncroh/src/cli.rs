@@ -176,6 +176,13 @@ pub enum ClusterCommand {
     },
     /// Show the membership log head and the spec it holds
     Status,
+    /// Sign a snapshot of the membership log head with the recovery words, so every device
+    /// prunes the entries before it
+    Snapshot {
+        /// Read the recovery words from this file instead of asking (automation)
+        #[arg(long, value_name = "FILE")]
+        words_file: Option<PathBuf>,
+    },
 }
 
 /// Admin roles; adding an admin needs the recovery words

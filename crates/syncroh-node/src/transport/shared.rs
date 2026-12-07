@@ -6,7 +6,7 @@
 //! what it grants, the registry of live sessions, and the folders this device serves.
 //!
 //! Locks: the log sits behind an async mutex that only log writers take, always on blocking
-//! threads, so up to [`syncroh_core::log::MAX_ENTRIES`] signature checks and the store commit
+//! threads, so up to [`syncroh_core::log::MAX_LOG_ENTRIES`] signature checks and the store commit
 //! never hold up a runtime worker. Everything that only reads trust takes the [`Trust`]
 //! snapshot, swapped under a brief lock after each change.
 
@@ -35,8 +35,12 @@ pub(crate) struct Trust {
     pub(crate) spec: EffectiveSpec,
     pub(crate) authorizer: Authorizer,
     pub(crate) heads: Vec<LogHash>,
-    /// Every stored entry hash, for log requests.
+    /// Every stored entry hash, and the head of the snapshot the log starts from, for log
+    /// requests ([`Log::held_hashes`]).
     pub(crate) hashes: Arc<BTreeSet<LogHash>>,
+    /// A late entry the log refused ([`Log::refused_late`]); cluster changes are frozen
+    /// while there is one.
+    pub(crate) refused_late: Option<LogHash>,
 }
 
 impl Trust {
@@ -76,6 +80,9 @@ pub(crate) const MAX_ENROLLMENT_SETUPS: usize = 4;
 pub(crate) struct LogUpdate {
     pub(crate) spec_changed: bool,
     pub(crate) heads_changed: bool,
+    /// Some entry was placed in the log, stored now or before; late entries the log cannot
+    /// check are not.
+    pub(crate) placed: bool,
 }
 
 pub(crate) struct Shared {
@@ -126,7 +133,8 @@ impl Shared {
         let (log, trust) = if entries.is_empty() && allow_unenrolled {
             (None, unenrolled_trust()?)
         } else {
-            let log = Log::verify_from_root(&cluster.root, &entries)?;
+            let mut log = Log::verify_from_root(&cluster.root, &entries)?;
+            log.note_pruned(store.archived_log_hashes()?);
             let spec = log.current_spec();
             // As after a log change: rules that fail to load deny everything until a later
             // entry fixes them, rather than keeping the daemon from starting. The planners
@@ -145,7 +153,8 @@ impl Shared {
                 authorizer,
                 spec,
                 heads: log.heads(),
-                hashes: Arc::new(entry_hashes(&log)?),
+                hashes: Arc::new(log.held_hashes()),
+                refused_late: None,
             };
             (Some(log), trust)
         };
@@ -176,16 +185,17 @@ impl Shared {
         !self.trust().heads.is_empty()
     }
 
-    /// Blocking. Takes in the first log, verified by `super::enroll`, storing its entries
-    /// before it is used. Refused once a log exists.
-    pub(crate) fn enroll(&self, log: Log, entries: &[Entry]) -> Result<LogUpdate, SessionError> {
+    /// Blocking. Takes in the first log, verified by `super::enroll`, storing the entries it
+    /// holds before it is used. Refused once a log exists.
+    pub(crate) fn enroll(&self, log: Log) -> Result<LogUpdate, SessionError> {
         let mut current = self.log.blocking_lock();
         if current.is_some() {
             return Err(SessionError::Unexpected(
                 "the device was enrolled meanwhile",
             ));
         }
-        self.store.put_log_entries(entries)?;
+        let entries: Vec<Entry> = log.entries().cloned().collect();
+        self.store.put_log_entries(&entries)?;
         let (update, refreshed) = self.refresh(&log);
         *current = Some(log);
         refreshed.map(|()| update)
@@ -261,8 +271,9 @@ impl Shared {
     }
 
     /// Blocking. Verifies `entries` in order through the log, stores the new ones in one
-    /// commit, and refreshes the trust snapshot. Stops at the first entry that fails; the
-    /// valid ones before it are kept. The update is returned also with an error.
+    /// commit (with the pruning, when the log now starts from a newer snapshot), and
+    /// refreshes the trust snapshot. Stops at the first entry that fails; the valid ones
+    /// before it are kept. The update is returned also with an error.
     pub(crate) fn apply_entries(
         &self,
         entries: Vec<Entry>,
@@ -281,51 +292,78 @@ impl Shared {
         log: &mut Log,
         entries: Vec<Entry>,
     ) -> (LogUpdate, Result<(), SessionError>) {
+        let start = log.start_hash();
         let mut added = Vec::new();
+        let mut placed = false;
         let mut result = Ok(());
         for entry in entries {
             match log.accept(entry.clone()) {
-                Ok(Accepted::AlreadyKnown) => {}
-                Ok(_) => added.push(entry),
+                Ok(Accepted::Refused | Accepted::Unplaced) => {}
+                Ok(Accepted::AlreadyKnown) => placed = true,
+                Ok(_) => {
+                    placed = true;
+                    added.push(entry);
+                }
                 Err(error) => {
                     result = Err(error.into());
                     break;
                 }
             }
         }
-        if !added.is_empty()
-            && let Err(error) = self.store.put_log_entries(&added)
-        {
+        if let Err(error) = self.persist(log, start, &added) {
             // Never let the log in memory run ahead of the store: rebuild it from disk.
             result = Err(error.into());
-            let rebuilt = self
-                .store
-                .log_entries()
-                .map_err(SessionError::from)
-                .and_then(|stored| Ok(Log::verify_from_root(&self.root, &stored)?));
-            match rebuilt {
+            match self.stored_log() {
                 Ok(rebuilt) => *log = rebuilt,
                 Err(error) => return (LogUpdate::default(), Err(error)),
             }
         }
-        let (update, refreshed) = self.refresh(log);
+        let (mut update, refreshed) = self.refresh(log);
+        update.placed = placed;
         (update, result.and(refreshed))
     }
 
+    /// Stores what `log` gained since it started from `start`: the `added` entries, or, when
+    /// it now starts from a newer snapshot, the whole log in place of the old one.
+    fn persist(
+        &self,
+        log: &Log,
+        start: LogHash,
+        added: &[Entry],
+    ) -> Result<(), crate::store::StoreError> {
+        if log.start_hash() != start {
+            let kept: Vec<Entry> = log.entries().cloned().collect();
+            self.store.rebase_log(&kept, added)?;
+        } else if !added.is_empty() {
+            self.store.put_log_entries(added)?;
+        }
+        Ok(())
+    }
+
+    /// Blocking. The stored log, verified from the pinned root, knowing what was pruned.
+    fn stored_log(&self) -> Result<Log, SessionError> {
+        let mut log = Log::verify_from_root(&self.root, &self.store.log_entries()?)?;
+        log.note_pruned(self.store.archived_log_hashes()?);
+        Ok(log)
+    }
+
     /// Blocking. Feeds every stored entry through the log, under the log lock, so an entry a
-    /// session accepted meanwhile is never dropped.
+    /// session accepted meanwhile is never dropped, then stores the pruning if the log now
+    /// starts from a newer snapshot.
     pub(crate) fn reload_log(&self) -> Result<LogUpdate, SessionError> {
         let mut guard = self.log.blocking_lock();
         let stored = self.store.log_entries()?;
         let log = match guard.as_mut() {
             Some(log) => {
+                let start = log.start_hash();
                 for entry in stored {
                     log.accept(entry)?;
                 }
+                self.persist(log, start, &[])?;
                 log
             }
             None if stored.is_empty() => return Ok(LogUpdate::default()),
-            None => guard.insert(Log::verify_from_root(&self.root, &stored)?),
+            None => guard.insert(self.stored_log()?),
         };
         let (update, refreshed) = self.refresh(log);
         refreshed.map(|()| update)
@@ -340,14 +378,13 @@ impl Shared {
         let update = LogUpdate {
             spec_changed: spec != old.spec,
             heads_changed: heads != old.heads,
+            placed: false,
         };
-        if !update.spec_changed && !update.heads_changed {
+        let refused_late = log.refused_late();
+        if !update.spec_changed && !update.heads_changed && refused_late == old.refused_late {
             return (update, Ok(()));
         }
-        let hashes = match entry_hashes(log) {
-            Ok(hashes) => Arc::new(hashes),
-            Err(error) => return (update, Err(error)),
-        };
+        let hashes = Arc::new(log.held_hashes());
         let (authorizer, result) = match Authorizer::new(&spec) {
             Ok(authorizer) => (authorizer, Ok(())),
             Err(error) => match deny_all() {
@@ -360,6 +397,7 @@ impl Shared {
             authorizer,
             heads,
             hashes,
+            refused_late,
         });
         (update, result)
     }
@@ -436,10 +474,6 @@ impl Shared {
     }
 }
 
-fn entry_hashes(log: &Log) -> Result<BTreeSet<LogHash>, SessionError> {
-    Ok(log.entries().map(Entry::hash).collect::<Result<_, _>>()?)
-}
-
 /// What an unenrolled device grants: nothing, to nobody.
 fn unenrolled_trust() -> Result<Trust, SessionError> {
     Ok(Trust {
@@ -447,6 +481,7 @@ fn unenrolled_trust() -> Result<Trust, SessionError> {
         authorizer: deny_all()?,
         heads: Vec::new(),
         hashes: Arc::default(),
+        refused_late: None,
     })
 }
 

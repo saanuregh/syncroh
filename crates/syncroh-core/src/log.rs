@@ -4,36 +4,50 @@
 
 //! The membership log: signed, hash-chained entries verified from the genesis root, with the
 //! pinned root found on the rotation chain (decisions 5, 28, 29, 45, 49, 50, 54, 63; root
-//! rotation in `rotation.rs`).
+//! rotation in `rotation.rs`). A log may instead start from a root-signed snapshot that
+//! replaced the entries before it (`snapshot.rs`, `late.rs`).
 //!
 //! Checking happens in two layers. On arrival, an entry is checked against its own ancestors
 //! only, so whether it is stored never depends on arrival order. After every arrival,
 //! `liveness` recomputes from the whole set of stored entries which ones take effect.
 
+mod arrival;
 mod branches;
 mod entry;
+mod late;
 mod liveness;
 mod rotation;
 mod rules;
+mod snapshot;
 mod threshold;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use arrival::Inserted;
 use entry::check_version;
-pub use entry::{ENTRY_VERSION, Entry, EntryBody, EntryBodyOf, FIRST_VERSION, LogHash};
+pub use entry::{
+    ENTRY_VERSION, Entry, EntryBody, EntryBodyOf, FIRST_VERSION, LogHash, SnapshotState,
+};
 use liveness::Bits;
 use rules::{check_signatures, signers};
+use snapshot::Base;
+pub use snapshot::SNAPSHOT_VERSION;
+use threshold::Threshold;
 pub use threshold::{Approvals, THRESHOLD_VERSION, removals_only};
-use threshold::{Threshold, node_approvals};
 
 use crate::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey};
 use crate::spec::{ClusterSpec, EffectiveSpec, SpecError};
 
-/// Entries kept until snapshots and pruning arrive in M2.
+/// Entries a log holds before it needs a snapshot (`syncroh cluster snapshot`).
 pub const MAX_ENTRIES: usize = 4096;
 /// Entries that are not ancestors of this device's head, which bounds branch flooding.
 pub const MAX_SIDE_ENTRIES: usize = 256;
+/// Revocations and snapshots a log takes beyond either cap above, so a full log never blocks
+/// them.
+pub const MAX_EXEMPT_ENTRIES: usize = 1024;
+/// The most entries a log holds, for the limits of a log exchange.
+pub const MAX_LOG_ENTRIES: usize = MAX_ENTRIES + MAX_EXEMPT_ENTRIES;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -46,7 +60,7 @@ pub enum LogError {
     NeedsVersion { kind: &'static str, needed: u32 },
     #[error("the log has no entries")]
     Empty,
-    #[error("the first log entry must be a genesis entry with the all-zero parent")]
+    #[error("the first log entry must be a genesis entry with the all-zero parent, or a snapshot")]
     NotGenesis,
     #[error(
         "the pinned root sha384:{pinned} is neither the genesis root sha384:{found} nor a \
@@ -114,6 +128,27 @@ pub enum LogError {
     NotOnHead(LogHash),
     #[error("the entry is in the log already")]
     AlreadyInLog,
+    #[error("invalid log snapshot: {0}")]
+    BadSnapshot(&'static str),
+    #[error("cluster changes conflict; merge the branches before taking a snapshot")]
+    SnapshotDuringFork,
+    #[error("the log already starts at its head; there is nothing to prune")]
+    NothingToPrune,
+    #[error(
+        "admin {0} is revoked by an entry off the head's branch; demote it before taking a \
+         snapshot"
+    )]
+    RevokedAdminInSnapshot(Fingerprint),
+    #[error(
+        "the snapshot's root chain does not reach this log's root sha384:{0}; it is older than \
+         this log or forged"
+    )]
+    SnapshotBehind(Fingerprint),
+    #[error(
+        "an entry arrived for history this device pruned; cluster changes are frozen until an \
+         admin applies a merge"
+    )]
+    PrunedHistoryConflict,
     #[error("{0} entries are not supported by this version")]
     Unsupported(&'static str),
     #[error("log entry has trailing bytes")]
@@ -137,6 +172,13 @@ pub enum Accepted {
     /// it is built on such an entry.
     Inert,
     AlreadyKnown,
+    /// A late entry, built on history this device pruned, that is neither root-signed nor a
+    /// revocation by an admin at the snapshot (decision 13). Not stored; cluster changes freeze
+    /// until a merge arrives.
+    Refused,
+    /// The entry builds on history this device does not hold, or its signers are not the root
+    /// or admins at the snapshot, so it cannot be checked. Not stored.
+    Unplaced,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,9 +232,13 @@ struct Node {
     certifies: Option<Fingerprint>,
     /// `None` for an entry that is not held to an approval threshold (`threshold.rs`).
     threshold: Option<Threshold>,
+    /// A late entry (`late.rs`): its parent was pruned, so it has no parents here and was
+    /// checked against the state at the log's snapshot.
+    late: bool,
 }
 
-/// Verified entries from genesis, indexed in arrival order (parents before children).
+/// Verified entries from genesis or a snapshot, indexed in arrival order (parents before
+/// children).
 pub struct Log {
     nodes: Vec<Node>,
     index: BTreeMap<LogHash, usize>,
@@ -205,19 +251,29 @@ pub struct Log {
     tips: Vec<usize>,
     head: usize,
     cluster_name: String,
+    /// The genesis root's fingerprint.
+    cluster_id: Fingerprint,
     /// The pinned root, which decides which rotations count (`rotation.rs`); `None` until
     /// [`Log::pin_to`].
     pin: Option<Fingerprint>,
+    /// What the snapshot this log starts from replaced; `None` for a log from genesis.
+    base: Option<Base>,
+    /// Entries this device pruned, and the head of the snapshot it starts from: a copy that
+    /// arrives again is ignored, and a child is a late entry.
+    pruned: BTreeSet<LogHash>,
+    /// Late entries refused since the last merge; cluster changes are frozen while any remain.
+    refused_late: BTreeSet<LogHash>,
 }
 
 impl Log {
-    /// Verifies `entries` from their genesis entry, then checks that `pin` is the genesis root
-    /// or a root the log rotated to ([`Log::check_pin`]).
+    /// Verifies stored `entries` from their genesis or snapshot entry, then checks that `pin`
+    /// is the genesis root or a root the log rotated to ([`Log::check_pin`]). An entry whose
+    /// parent is missing from a log that starts from a snapshot was stored as a late entry.
     pub fn verify_from_root(pin: &Fingerprint, entries: &[Entry]) -> Result<Log, LogError> {
-        let (genesis, rest) = entries.split_first().ok_or(LogError::Empty)?;
-        let mut log = Log::from_genesis(genesis)?;
+        let (first, rest) = entries.split_first().ok_or(LogError::Empty)?;
+        let mut log = Log::from_first(first)?;
         for entry in rest {
-            log.insert(entry.clone())?;
+            log.insert(entry.clone(), true)?;
         }
         log.pin_to(pin)?;
         Ok(log)
@@ -268,18 +324,32 @@ impl Log {
             revokes: BTreeSet::new(),
             certifies: None,
             threshold: None,
+            late: false,
         };
-        Ok(Log {
+        Ok(Log::starting_at(node, cluster_name.clone(), None))
+    }
+
+    fn starting_at(node: Node, cluster_name: String, base: Option<Base>) -> Log {
+        let cluster_id = match &base {
+            Some(base) => base.roots[0].fingerprint(),
+            None => node.root,
+        };
+        let pruned = base.iter().map(|base| base.head).collect();
+        Log {
+            index: BTreeMap::from([(node.hash, 0)]),
             nodes: vec![node],
-            index: BTreeMap::from([(hash, 0)]),
             live: vec![true],
             tainted: Bits::default(),
             counting: BTreeSet::new(),
             tips: vec![0],
             head: 0,
-            cluster_name: cluster_name.clone(),
+            cluster_name,
+            cluster_id,
             pin: None,
-        })
+            base,
+            pruned,
+            refused_late: BTreeSet::new(),
+        }
     }
 
     pub fn head(&self) -> LogHash {
@@ -321,17 +391,37 @@ impl Log {
     }
 
     /// Extend-only: an entry is stored only when its parents are known entries. A live child
-    /// of the head moves the head; any other live entry is a fork branch.
+    /// of the head moves the head; any other live entry is a fork branch. A log that starts
+    /// from a snapshot also takes late entries (`late.rs`) and a newer snapshot whose head it
+    /// lacks. Once a live snapshot is on the head's branch and nothing forks around it, the
+    /// log restarts from it (`snapshot.rs`).
     pub fn accept(&mut self, entry: Entry) -> Result<Accepted, LogError> {
-        let Some((index, extends_head)) = self.insert(entry)? else {
-            return Ok(Accepted::AlreadyKnown);
+        if let EntryBody::Snapshot { head, .. } = &entry.body
+            && !self.index.contains_key(head)
+        {
+            return self.adopt_snapshot(entry);
+        }
+        let (index, extends_head) = match self.insert(entry, false)? {
+            Inserted::Stored(index, extends_head) => (index, extends_head),
+            Inserted::Known => return Ok(Accepted::AlreadyKnown),
+            Inserted::Refused => return Ok(Accepted::Refused),
+            Inserted::Unplaced => return Ok(Accepted::Unplaced),
         };
         self.evaluate();
-        Ok(match (self.live[index], extends_head) {
+        let accepted = match (self.live[index], extends_head) {
             (false, _) => Accepted::Inert,
             (true, true) => Accepted::Extended,
             (true, false) => Accepted::Forked,
-        })
+        };
+        let node = &self.nodes[index];
+        if accepted != Accepted::Inert
+            && matches!(node.entry.body, EntryBody::Merge { .. })
+            && node.parents.len() == 1
+        {
+            self.refused_late.clear();
+        }
+        self.rebase_if_settled()?;
+        Ok(accepted)
     }
 
     /// Signs `body` on top of the head and accepts it. While the log is forked only
@@ -351,7 +441,8 @@ impl Log {
         Ok(Entry::with_approvals(self.head(), approvals, body))
     }
 
-    /// While the log is forked only revocations and merges may be created (decision 28).
+    /// While the log is forked, or a late entry was refused, only revocations and merges may
+    /// be created (decision 28).
     fn check_unfrozen(&self, body: &EntryBody) -> Result<(), LogError> {
         let allowed_in_fork = matches!(
             body,
@@ -359,6 +450,9 @@ impl Log {
         );
         if !allowed_in_fork && self.fork().is_some() {
             return Err(LogError::Forked);
+        }
+        if !allowed_in_fork && self.history_conflict() {
+            return Err(LogError::PrunedHistoryConflict);
         }
         Ok(())
     }
@@ -401,103 +495,5 @@ impl Log {
             other_heads: hashes(&others),
             common_ancestors: hashes(&self.newest_common_ancestors(&self.tips)),
         })
-    }
-
-    /// Stores a statically valid entry that meets its threshold; returns its index and
-    /// whether it extends the head.
-    fn insert(&mut self, entry: Entry) -> Result<Option<(usize, bool)>, LogError> {
-        let Some((node, extends_head)) = self.prepare(entry)? else {
-            return Ok(None);
-        };
-        let approvals = node_approvals(&node);
-        if !approvals.complete() {
-            return Err(LogError::NeedsApprovals {
-                kind: node.entry.body.kind(),
-                signed: approvals.signed,
-                required: approvals.required,
-            });
-        }
-        let index = self.nodes.len();
-        self.index.insert(node.hash, index);
-        self.nodes.push(node);
-        if extends_head {
-            self.head = index;
-        }
-        Ok(Some((index, extends_head)))
-    }
-
-    /// Checks `entry` against its own branch, apart from its threshold, and builds its node;
-    /// `None` for an entry already stored.
-    fn prepare(&self, entry: Entry) -> Result<Option<(Node, bool)>, LogError> {
-        check_version(entry.version)?;
-        let hash = entry.hash()?;
-        if self.index.contains_key(&hash) {
-            return Ok(None);
-        }
-        let mut parent_hashes = vec![entry.parent];
-        if let EntryBody::Merge { other_parent, .. } = &entry.body {
-            parent_hashes.push(*other_parent);
-        }
-        let parents = parent_hashes
-            .iter()
-            .map(|p| {
-                self.index
-                    .get(p)
-                    .copied()
-                    .ok_or(LogError::UnknownParent(*p))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if self.nodes.len() >= MAX_ENTRIES {
-            return Err(LogError::TooManyEntries);
-        }
-        let extends_head = parents.contains(&self.head);
-        let side_entries = self.nodes.len() - self.nodes[self.head].ancestors.count();
-        if !extends_head && side_entries >= MAX_SIDE_ENTRIES {
-            return Err(LogError::TooManySideEntries);
-        }
-        let (state, revokes, threshold) = self.next_state(&entry, hash, &parents)?;
-        let (root, rotates_from) = match &entry.body {
-            EntryBody::RootRotate { .. } => {
-                let old = self.nodes[parents[0]].state.root.fingerprint();
-                (old, Some(old))
-            }
-            _ => (state.root.fingerprint(), None),
-        };
-        let resolves_toward = match &entry.body {
-            EntryBody::Merge { .. } => match self.merge_side(&entry, parents[0], parents[1])? {
-                (side, true) => Some(side),
-                (_, false) => None,
-            },
-            _ => None,
-        };
-        let new_root = state.root.fingerprint();
-        let mut ancestors = Bits::default();
-        for &parent in &parents {
-            ancestors.union_with(&self.nodes[parent].ancestors);
-        }
-        ancestors.insert(self.nodes.len());
-        let signer_list = entry.signatures.entries().iter().map(|(fp, _)| *fp);
-        let certifies = match &entry.body {
-            EntryBody::AdminCert { device, .. } => Some(*device),
-            _ => None,
-        };
-        let node = Node {
-            hash,
-            root,
-            root_signed: signer_list.clone().any(|fp| fp == root),
-            signers: signer_list
-                .filter(|fp| *fp != root && *fp != new_root)
-                .collect(),
-            rotates_from,
-            resolves_toward,
-            entry,
-            parents,
-            ancestors,
-            state,
-            revokes,
-            certifies,
-            threshold,
-        };
-        Ok(Some((node, extends_head)))
     }
 }

@@ -32,7 +32,7 @@ const ROTATION_VERSION: u32 = 2;
 impl Log {
     /// The genesis root's fingerprint: the cluster ID, which never changes.
     pub fn cluster_id(&self) -> Fingerprint {
-        self.nodes[0].root
+        self.cluster_id
     }
 
     /// The root on this device's head branch.
@@ -40,14 +40,15 @@ impl Log {
         self.nodes[self.head].state.root.fingerprint()
     }
 
-    /// Accepts `pin` when it is the genesis root or the new root of a live rotation.
+    /// Accepts `pin` when it is the genesis root, a root the snapshot this log starts from
+    /// rotated to, or the new root of a live rotation.
     pub fn check_pin(&self, pin: &Fingerprint) -> Result<(), LogError> {
         let reached = self.nodes.iter().enumerate().any(|(index, node)| {
             self.live[index]
                 && matches!(&node.entry.body, EntryBody::RootRotate { new_root }
                     if new_root.fingerprint() == *pin)
         });
-        if *pin == self.cluster_id() || reached {
+        if *pin == self.cluster_id() || reached || self.base_roots().any(|root| root == *pin) {
             Ok(())
         } else {
             Err(LogError::WrongRoot {
@@ -149,7 +150,7 @@ impl Log {
         while let Some(rotation) = next {
             let node = &self.nodes[rotation];
             trusted.insert(node.root, rotation);
-            next = self.nodes[node.parents[0]].state.rotation;
+            next = self.previous_rotation(rotation);
         }
         trusted
     }
@@ -192,13 +193,43 @@ impl Log {
 
     /// The genesis root and every root rotated to on the way to entry `at`.
     fn roots_on_branch(&self, at: usize) -> impl Iterator<Item = Fingerprint> + '_ {
-        self.nodes[at]
-            .ancestors
-            .iter()
-            .filter_map(|index| match &self.nodes[index].entry.body {
+        let stored = self.nodes[at].ancestors.iter().filter_map(|index| {
+            match &self.nodes[index].entry.body {
                 EntryBody::Genesis { root, .. } => Some(root.fingerprint()),
                 EntryBody::RootRotate { new_root } => Some(new_root.fingerprint()),
                 _ => None,
-            })
+            }
+        });
+        self.base_roots().chain(stored)
+    }
+
+    /// The stored rotations on entry `at`'s branch that lead to its root, oldest first.
+    pub(super) fn rotation_chain(&self, at: usize) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut next = self.nodes[at].state.rotation;
+        while let Some(rotation) = next {
+            chain.push(rotation);
+            next = self.previous_rotation(rotation);
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn previous_rotation(&self, rotation: usize) -> Option<usize> {
+        let parent = *self.nodes[rotation].parents.first()?;
+        self.nodes[parent].state.rotation
+    }
+
+    /// The roots, oldest first, from the genesis root to entry `at`'s root.
+    pub(super) fn root_chain(&self, at: usize) -> Vec<Fingerprint> {
+        let pruned: Vec<Fingerprint> = match self.base {
+            None => vec![self.cluster_id],
+            Some(_) => self.base_roots().collect(),
+        };
+        let stored = self.rotation_chain(at).into_iter();
+        pruned
+            .into_iter()
+            .chain(stored.map(|index| self.nodes[index].state.root.fingerprint()))
+            .collect()
     }
 }

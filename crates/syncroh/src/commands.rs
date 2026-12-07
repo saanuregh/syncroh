@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use syncroh_node::api::{
-    Command, DeviceKey, FolderRow, PathSample, ReloadSummary, Reply, TrashRow, fingerprint_text,
+    Command, DeviceKey, FolderRow, PathSample, ReloadSummary, Reply, SNAPSHOT_SUGGESTED_ENTRIES,
+    TrashRow, fingerprint_text,
 };
 use syncroh_node::config::{self, Config};
 use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
@@ -47,10 +48,26 @@ pub fn status(paths: &Paths, verbose: bool) -> Result<()> {
         }
     }
     if status.cluster_changes_conflict {
-        out!("warning: cluster changes conflict; an admin must apply a merged spec");
+        out!(
+            "warning: cluster changes conflict; resolve with `syncroh cluster export` + \
+             `cluster apply`"
+        );
     }
     if status.competing_root_rotations {
         out!("warning: competing root rotations; cluster changes are frozen");
+    }
+    if status.pruned_history_conflict {
+        out!(
+            "warning: an entry arrived for history this device pruned; cluster changes are \
+             frozen; resolve with `syncroh cluster export` + `cluster apply`"
+        );
+    }
+    if status.log_entries > SNAPSHOT_SUGGESTED_ENTRIES {
+        out!(
+            "the membership log holds {} entries; `syncroh cluster snapshot` (needs the \
+             recovery words) prunes them",
+            status.log_entries
+        );
     }
     if let Some(root) = &status.root_rotated_to {
         let nixos = if config::is_managed(&paths.config).unwrap_or(false) {

@@ -20,6 +20,12 @@ pub(super) async fn apply_or_propose(node: &Node, spec: ClusterSpec) -> Answer {
     answer(node, outcome).await
 }
 
+/// `cluster apply`: as [`apply_or_propose`], but a merge while cluster changes are frozen.
+pub(super) async fn apply_or_merge(node: &Node, spec: ClusterSpec) -> Answer {
+    let outcome = node.apply_or_merge(spec).await.map_err(failed)?;
+    answer(node, outcome).await
+}
+
 pub(super) async fn list(node: &Node) -> Answer {
     let proposals = node.proposals().await.map_err(failed)?;
     let names = log(node).await?.head_spec();

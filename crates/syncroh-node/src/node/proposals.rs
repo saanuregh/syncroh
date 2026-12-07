@@ -5,11 +5,11 @@
 //! Cluster changes that need more approvals than this admin's (plan M2 decisions 10-12):
 //! `cluster apply` proposes them, `cluster approve` co-signs them (`crate::proposals`).
 
-use syncroh_core::log::{Approvals, Entry, EntryBody, Log, LogError, LogHash, THRESHOLD_VERSION};
+use syncroh_core::log::{Approvals, Entry, EntryBody, LogError, LogHash, THRESHOLD_VERSION};
 use syncroh_core::spec::ClusterSpec;
 
 use super::control::Control;
-use super::rotation::gate_below;
+use super::rotation::{gate_below, stored_log};
 use super::{Node, NodeError};
 use crate::proposals::Proposal;
 use crate::transport::{Submitted, blocking};
@@ -27,8 +27,21 @@ impl Node {
     /// `cluster apply`: appends `spec` when this device's signature meets its threshold, as
     /// [`Node::apply_spec`]; otherwise proposes it to the other admins.
     pub async fn apply_or_propose(&self, spec: ClusterSpec) -> Result<ApplyOutcome, NodeError> {
-        match self.apply_spec(spec.clone()).await {
-            Err(NodeError::Log(LogError::NeedsApprovals { .. })) => self.propose(spec).await,
+        self.change(spec, false).await
+    }
+
+    /// `cluster apply`: as [`Node::apply_or_propose`], except that while cluster changes are
+    /// frozen (a fork, or a refused late entry) the change is a merge with
+    /// [`syncroh_core::log::Log::merge_target`] on this device's head, held to the same rules.
+    pub async fn apply_or_merge(&self, spec: ClusterSpec) -> Result<ApplyOutcome, NodeError> {
+        self.change(spec, true).await
+    }
+
+    async fn change(&self, spec: ClusterSpec, merge: bool) -> Result<ApplyOutcome, NodeError> {
+        match self.append_spec(spec.clone(), merge).await {
+            Err(NodeError::Log(LogError::NeedsApprovals { .. })) => {
+                self.propose_change(spec, merge).await
+            }
             other => other.map(ApplyOutcome::Applied),
         }
     }
@@ -36,15 +49,29 @@ impl Node {
     /// Signs `spec` on the head as a proposal. The proposed entry is version 2, so it passes
     /// the version gate first.
     pub async fn propose(&self, spec: ClusterSpec) -> Result<ApplyOutcome, NodeError> {
+        self.propose_change(spec, false).await
+    }
+
+    async fn propose_change(
+        &self,
+        spec: ClusterSpec,
+        merge: bool,
+    ) -> Result<ApplyOutcome, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
         let gate = self.version_gate(spec.min_version.max(THRESHOLD_VERSION));
+        let refused = self.transport.refused_late();
         let entry = {
             let _applying = self.applying.lock().await;
             let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
             blocking(move || -> Result<Entry, NodeError> {
-                let log = Log::verify_from_root(&root, &store.log_entries()?)?;
+                let log = stored_log(&store, &root, refused)?;
                 gate_below(&log, spec.min_version.max(THRESHOLD_VERSION), gate)?;
-                let mut entry = log.next_entry(EntryBody::SpecUpdate { spec })?;
+                let body = if merge {
+                    log.spec_change(spec)
+                } else {
+                    EntryBody::SpecUpdate { spec }
+                };
+                let mut entry = log.next_entry(body)?;
                 entry.sign(&key)?;
                 Ok(entry)
             })

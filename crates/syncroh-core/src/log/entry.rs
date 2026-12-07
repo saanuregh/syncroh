@@ -106,10 +106,10 @@ pub enum EntryBodyOf<S> {
         other_parent: LogHash,
         spec: S,
     },
+    /// Signed by the root of `head`'s branch; its parent is `head`.
     Snapshot {
         head: LogHash,
-        /// Encoded entries, kept as bytes so decoding never recurses into nested snapshots.
-        retained: Vec<Vec<u8>>,
+        state: Box<SnapshotState>,
     },
     /// Signed by the branch's current root and by `new_root`.
     RootRotate {
@@ -125,6 +125,25 @@ pub enum EntryBodyOf<S> {
 }
 
 pub type EntryBody = EntryBodyOf<ClusterSpec>;
+
+/// What a device needs to verify and continue the log from a snapshot's head without the
+/// entries before it. Entries are kept encoded, so decoding one never recurses into a nested
+/// snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotState {
+    /// The genesis entry.
+    pub genesis: Vec<u8>,
+    /// Every root rotation on the head's branch, oldest first: the chain from the genesis
+    /// root to `root`.
+    pub rotations: Vec<Vec<u8>>,
+    /// The root-signed certificate of every admin key live at the head, by device.
+    pub admin_certs: Vec<Vec<u8>>,
+    /// The head's spec.
+    pub spec: ClusterSpec,
+    /// The head's root, which signs the snapshot.
+    #[serde(with = "wire::public_key")]
+    pub root: PublicKey,
+}
 
 impl<S> EntryBodyOf<S> {
     pub fn kind(&self) -> &'static str {
@@ -154,7 +173,7 @@ impl<S> EntryBodyOf<S> {
                 other_parent,
                 spec: convert(spec),
             },
-            EntryBodyOf::Snapshot { head, retained } => EntryBodyOf::Snapshot { head, retained },
+            EntryBodyOf::Snapshot { head, state } => EntryBodyOf::Snapshot { head, state },
             EntryBodyOf::RootRotate { new_root } => EntryBodyOf::RootRotate { new_root },
             EntryBodyOf::TombstoneAck {
                 device,
@@ -170,11 +189,11 @@ impl<S> EntryBodyOf<S> {
 }
 
 impl EntryBody {
-    /// The lowest entry version that can carry this body: 2 for a root rotation or a spec
-    /// whose `min_version` is above 1, otherwise 1.
+    /// The lowest entry version that can carry this body: 2 for a root rotation, a snapshot
+    /// or a spec whose `min_version` is above 1, otherwise 1.
     pub fn needed_version(&self) -> u32 {
         match self {
-            EntryBody::RootRotate { .. } => 2,
+            EntryBody::RootRotate { .. } | EntryBody::Snapshot { .. } => 2,
             EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. }
                 if spec.min_version > FIRST_VERSION =>
             {

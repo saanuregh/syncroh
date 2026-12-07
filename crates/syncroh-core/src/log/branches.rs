@@ -46,11 +46,16 @@ impl Log {
     }
 
     /// Common ancestors that are not parents of another common ancestor, ordered by hash. The
-    /// common set is closed under ancestry, so anything older is a parent of some member.
+    /// common set is closed under ancestry, so anything older is a parent of some member. A
+    /// late entry (`late.rs`) shares no stored ancestor; the snapshot the log starts from
+    /// stands in for its pruned ones.
     pub(super) fn newest_common_ancestors(&self, tips: &[usize]) -> Vec<usize> {
         let mut common = self.nodes[tips[0]].ancestors.clone();
         for &tip in &tips[1..] {
             common.intersect_with(&self.nodes[tip].ancestors);
+        }
+        if common.count() == 0 {
+            return vec![0];
         }
         let older: BTreeSet<_> = common
             .iter()

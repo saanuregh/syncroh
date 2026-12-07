@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::arrival::Prepared;
 use super::{Entry, EntryBody, Log, LogError, Node};
 use crate::crypto::Fingerprint;
 use crate::spec::{ClusterSpec, FolderEntry};
@@ -178,10 +179,11 @@ impl Log {
             return Err(LogError::NotOnHead(entry.parent));
         }
         self.check_unfrozen(&entry.body)?;
-        let Some((node, _)) = self.prepare(entry.clone())? else {
-            return Err(LogError::AlreadyInLog);
-        };
-        Ok(node_approvals(&node))
+        match self.prepare(entry.clone(), false)? {
+            Prepared::Node(node, _) => Ok(node_approvals(&node)),
+            Prepared::Known => Err(LogError::AlreadyInLog),
+            Prepared::Refused(_) | Prepared::Unplaced => Err(LogError::NotOnHead(entry.parent)),
+        }
     }
 }
 

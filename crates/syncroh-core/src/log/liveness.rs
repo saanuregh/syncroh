@@ -4,9 +4,10 @@
 
 //! Which stored entries take effect, as a function of the set of stored entries only.
 //!
-//! - An entry is live when one of its parents is live (or the root signed it) and none of its
-//!   non-root signers is revoked by a counting revocation that the entry does not precede,
-//!   unless a root-signed certificate after that revocation and before the entry restores the key.
+//! - An entry is live when one of its parents is live (or the root signed it, or it is a late
+//!   entry whose parent was pruned, `late.rs`) and none of its non-root signers is revoked by a
+//!   counting revocation that the entry does not precede, unless a root-signed certificate
+//!   after that revocation and before the entry restores the key.
 //!   An entry held to an approval threshold (`threshold.rs`) needs instead the root's signature
 //!   or at least its required number of eligible signers that are not revoked that way.
 //! - A revocation counts when the root signed it (decision 50: root entries take precedence),
@@ -137,12 +138,14 @@ impl Log {
         }
     }
 
+    /// A late entry's pruned parent counts as live: it was checked against the snapshot.
     fn parents_live(&self, index: usize, live: &[bool]) -> bool {
-        self.nodes[index].parents.iter().any(|&parent| live[parent])
+        let node = &self.nodes[index];
+        node.late || node.parents.iter().any(|&parent| live[parent])
     }
 
     /// Counting revocations of `signer` that disable it at entry `at`.
-    fn revoking<'a>(
+    pub(super) fn revoking<'a>(
         &'a self,
         signer: &'a Fingerprint,
         at: usize,

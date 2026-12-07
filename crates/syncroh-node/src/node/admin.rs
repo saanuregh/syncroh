@@ -85,6 +85,7 @@ impl Node {
     ) -> Result<Vec<Entry>, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
         let gate = self.version_gate(spec.min_version);
+        self.refuse_while_frozen()?;
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
         let appended = blocking(move || -> Result<Vec<Entry>, NodeError> {

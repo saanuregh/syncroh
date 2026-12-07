@@ -68,7 +68,12 @@ fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Refused once the log starts from a snapshot: version 1 cannot read it, and putting the
+/// archived entries back would lose every entry after the snapshot, revocations included.
 fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
+    if super::log::log_starts_from_snapshot(txn)? {
+        return Err(StoreError::LogSnapshotTooNew(1));
+    }
     txn.delete_table(LOG_ARCHIVE)?;
     txn.delete_table(BATCH_ARCHIVE)?;
     txn.delete_table(ACKS)?;

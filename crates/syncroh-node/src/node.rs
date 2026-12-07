@@ -27,6 +27,7 @@ mod proposals;
 mod rotation;
 mod run;
 mod scans;
+mod snapshot;
 mod state_dir;
 mod sync;
 mod upgrade;
@@ -41,7 +42,7 @@ use iroh::endpoint::Endpoint;
 use iroh::{EndpointId, SecretKey};
 use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
-use syncroh_core::log::{Entry, Log, LogError, LogHash, THRESHOLD_VERSION};
+use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash, THRESHOLD_VERSION};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{Event, PauseReason, StatusEvent};
 use syncroh_core::spec::ClusterSpec;
@@ -63,6 +64,7 @@ use control::Control;
 pub use proposals::ApplyOutcome;
 pub use rotation::RotationPlan;
 use run::Engine;
+pub use snapshot::SnapshotPlan;
 pub use state_dir::create_state_dir;
 
 pub const STORE_FILE_NAME: &str = "index.redb";
@@ -491,7 +493,8 @@ impl Node {
     /// The membership log as stored, verified from the pinned root.
     pub async fn log(&self) -> Result<Log, NodeError> {
         let (store, root) = (self.store.clone(), self.root);
-        blocking(move || Ok(Log::verify_from_root(&root, &store.log_entries()?)?)).await
+        let refused = self.transport.refused_late();
+        blocking(move || rotation::stored_log(&store, &root, refused)).await
     }
 
     /// `cluster apply`: signs `spec` with this device's key (an admin's, for the log to accept
@@ -500,19 +503,35 @@ impl Node {
     /// [`crate::spec_rules::check`]. With `approvals` above 1 the entry is version 2
     /// ([`Entry::with_approvals`]) and must meet its approval threshold.
     pub async fn apply_spec(&self, spec: ClusterSpec) -> Result<Entry, NodeError> {
+        self.append_spec(spec, false).await
+    }
+
+    /// [`Node::apply_spec`]; with `merge`, while cluster changes are frozen the entry is a
+    /// merge with [`Log::merge_target`] instead of being refused.
+    pub(crate) async fn append_spec(
+        &self,
+        spec: ClusterSpec,
+        merge: bool,
+    ) -> Result<Entry, NodeError> {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
         let gate = self.version_gate(spec.min_version.max(THRESHOLD_VERSION));
         let _applying = self.applying.lock().await;
         let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
+        let refused = self.transport.refused_late();
         let entry = blocking(move || -> Result<Entry, NodeError> {
-            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
+            let mut log = rotation::stored_log(&store, &root, refused)?;
             let needed = if log.current_spec().approvals > 1 {
                 spec.min_version.max(THRESHOLD_VERSION)
             } else {
                 spec.min_version
             };
             rotation::gate_below(&log, needed, gate)?;
-            let entry = log.apply(spec, &key)?;
+            let body = if merge {
+                log.spec_change(spec)
+            } else {
+                EntryBody::SpecUpdate { spec }
+            };
+            let entry = log.append(body, &key)?;
             store.put_log_entries(std::slice::from_ref(&entry))?;
             Ok(entry)
         })

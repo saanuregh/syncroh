@@ -33,9 +33,9 @@
 //! Both directions then share the rest ([`receive_log`]):
 //!
 //! 4. ask for the peer's whole log and verify it from a genesis whose root is the cluster ID,
-//!    one frame at a time within the usual entry, size and exchange limits; the pinned root
-//!    must be the genesis root or one the log rotated to, and every head the peer announced
-//!    must be in it;
+//!    or from a snapshot that carries such a genesis, one frame at a time within the usual
+//!    entry, size and exchange limits; the pinned root must be the genesis root or one the
+//!    log rotated to, and every head the peer announced must be in it;
 //! 5. require that the log's effective spec lists the peer (the hello key's fingerprint with
 //!    the TLS EndpointId) and this device (its fingerprint with its own EndpointId).
 //!
@@ -187,7 +187,7 @@ async fn receive_log(
     }
 
     let worker = shared.clone();
-    let update = blocking(move || worker.enroll(log, &entries)).await?;
+    let update = blocking(move || worker.enroll(log)).await?;
     shared.log_updated(update, true).await;
     shared.note_peer_heads(peer.party.device, &heads);
     shared.note_peer_protocol(peer.party.device, peer.protocol);
@@ -197,9 +197,9 @@ async fn receive_log(
     go_live(shared, link, recv).await
 }
 
-/// Reads the whole log the dialer sends, verifying each frame from a genesis whose root is the
-/// cluster ID before the next is read, then checks that the pinned root is the genesis root
-/// or one the log rotated to.
+/// Reads the whole log the dialer sends, verifying each frame from a genesis (or a snapshot's
+/// genesis) whose root is the cluster ID before the next is read, then checks that the pinned
+/// root is the genesis root or one the log rotated to.
 async fn read_log(
     recv: &mut RecvStream,
     root: Fingerprint,
@@ -237,7 +237,7 @@ fn verify_frame(
     let mut log = match log {
         Some(log) => log,
         None => {
-            let log = Log::from_genesis(rest.next().ok_or(LogError::Empty)?)?;
+            let log = Log::from_first(rest.next().ok_or(LogError::Empty)?)?;
             if log.cluster_id() != *cluster_id {
                 return Err(LogError::WrongCluster {
                     expected: *cluster_id,

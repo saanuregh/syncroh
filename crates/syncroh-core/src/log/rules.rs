@@ -177,19 +177,7 @@ impl Log {
                 }
                 Ok((next, BTreeSet::from([*device]), threshold_of(&effective)))
             }
-            EntryBody::SpecUpdate { spec } => {
-                let effective = parent.effective();
-                check_signatures(entry, hash, &authorities(parent, &effective))?;
-                check_spec(spec, entry.parent, &parent.certificates)?;
-                check_min_version(spec, parent.spec.min_version)?;
-                let demoted = demoted(parent.admin_fingerprints(), spec);
-                Ok((
-                    with_spec(parent, spec, parent.certificates.clone(), &demoted),
-                    demoted,
-                    threshold_of(&effective),
-                ))
-            }
-            EntryBody::Merge { other_parent, spec } => {
+            EntryBody::Merge { other_parent, spec } if parents.len() == 2 => {
                 let (first, second) = (parents[0], parents[1]);
                 if self.is_ancestor(first, second) || self.is_ancestor(second, first) {
                     return Err(LogError::NotAFork(entry.parent, *other_parent));
@@ -223,14 +211,31 @@ impl Log {
                     threshold_of(&effective),
                 ))
             }
+            // A merge whose other parent this device does not hold (`late.rs`) builds on its
+            // first parent alone, like a spec update.
+            EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => {
+                let effective = parent.effective();
+                check_signatures(entry, hash, &authorities(parent, &effective))?;
+                check_spec(spec, entry.parent, &parent.certificates)?;
+                check_min_version(spec, parent.spec.min_version)?;
+                let demoted = demoted(parent.admin_fingerprints(), spec);
+                Ok((
+                    with_spec(parent, spec, parent.certificates.clone(), &demoted),
+                    demoted,
+                    threshold_of(&effective),
+                ))
+            }
             EntryBody::RootRotate { new_root } => Ok((
                 self.rotated_state(entry, hash, parents[0], new_root)?,
                 BTreeSet::new(),
                 None,
             )),
-            EntryBody::Snapshot { .. } | EntryBody::TombstoneAck { .. } => {
-                Err(LogError::Unsupported(entry.body.kind()))
-            }
+            EntryBody::Snapshot { .. } => Ok((
+                self.snapshot_state(entry, hash, parents[0])?,
+                BTreeSet::new(),
+                None,
+            )),
+            EntryBody::TombstoneAck { .. } => Err(LogError::Unsupported(entry.body.kind())),
         }
     }
 }

@@ -60,6 +60,7 @@ impl Node {
             ));
         }
         let gate = self.version_gate(ROTATION_VERSION);
+        self.refuse_while_frozen()?;
         let _applying = self.applying.lock().await;
         let (store, root) = (self.store.clone(), self.root);
         let entry = blocking(move || -> Result<Entry, NodeError> {
@@ -75,6 +76,16 @@ impl Node {
             let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
         }
         Ok(entry)
+    }
+
+    /// Refuses a cluster change while a late entry for pruned history was refused
+    /// ([`Log::history_conflict`]); the stored log this node checks changes against does not
+    /// hold that state, the transport's does.
+    pub(super) fn refuse_while_frozen(&self) -> Result<(), NodeError> {
+        if self.transport.refused_late().is_some() {
+            return Err(LogError::PrunedHistoryConflict.into());
+        }
+        Ok(())
     }
 
     /// `Ok` when an entry needing protocol `version` may be created as far as the members go:
@@ -119,10 +130,10 @@ pub(super) async fn cluster_id(
     let (store, configured, fallback) = (store.clone(), config.cluster_id, config.cluster_id());
     blocking(move || {
         let entries = store.log_entries()?;
-        let Some(genesis) = entries.first() else {
+        let Some(first) = entries.first() else {
             return Ok(fallback);
         };
-        let log = Log::from_genesis(genesis)?;
+        let log = Log::from_first(first)?;
         match configured {
             Some(configured) if configured != log.cluster_id() => {
                 Err(NodeError::ClusterIdMismatch {
@@ -134,4 +145,18 @@ pub(super) async fn cluster_id(
         }
     })
     .await
+}
+
+/// Blocking. The stored log, verified from `root`, frozen by the late entry the transport's
+/// log refused, if any, as that log is.
+pub(super) fn stored_log(
+    store: &Store,
+    root: &Fingerprint,
+    refused: Option<LogHash>,
+) -> Result<Log, NodeError> {
+    let mut log = Log::verify_from_root(root, &store.log_entries()?)?;
+    if let Some(refused) = refused {
+        log.note_refused(refused);
+    }
+    Ok(log)
 }

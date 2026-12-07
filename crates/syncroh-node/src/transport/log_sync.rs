@@ -11,9 +11,14 @@
 //! Setup finishes only after its answer is written, so every index message follows the log
 //! entries the peer asked for.
 //!
+//! A request names every entry the side holds plus, for a log that starts from a snapshot, the
+//! head that snapshot replaced; the answer leaves out the named entries and their ancestors.
+//! So a peer that holds a snapshot's head is never sent what the snapshot pruned, and a peer
+//! behind a snapshot receives the snapshot and the entries after it.
+//!
 //! Received entries are decoded, verified through the log and stored one frame at a time, so
 //! at most one frame of unverified entries is held. An exchange may bring at most
-//! [`MAX_ENTRIES`] entries, each at most [`MAX_LOG_ENTRY_BYTES`] and together at most
+//! [`MAX_LOG_ENTRIES`] entries, each at most [`MAX_LOG_ENTRY_BYTES`] and together at most
 //! [`MAX_LOG_EXCHANGE_BYTES`].
 
 use std::collections::BTreeSet;
@@ -21,15 +26,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use iroh::endpoint::RecvStream;
-use syncroh_core::log::{Entry, LogHash, MAX_ENTRIES, MAX_SIDE_ENTRIES};
+use syncroh_core::log::{
+    Entry, Log, LogHash, MAX_EXEMPT_ENTRIES, MAX_LOG_ENTRIES, MAX_SIDE_ENTRIES,
+};
 use tokio::task::JoinHandle;
 
 use super::session::{Link, close_with};
 use super::{SessionError, Shared, blocking};
 use crate::protocol::{Message, read_frame};
 
-/// A log has at most one head per side entry, plus this device's.
-pub(crate) const MAX_HEADS: usize = MAX_SIDE_ENTRIES + 1;
+/// A log has at most one head per side entry, revocations included, plus this device's.
+pub(crate) const MAX_HEADS: usize = MAX_SIDE_ENTRIES + MAX_EXEMPT_ENTRIES + 1;
 pub const MAX_LOG_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOG_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
 /// Encoded entry bytes per [`Message::LogEntries`] frame, well under the frame limit.
@@ -92,7 +99,7 @@ pub(super) fn start_answer(
     link: &Arc<Link>,
     have: Vec<LogHash>,
 ) -> Result<JoinHandle<()>, SessionError> {
-    if have.len() > MAX_ENTRIES {
+    if have.len() > MAX_LOG_ENTRIES + 1 {
         return Err(SessionError::Unexpected(
             "log request lists too many entries",
         ));
@@ -117,7 +124,7 @@ async fn answer(shared: &Arc<Shared>, link: &Link, have: Vec<LogHash>) -> Result
     let frames = blocking(move || {
         let log = worker.log.blocking_lock();
         match log.as_ref() {
-            Some(log) => missing_entries(log.entries(), have),
+            Some(log) => missing_entries(log, have),
             None => Ok(Vec::new()),
         }
     })
@@ -128,19 +135,14 @@ async fn answer(shared: &Arc<Shared>, link: &Link, have: Vec<LogHash>) -> Result
     link.answer(Message::LogEnd).await
 }
 
-/// Every entry not in `have`, in arrival order (parents first), grouped into frames.
-fn missing_entries<'a>(
-    entries: impl Iterator<Item = &'a Entry>,
-    have: Vec<LogHash>,
-) -> Result<Vec<Vec<Vec<u8>>>, SessionError> {
+/// Every entry the peer lacks ([`Log::missing_from`]), in arrival order (parents first),
+/// grouped into frames.
+fn missing_entries(log: &Log, have: Vec<LogHash>) -> Result<Vec<Vec<Vec<u8>>>, SessionError> {
     let have: BTreeSet<LogHash> = have.into_iter().collect();
     let mut frames = Vec::new();
     let mut frame: Vec<Vec<u8>> = Vec::new();
     let mut frame_bytes = 0;
-    for entry in entries {
-        if have.contains(&entry.hash()?) {
-            continue;
-        }
+    for entry in log.missing_from(&have) {
         let bytes = entry.to_bytes()?;
         if !frame.is_empty() && frame_bytes + bytes.len() > ENTRIES_FRAME_BUDGET {
             frames.push(std::mem::take(&mut frame));
@@ -160,6 +162,9 @@ fn missing_entries<'a>(
 pub(crate) struct Intake {
     entries: usize,
     bytes: usize,
+    /// Whether the log placed any entry of this answer, stored now or before; it ignores
+    /// late entries it cannot check.
+    placed: bool,
 }
 
 impl Intake {
@@ -173,20 +178,21 @@ impl Intake {
         let entries = self.admit(&raw)?;
         let worker = shared.clone();
         let (update, result) = blocking(move || worker.apply_entries(entries)).await;
+        self.placed |= update.placed;
         shared.log_updated(update, true).await;
         result
     }
 
-    /// Whether this answer brought any entries.
+    /// Whether this answer brought entries the log placed.
     pub(crate) fn brought_entries(&self) -> bool {
-        self.entries > 0
+        self.placed
     }
 
     /// Counts one frame against the exchange limits and decodes it; nothing is verified yet.
     pub(crate) fn admit(&mut self, raw: &[Vec<u8>]) -> Result<Vec<Entry>, SessionError> {
         self.entries += raw.len();
         self.bytes += raw.iter().map(Vec::len).sum::<usize>();
-        if self.entries > MAX_ENTRIES || self.bytes > MAX_LOG_EXCHANGE_BYTES {
+        if self.entries > MAX_LOG_ENTRIES || self.bytes > MAX_LOG_EXCHANGE_BYTES {
             return Err(SessionError::Unexpected(
                 "more log entries than a log holds",
             ));
