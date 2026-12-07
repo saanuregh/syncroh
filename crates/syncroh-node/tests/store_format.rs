@@ -231,9 +231,11 @@ fn migration_up_down_keeps_old_data() {
 }
 
 /// The tables store format 2 adds.
-const FORMAT_2_TABLES: [&str; 5] = [
+const FORMAT_2_TABLES: [&str; 7] = [
+    "ackers",
     "acks",
     "batch_archive",
+    "folder_uncommitted",
     "log_archive",
     "out_of_sync",
     "proposals",
@@ -247,10 +249,11 @@ fn format_2_up_down_keeps_m1_data() {
     let path = db_path(&dir);
     let store = Store::open_with(&path, &[]).unwrap();
     assert_eq!(store.format_version(), 1);
-    // M1 had no send-only folders.
+    // M1 had no send-only folders and kept no uncommitted sequences.
     let state = PlannerState {
         epoch: store.epoch().unwrap(),
         out_of_sync: Vec::new(),
+        uncommitted: Vec::new(),
         ..sample_state()
     };
     store.save_folder_state("photos", &state).unwrap();
@@ -366,7 +369,8 @@ fn vacuum_empties_the_archives() {
 }
 
 /// Rolling back to format 1, which has no send-only folders, keeps a send-only device's
-/// out-of-sync records as pending records, which that build merges.
+/// out-of-sync records as pending records, which that build merges. The uncommitted
+/// sequences go; the roll-back resets every folder anyway.
 #[test]
 fn rolling_back_keeps_out_of_sync_records_as_pending() {
     let dir = tempfile::tempdir().unwrap();
@@ -390,13 +394,15 @@ fn rolling_back_keeps_out_of_sync_records_as_pending() {
     let expected = PlannerState {
         pending,
         out_of_sync: Vec::new(),
+        uncommitted: Vec::new(),
         ..state
     };
     assert_eq!(store.load_folder_state("photos").unwrap(), Some(expected));
 }
 
-/// Pins the stored bytes of the tables version 1 created, and of `out_of_sync` from version 2, so a changed stored type (from
-/// syncroh-core too) fails here unless it comes with a migration and a new format byte. Long
+/// Pins the stored bytes of the tables version 1 created, and of `out_of_sync` and
+/// `folder_uncommitted` from version 2, so a changed stored type (from syncroh-core too) fails
+/// here unless it comes with a migration and a new format byte. Long
 /// rows are pinned by their SHA-384; signatures are fixed bytes, since ML-DSA signing is
 /// randomized.
 #[test]
@@ -478,6 +484,17 @@ fn stored_bytes_are_pinned() {
         .unwrap()
         .value()
         .to_vec();
+    let mut uncommitted_key = fp(&key(2)).as_bytes().to_vec();
+    uncommitted_key.extend_from_slice(&10u64.to_be_bytes());
+    uncommitted_key.extend_from_slice(&3u64.to_be_bytes());
+    let uncommitted_row = txn
+        .open_table(FOLDER_UNCOMMITTED)
+        .unwrap()
+        .get(("photos", uncommitted_key.as_slice()))
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
     let batch_row = txn
         .open_table(BATCHES)
         .unwrap()
@@ -514,6 +531,10 @@ fn stored_bytes_are_pinned() {
     assert_eq!(
         hex(&sha384(&[&out_of_sync_row])),
         "02420b643571aae5819681f3660f674761c9dd9c793f858d4f53f4fb66b158f66cbab0b523472376a9380faf5fa43416"
+    );
+    assert_eq!(
+        hex(&uncommitted_row),
+        "0130f997d440d5797c05334a264e3c34e37bd679bd5645890a608c84e8b87d489b65b101577af91dea41f5a8575a3f6135f80a0300"
     );
     assert_eq!(
         hex(&sha384(&[&batch_row])),

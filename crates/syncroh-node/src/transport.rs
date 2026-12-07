@@ -23,6 +23,7 @@
 //! they queue the message, and a session whose queue is full (the peer stopped reading) is
 //! closed with [`close_code::BACKLOGGED`]. The event loop may therefore call them directly.
 
+mod acks;
 mod discovery;
 mod enroll;
 mod live;
@@ -55,6 +56,7 @@ use crate::protocol::{ALPN, FrameError, HelloError, Role};
 use crate::storage::FolderHandle;
 use crate::store::{BatchOutcome, Store, StoreError};
 
+pub use acks::MAX_OFFERED_ACKS;
 pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint};
 pub use proposals::Submitted;
 pub use session::Session;
@@ -262,6 +264,8 @@ pub enum SessionError {
     Proposal(#[from] ProposalError),
     #[error("there is no open proposal {0}")]
     NoProposal(LogHash),
+    #[error("acknowledgement")]
+    Ack(#[from] syncroh_core::ack::AckError),
 }
 
 impl SessionError {
@@ -369,6 +373,17 @@ impl Transport {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.shared.endpoint
+    }
+
+    /// After the endpoint closed: waits, up to `limit`, until no session task or other handle
+    /// shares this transport's state any more, so its store is released when this handle
+    /// goes. Session tasks end on their own once their connection closed, but may still be
+    /// storing what arrived just before.
+    pub async fn wait_released(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while Arc::strong_count(&self.shared) > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Whether the device holds a membership log.

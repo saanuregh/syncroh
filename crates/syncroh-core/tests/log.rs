@@ -303,3 +303,22 @@ fn unknown_entry_version_rejected() {
         Err(LogError::TrailingBytes)
     ));
 }
+
+/// The log's `TombstoneAck` is retired (M2 decision 3): it is neither created nor accepted.
+#[test]
+fn tombstone_ack_entries_are_refused() {
+    let root = key(1, "root");
+    let mut log = Log::verify_from_root(&fp(&root), &[genesis(&root)]).unwrap();
+    let body = EntryBody::TombstoneAck {
+        device: fp(&root),
+        folder: "photos".to_owned(),
+        seq: 1,
+    };
+    assert!(matches!(
+        log.append(body.clone(), &root),
+        Err(LogError::Unsupported(_))
+    ));
+    let mut entry = Entry::new(log.head(), body);
+    entry.sign(&root).unwrap();
+    assert!(log.accept(entry).is_err());
+}

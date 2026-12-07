@@ -5,7 +5,8 @@
 //! The index store: one redb file per device holding each folder's planner state, the signed
 //! batches this device serves, the membership log, the device epoch, the scanner's hash
 //! cache, the node's device record, the public keys of devices it has met, open M-of-N
-//! proposals, and archives of replaced log entries and batches.
+//! proposals, members' signed acknowledgements, and archives of replaced log entries and
+//! batches.
 //!
 //! The store is synchronous; the node calls it from `spawn_blocking`. Every commit except the
 //! hash cache's is [`Durability::Immediate`], so such a method that returns `Ok` has reached
@@ -18,6 +19,7 @@
 //! also creates any table added since the file was written; that needs no format change,
 //! because an older build never opens a table it does not know.
 
+mod acks;
 mod archive;
 mod batches;
 mod envelope;
@@ -29,6 +31,7 @@ mod migrate;
 mod peer_keys;
 mod proposals;
 
+pub use acks::StoredAck;
 pub use batches::BatchOutcome;
 pub use migrate::{MIGRATIONS, Migration};
 
@@ -38,6 +41,7 @@ use std::path::Path;
 use redb::{Database, Durability, ReadOnlyDatabase, ReadableDatabase, WriteTransaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use syncroh_core::ack::SignedAck;
 use syncroh_core::crypto::{Fingerprint, PublicKey};
 use syncroh_core::index::SignedBatch;
 use syncroh_core::log::{Entry, LogError, LogHash};
@@ -277,12 +281,37 @@ impl Store {
         Ok(folder::epoch(&txn, folder)?.is_some_and(|epoch| epoch != store_epoch))
     }
 
-    /// Removes the folder's state, hash cache and batches in one durable commit.
+    /// Removes the folder's state, hash cache, batches and acknowledgements in one durable
+    /// commit.
     pub fn remove_folder(&self, folder: &str) -> Result<(), StoreError> {
         self.write(Durability::Immediate, |txn| {
             folder::remove(txn, folder, &[known::KNOWN])?;
+            acks::remove_folder(txn, folder)?;
             batches::remove_folder(txn, folder)
         })
+    }
+
+    /// Stores what a signed acknowledgement raises; only for one that passed
+    /// `SignedAck::check`. `now_s` caps its signing time as the acker's last-heard time.
+    /// Returns whether a stored value rose, which is when to pass it on. An acknowledgement
+    /// from an older index epoch of its acker than the stored one is ignored, and a newer
+    /// epoch replaces the older one's rows. Durable when it returns.
+    pub fn put_ack(&self, ack: &SignedAck, now_s: u64) -> Result<bool, StoreError> {
+        self.write(Durability::Immediate, |txn| acks::put(txn, ack, now_s))
+    }
+
+    /// What each acker acknowledged of `folder`, by acker.
+    pub fn folder_acks(&self, folder: &str) -> Result<Vec<StoredAck>, StoreError> {
+        acks::folder(&self.db.begin_read()?, folder)
+    }
+
+    /// Drops every acker's acknowledgements of a folder that `keep(folder, acker)` refuses,
+    /// as for a device the spec removed from the folder; returns how many ackers went.
+    pub fn retain_acks(
+        &self,
+        keep: impl Fn(&str, &Fingerprint) -> bool,
+    ) -> Result<usize, StoreError> {
+        self.write(Durability::Immediate, |txn| acks::retain(txn, keep))
     }
 
     /// Stores a relayed batch to serve later. Only for batches that passed

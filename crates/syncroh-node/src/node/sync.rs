@@ -120,6 +120,7 @@ impl Engine {
             return;
         }
         self.save_dirty().await;
+        self.send_acks(true).await;
         for index in answered.into_iter().rev() {
             let waiter = self.sync_waiters.remove(index);
             let _ = waiter.reply.send(SyncReport {

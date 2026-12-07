@@ -7,12 +7,12 @@
 //! single write transaction together with the version change, so a crash or a failing step
 //! leaves the previous version and data in place.
 
-use redb::{TableDefinition, WriteTransaction};
-use syncroh_core::crypto::FINGERPRINT_LEN;
+use redb::WriteTransaction;
 
+use super::acks::{ACKERS, ACKS};
 use super::archive::{BATCH_ARCHIVE, LOG_ARCHIVE};
 use super::envelope::encode;
-use super::folder::{OUT_OF_SYNC, row_table};
+use super::folder::{OUT_OF_SYNC, UNCOMMITTED, row_table};
 use super::meta::{self, META, META_NAME, STORE_ID_KEY};
 use super::proposals::PROPOSALS;
 use super::{StoreError, StoreId};
@@ -45,29 +45,21 @@ const TO_2: Migration = Migration {
     down: down_to_1,
 };
 
-/// (folder, acker, author, author epoch).
-type AckKey = (
-    &'static str,
-    &'static [u8; FINGERPRINT_LEN],
-    &'static [u8; FINGERPRINT_LEN],
-    u64,
-);
-/// Signed tombstone acknowledgements: [`AckKey`] to the envelope of the highest
-/// acknowledgement stored for that key.
-const ACKS: TableDefinition<AckKey, &[u8]> = TableDefinition::new("acks");
-
 fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
     txn.open_table(LOG_ARCHIVE)?;
     txn.open_table(BATCH_ARCHIVE)?;
     txn.open_table(ACKS)?;
+    txn.open_table(ACKERS)?;
     txn.open_table(PROPOSALS)?;
     txn.open_table(row_table(OUT_OF_SYNC))?;
+    txn.open_table(row_table(UNCOMMITTED))?;
     Ok(())
 }
 
 /// Refused once the log starts from a snapshot: version 1 cannot read it, and putting the
 /// archived entries back would lose every entry after the snapshot, revocations included.
-/// A send-only device's out-of-sync records become pending records.
+/// A send-only device's out-of-sync records become pending records. The roll-back's epoch
+/// bump resets every folder, so the uncommitted sequences go with the acknowledgements.
 fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
     if super::log::log_starts_from_snapshot(txn)? {
         return Err(StoreError::LogSnapshotTooNew(1));
@@ -75,9 +67,11 @@ fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
     txn.delete_table(LOG_ARCHIVE)?;
     txn.delete_table(BATCH_ARCHIVE)?;
     txn.delete_table(ACKS)?;
+    txn.delete_table(ACKERS)?;
     txn.delete_table(PROPOSALS)?;
     super::folder::out_of_sync_to_pending(txn)?;
     txn.delete_table(row_table(OUT_OF_SYNC))?;
+    txn.delete_table(row_table(UNCOMMITTED))?;
     Ok(())
 }
 

@@ -18,7 +18,8 @@ use syncroh_core::index::{
 use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{
-    AuthorProgress, AuthorState, ClonedAuthor, PlannerState, RefusedBatch, WaitingCopy,
+    AuthorProgress, AuthorState, ClonedAuthor, PlannerState, RefusedBatch, UncommittedSequence,
+    WaitingCopy,
 };
 
 /// Table definitions copied from the store, for tests that inspect or damage the file.
@@ -31,6 +32,8 @@ pub const FOLDER_REFUSED: TableDefinition<(&str, &[u8]), &[u8]> =
 pub const FOLDER_COPY_WAITS: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_copy_waits");
 pub const OUT_OF_SYNC: TableDefinition<(&str, &[u8]), &[u8]> = TableDefinition::new("out_of_sync");
+pub const FOLDER_UNCOMMITTED: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("folder_uncommitted");
 pub const FOLDER_KNOWN: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_known");
 pub const BATCHES: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
@@ -140,6 +143,20 @@ pub fn sample_state() -> PlannerState {
             record("held", 8, 6),
             record("held", 9, 7),
             record("y", 10, 8),
+        ],
+        uncommitted: vec![
+            UncommittedSequence {
+                author: fp(&a),
+                epoch: 10,
+                sequence: 3,
+                path: Some(path("x")),
+            },
+            UncommittedSequence {
+                author: fp(&b),
+                epoch: 10,
+                sequence: 3,
+                path: None,
+            },
         ],
     }
 }

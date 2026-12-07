@@ -265,6 +265,17 @@ pub(crate) fn folder_line(folder: &FolderRow) -> String {
 
 /// `status -v`: what the counts on a folder's line stand for, and the first paths of each.
 fn folder_details(folder: &FolderRow) {
+    if !folder.acks.is_empty() {
+        let heard: Vec<String> = folder
+            .acks
+            .iter()
+            .map(|member| match member.heard_s {
+                Some(at) => format!("{} {}", member.name, age(at)),
+                None => format!("{} never", member.name),
+            })
+            .collect();
+        out!("  acks: {}", heard.join(", "));
+    }
     let held = &folder.held_deletes;
     if held.count > 0 {
         out!(

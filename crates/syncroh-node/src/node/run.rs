@@ -8,8 +8,9 @@
 //! result from a blocking or network task), feeds the planners, and drains the planner events
 //! that handling queued. Between messages it checks whether `sync_once` callers can be
 //! answered and whether a stop can finish. Dirty folder states are saved once a second, before
-//! every `SendBatch` (with the batches), and when the loop stops. Every [`PULL_EVERY`] each
-//! folder pulls from every connected member.
+//! every `SendBatch` (with the batches), and when the loop stops; acknowledgements that are due
+//! go out after the once-a-second save (`acks.rs`). Every [`PULL_EVERY`] each folder pulls from
+//! every connected member.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -267,7 +268,10 @@ impl Engine {
                 },
                 Some(event) = events.recv() => self.on_session_event(event).await,
                 Some(message) = internal.recv() => self.on_internal(message).await,
-                _ = save.tick() => self.save_dirty().await,
+                _ = save.tick() => {
+                    self.save_dirty().await;
+                    self.send_acks(false).await;
+                }
                 _ = purge.tick() => self.daily_cleanup(),
                 _ = pull.tick() => self.pull_all(),
             }

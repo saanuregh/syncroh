@@ -78,6 +78,7 @@ impl Planner {
             planner.hold_waiting();
         }
         planner.refused = state.refused_batches;
+        planner.restore_uncommitted(state.uncommitted);
         planner.restore_copy_waits(state.copy_waits);
         if state.cloned_identity {
             planner.phase = Phase::Stopped;
@@ -98,20 +99,7 @@ impl Planner {
     }
 
     pub fn state(&self) -> PlannerState {
-        let mut pending: Vec<FileRecord> = self
-            .waiting
-            .values()
-            .flatten()
-            .chain(self.failed.values().flat_map(|failed| &failed.records))
-            .chain(self.ops.values().filter_map(|op| op.source.as_ref()))
-            .chain(self.blocked.values().map(|step| &step.source))
-            .chain(self.unmerged_records())
-            .chain(self.held.values().filter_map(|held| match held {
-                Held::Remote(step) => Some(&step.source),
-                Held::LocalDelete => None,
-            }))
-            .cloned()
-            .collect();
+        let mut pending: Vec<FileRecord> = self.pending_records().cloned().collect();
         // Records move between waiting, failed and in flight as steps are tried; a canonical
         // order keeps the saved state the same while nothing changed.
         pending.sort_by_cached_key(|record| {
@@ -156,6 +144,7 @@ impl Planner {
             refused_batches: self.refused.clone(),
             copy_waits: self.saved_copy_waits(),
             out_of_sync: self.out_of_sync_records().cloned().collect(),
+            uncommitted: self.saved_uncommitted(),
         }
     }
 }

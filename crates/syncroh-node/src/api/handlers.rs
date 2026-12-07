@@ -10,6 +10,8 @@
 //! from `PrepareSnapshot` and `Snapshot`. A change that needs more admins' approvals than this
 //! device's becomes a proposal (`proposals.rs`).
 
+use std::collections::BTreeMap;
+
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
@@ -18,7 +20,7 @@ use syncroh_core::spec::{ClusterSpec, FolderEntry};
 
 use super::{
     ApiError, ClusterStatusReply, Command, ConflictRow, DeviceHeadRow, DeviceKey, DeviceRow,
-    FolderRow, PAGE_BYTES, PathSample, ReloadSummary, Reply, StatusReply, TrashRow,
+    FolderRow, MemberHeard, PAGE_BYTES, PathSample, ReloadSummary, Reply, StatusReply, TrashRow,
     fingerprint_text,
 };
 use crate::config::FolderConfig;
@@ -210,8 +212,8 @@ async fn status(node: &Node) -> Answer {
     }))
 }
 
-/// One row per running folder, with the other devices the effective spec shares it with and
-/// the conflict copies its index holds.
+/// One row per running folder, with the other devices the effective spec shares it with, when
+/// each last acknowledged it, and the conflict copies its index holds.
 async fn folder_rows_of(
     node: &Node,
     status: &NodeStatus,
@@ -219,24 +221,39 @@ async fn folder_rows_of(
 ) -> Result<Vec<FolderRow>, ApiError> {
     let effective = log.map(Log::current_spec);
     let copies = node.conflict_copies().await.map_err(failed)?;
+    let mut heard = BTreeMap::new();
+    for folder in &status.folders {
+        let acks = node.folder_acks(&folder.id).await.map_err(failed)?;
+        let acks: BTreeMap<_, _> = acks.iter().map(|ack| (ack.acker, ack.heard_s)).collect();
+        heard.insert(folder.id.clone(), acks);
+    }
     Ok(status
         .folders
         .iter()
         .map(|folder| {
-            let shared_with = effective
+            let others: Vec<(String, Option<u64>)> = effective
                 .as_ref()
                 .and_then(|spec| {
                     let members = &spec.folders.get(&folder.id)?.members;
+                    let heard = heard.get(&folder.id);
                     Some(
                         members
                             .iter()
                             .filter(|member| **member != status.device)
-                            .filter_map(|member| spec.devices.get(member))
-                            .map(|device| device.name.clone())
+                            .filter_map(|member| {
+                                let device = spec.devices.get(member)?;
+                                let at = heard.and_then(|heard| heard.get(member)).copied();
+                                Some((device.name.clone(), at))
+                            })
                             .collect(),
                     )
                 })
                 .unwrap_or_default();
+            let shared_with = others.iter().map(|(name, _)| name.clone()).collect();
+            let acks = others
+                .into_iter()
+                .map(|(name, heard_s)| MemberHeard { name, heard_s })
+                .collect();
             FolderRow {
                 id: folder.id.clone(),
                 path: folder.path.clone(),
@@ -250,6 +267,7 @@ async fn folder_rows_of(
                 unsent: path_sample(&folder.unsent),
                 waiting_scan: path_sample(&folder.waiting_scan),
                 out_of_sync: path_sample(&folder.out_of_sync),
+                acks,
             }
         })
         .collect())

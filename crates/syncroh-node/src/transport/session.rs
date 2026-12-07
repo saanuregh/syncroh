@@ -389,6 +389,7 @@ pub(super) async fn go_live(
         heads: shared.trust().heads.clone(),
     });
     shared.offer_proposals(&link).await;
+    shared.offer_acks(&link).await;
     let peer = link.peer;
     shared.emit(SessionEvent::PeerConnected { peer }).await;
     tokio::spawn(super::live::read_loop(shared.clone(), link.clone(), recv));

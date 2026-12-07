@@ -436,6 +436,9 @@ impl Log {
     /// `body` as an unsigned entry on the head, at the version [`Entry::with_approvals`]
     /// picks for the current `approvals`; refused while cluster changes are frozen.
     pub fn next_entry(&self, body: EntryBody) -> Result<Entry, LogError> {
+        if matches!(body, EntryBody::TombstoneAck { .. }) {
+            return Err(LogError::Unsupported(body.kind()));
+        }
         self.check_unfrozen(&body)?;
         let approvals = self.current_spec().approvals;
         Ok(Entry::with_approvals(self.head(), approvals, body))

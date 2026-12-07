@@ -137,6 +137,8 @@ pub(super) struct FolderRuntime {
     /// `not_scanned` before the full scan being handled, so only new paths are reported.
     pub(super) not_scanned_before: BTreeSet<NfcPath>,
     pub(super) reports: VecDeque<StatusEvent>,
+    /// The acknowledgement this run last sent (`acks.rs`).
+    pub(super) ack_sent: Option<super::acks::AckSent>,
 }
 
 impl FolderRuntime {
@@ -174,6 +176,7 @@ impl FolderRuntime {
             not_scanned: BTreeSet::new(),
             not_scanned_before: BTreeSet::new(),
             reports: VecDeque::new(),
+            ack_sent: None,
         }
     }
 

@@ -21,10 +21,11 @@ impl Sim {
         let Some(state) = self.nodes[node].saved.clone() else {
             return self.restart(node);
         };
-        // The index and progress may go back to what the saved state held, and so may a
-        // guard pause taken after it.
+        // The index, progress and acknowledgements may go back to what the saved state held
+        // (a node acknowledges only saved state), and so may a guard pause taken after it.
         self.nodes[node].seen_versions.clear();
         self.nodes[node].seen_progress.clear();
+        self.nodes[node].seen_committed.clear();
         if state.guard.paused_by.is_none() {
             self.nodes[node].guard_hold = false;
         }

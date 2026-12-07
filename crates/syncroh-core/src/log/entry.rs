@@ -116,6 +116,10 @@ pub enum EntryBodyOf<S> {
         #[serde(with = "wire::public_key")]
         new_root: PublicKey,
     },
+    /// Retired and unused: acknowledgements travel as relayed `ack::SignedAck`s instead (M2
+    /// decision 3), since log entries for them would fork the log constantly. Kept so the
+    /// variant order, and the bytes of the variants above, stay as they are; never created,
+    /// and refused on arrival.
     TombstoneAck {
         #[serde(with = "wire::fingerprint")]
         device: Fingerprint,

@@ -15,6 +15,7 @@
 //! interrupted trash moves and removes day-old temp files, which takes as long as that
 //! folder's `.syncroh/trash` and `.syncroh/tmp` need.
 
+mod acks;
 mod admin;
 mod commands;
 mod control;
@@ -68,6 +69,7 @@ pub use snapshot::SnapshotPlan;
 pub use state_dir::create_state_dir;
 
 pub const STORE_FILE_NAME: &str = "index.redb";
+const STOP_RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub type BindFuture = Pin<Box<dyn Future<Output = Result<Endpoint, BindEndpointError>> + Send>>;
 /// Binds an endpoint with the routing key it is given.
@@ -554,7 +556,8 @@ impl Node {
         Ok(entry)
     }
 
-    /// Finishes running steps, saves every folder's state and closes the endpoint.
+    /// Finishes running steps, saves every folder's state, closes the endpoint and waits
+    /// briefly for session tasks to let go of the store.
     pub async fn stop(mut self) -> Result<(), NodeError> {
         let (reply, done) = oneshot::channel();
         if self.control.send(Control::Stop(reply)).is_ok() {
@@ -562,6 +565,7 @@ impl Node {
         }
         let _ = (&mut self.task).await;
         self.transport.endpoint().close().await;
+        self.transport.wait_released(STOP_RELEASE_LIMIT).await;
         Ok(())
     }
 

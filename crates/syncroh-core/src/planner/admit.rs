@@ -86,11 +86,15 @@ impl Planner {
                     RejectReason::Unauthorized { ref path, deleted } => {
                         if let Ok(skip) = self.continuity(&batch) {
                             self.remember_refused(&batch, skip, path, deleted);
+                            self.note_not_merged(&batch, skip);
                             self.advance(&batch);
                         }
                     }
-                    RejectReason::CounterTooFarAhead { .. } if self.continuity(&batch).is_ok() => {
-                        self.advance(&batch);
+                    RejectReason::CounterTooFarAhead { .. } => {
+                        if let Ok(skip) = self.continuity(&batch) {
+                            self.note_not_merged(&batch, skip);
+                            self.advance(&batch);
+                        }
                     }
                     RejectReason::ClonedIdentity { .. } => {
                         self.cloned_authors.insert(batch.author);
@@ -103,6 +107,7 @@ impl Planner {
         };
         self.advance(&batch);
         self.remember_received(&batch);
+        self.note_merged(&batch, skip);
         let records = batch.records.into_iter().skip(skip).collect();
         self.merge_remote(now, records, out);
     }
@@ -222,6 +227,7 @@ impl Planner {
                 .is_none_or(|&at| refused.first_seq < at)
         });
         for ((author, epoch), at) in rewind {
+            self.forget_not_merged(author, epoch, at);
             if let Some(next) = self
                 .progress
                 .get_mut(&author)

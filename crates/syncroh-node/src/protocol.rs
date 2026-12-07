@@ -6,18 +6,20 @@
 //!
 //! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
 //! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
-//! requests, [`MEDIUM_FRAME`] for log and batch requests, and [`MAX_FRAME`] only for log
-//! entries, batches and block data. The reader checks the limit from the length and the
-//! message's first byte (postcard's variant index) before it reads the rest.
+//! requests, [`MEDIUM_FRAME`] for log and batch requests and acknowledgements, and
+//! [`MAX_FRAME`] only for log entries, batches, block data and proposals. The reader checks
+//! the limit from the length and the message's first byte (postcard's variant index) before it
+//! reads the rest.
 //!
 //! A connection carries one control stream, opened by the dialer, for the hello, the membership
-//! log and index batches, and one bidirectional stream per block request, opened by the
+//! log, index batches and acknowledgements, and one bidirectional stream per block request, opened by the
 //! requester. See `transport::session` for the state machine.
 
 mod hello;
 
 use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream, WriteError};
 use serde::{Deserialize, Serialize};
+use syncroh_core::ack::SignedAck;
 use syncroh_core::crypto::{PublicKey, Signature};
 use syncroh_core::index::SignedBatch;
 use syncroh_core::log::LogHash;
@@ -37,7 +39,7 @@ pub const ALPN: &[u8] = b"syncroh/2";
 pub const PROTOCOL_VERSION: u16 = 2;
 /// The largest frame body of any message: log entries, batches and block data.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-/// Log and batch requests, which list hashes or per-author progress.
+/// Log and batch requests and acknowledgements, which list hashes or per-author progress.
 pub const MEDIUM_FRAME: usize = 1024 * 1024;
 /// Every other message, including the hello (about 7.3 KB) and block requests.
 pub const SMALL_FRAME: usize = 32 * 1024;
@@ -96,6 +98,10 @@ pub enum Message {
     /// effective admins: the sender's own new proposal or approval, every open one when a
     /// session starts, or one passed on that brought signatures (`transport::proposals`).
     Proposal(Box<Proposal>),
+    /// A member's signed acknowledgement of a folder (M2 decision 3), sent only to peers that
+    /// may read the folder: the sender's own when its committed progress changed, stored ones
+    /// when a session starts, or one passed on that raised a value the sender stored.
+    Ack(Box<SignedAck>),
 }
 
 /// The size limit of the message whose encoding starts with `tag`. Unknown tags get the
@@ -103,7 +109,7 @@ pub enum Message {
 pub fn frame_limit(tag: u8) -> usize {
     match tag {
         3 | 6 | 9 | 12 | 13 => MAX_FRAME, // LogEntries, Batch, Blocks, PushedBatch, Proposal
-        2 | 5 => MEDIUM_FRAME,            // LogRequest, RequestBatches
+        2 | 5 | 14 => MEDIUM_FRAME,       // LogRequest, RequestBatches, Ack
         _ => SMALL_FRAME,
     }
 }
@@ -272,11 +278,12 @@ mod tests {
             let body = postcard::to_allocvec(&message).unwrap();
             assert_eq!(frame_limit(body[0]), limit, "{message:?}");
         }
-        // Hello is tag 0, Batch tag 6, PushedBatch tag 12 and Proposal tag 13; they need keys
-        // to build, so only their tags are checked.
+        // Hello is tag 0, Batch tag 6, PushedBatch tag 12, Proposal tag 13 and Ack tag 14;
+        // they need keys to build, so only their tags are checked.
         assert_eq!(frame_limit(0), SMALL_FRAME);
         assert_eq!(frame_limit(6), MAX_FRAME);
         assert_eq!(frame_limit(12), MAX_FRAME);
         assert_eq!(frame_limit(13), MAX_FRAME);
+        assert_eq!(frame_limit(14), MEDIUM_FRAME);
     }
 }

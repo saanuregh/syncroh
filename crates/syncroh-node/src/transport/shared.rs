@@ -403,10 +403,14 @@ impl Shared {
     }
 
     /// After a log change: tells the caller about a changed spec (unless it made the change),
-    /// closes sessions with devices the spec no longer lists and pushes new heads to the rest.
+    /// closes sessions with devices the spec no longer lists and pushes new heads to the rest,
+    /// and drops the acknowledgements of devices no longer members.
     pub(crate) async fn log_updated(&self, update: LogUpdate, from_peer: bool) {
         if !update.spec_changed && !update.heads_changed {
             return;
+        }
+        if update.spec_changed {
+            self.prune_acks().await;
         }
         let trust = self.trust();
         for link in self.links() {

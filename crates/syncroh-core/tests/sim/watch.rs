@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Invariants checked while the simulation runs, after every event: vectors and progress
-//! never regress, and a paused delete guard lets no delete out.
+//! Invariants checked while the simulation runs, after every event: vectors, progress and
+//! acknowledgements never regress, acknowledgements never pass progress, and a paused delete
+//! guard lets no delete out.
 
 use std::collections::BTreeMap;
 
@@ -63,6 +64,7 @@ impl Sim {
                 }
             }
         }
+        broken.extend(self.check_acknowledged(node, &seen_now));
         let progress = &mut self.nodes[node].seen_progress;
         for (author, epochs) in seen_now {
             for now in epochs {
@@ -80,6 +82,38 @@ impl Sim {
             }
         }
         self.violations.extend(broken);
+    }
+
+    /// What the node acknowledges (M2 decision 3) never passes what it received (`seen`, from
+    /// its batch request), and never goes back within the node's epoch.
+    fn check_acknowledged(
+        &mut self,
+        node: usize,
+        seen: &BTreeMap<Fingerprint, Vec<AuthorProgress>>,
+    ) -> Vec<String> {
+        let entry = &mut self.nodes[node];
+        let (name, own_epoch) = (entry.name, entry.planner.epoch());
+        let mut broken = Vec::new();
+        for (author, epoch, next) in entry.planner.committed_progress() {
+            let received = seen
+                .get(&author)
+                .and_then(|epochs| epochs.iter().find(|p| p.epoch == epoch))
+                .map_or(1, |p| p.next_seq);
+            if next > received {
+                broken.push(format!(
+                    "{name}: acknowledged {next} in epoch {epoch} but received up to {received}"
+                ));
+            }
+            let before = entry
+                .seen_committed
+                .insert((own_epoch, author, epoch), next);
+            if before.is_some_and(|before| next < before) {
+                broken.push(format!(
+                    "{name}: acknowledgement in epoch {epoch} went from {before:?} to {next}"
+                ));
+            }
+        }
+        broken
     }
 
     /// While the guard holds a node's deletes, the node neither trashes an entry nor sends a

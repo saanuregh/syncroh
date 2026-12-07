@@ -4,6 +4,7 @@
 
 //! Sans-IO core of syncroh: no async runtime, network, or filesystem access.
 
+pub mod ack;
 pub mod conflict;
 pub mod crypto;
 pub mod guard;

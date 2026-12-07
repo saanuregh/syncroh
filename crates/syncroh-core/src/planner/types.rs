@@ -288,8 +288,10 @@ pub struct AuthorProgress {
 
 /// Ask peers for every author's batches from `seen` on, per epoch; every batch of an epoch or
 /// author not listed is wanted from sequence 1, so a device that first hears an author's newer
-/// epoch still gets the older ones. Also this device's acknowledgement of what it holds
-/// (decision 62).
+/// epoch still gets the older ones. It lists what this device received, not what it
+/// committed; acknowledgements are `ack::SignedAck`s of [`Planner::committed_progress`].
+///
+/// [`Planner::committed_progress`]: super::Planner::committed_progress
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchRequest {
     pub folder: String,
@@ -465,6 +467,22 @@ pub struct PlannerState {
     /// On a send-only device, the incoming records it did not apply, the newest per path,
     /// sorted by path (M2 decision 19).
     pub out_of_sync: Vec<FileRecord>,
+    /// Received sequences not yet committed to the index, which acknowledgements stop below
+    /// ([`super::Planner::committed_progress`]), sorted by author, epoch and sequence.
+    pub uncommitted: Vec<UncommittedSequence>,
+}
+
+/// A sequence of `author` in `epoch` that this device received but has not committed to its
+/// index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncommittedSequence {
+    #[serde(with = "crate::wire::fingerprint")]
+    pub author: Fingerprint,
+    pub epoch: u64,
+    pub sequence: u64,
+    /// The record's path, uncommitted while some record there is; `None` for a batch refused
+    /// or not merged from this sequence on.
+    pub path: Option<NfcPath>,
 }
 
 /// A remote loser's conflict copy this device still has to fetch before it publishes the

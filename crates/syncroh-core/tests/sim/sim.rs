@@ -91,6 +91,9 @@ pub struct Node {
     pub seen_versions: BTreeMap<NfcPath, VersionVector>,
     /// The highest next sequence seen per author and epoch, to check progress never regresses.
     pub seen_progress: BTreeMap<(Fingerprint, u64), u64>,
+    /// The highest acknowledged next sequence per own epoch, author and epoch, to check
+    /// acknowledgements never regress within an epoch.
+    pub seen_committed: BTreeMap<(u64, Fingerprint, u64), u64>,
     /// The state the driver stored before executing the node's last `SendBatch`, as the
     /// planner's contract requires; a crash may lose everything after it.
     pub saved: Option<PlannerState>,
@@ -219,6 +222,7 @@ impl Sim {
                 parked_fetches: Vec::new(),
                 seen_versions: BTreeMap::new(),
                 seen_progress: BTreeMap::new(),
+                seen_committed: BTreeMap::new(),
                 saved: None,
                 spec_version: 0,
                 guard_hold: false,

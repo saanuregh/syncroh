@@ -47,7 +47,7 @@ pub use client::{ClientError, call};
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 10;
+pub const API_VERSION: u32 = 11;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -341,6 +341,16 @@ pub struct FolderRow {
     pub waiting_scan: PathSample,
     /// On a send-only device, paths whose incoming changes it did not apply.
     pub out_of_sync: PathSample,
+    /// The devices in `shared_with`, each with when its latest acknowledgement of the folder
+    /// was signed (Unix seconds), if one arrived.
+    pub acks: Vec<MemberHeard>,
+}
+
+/// A member of a folder and when it was last heard acknowledging it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemberHeard {
+    pub name: String,
+    pub heard_s: Option<u64>,
 }
 
 /// A count of paths and the first few of them.

@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Step 5 of a session (see `session.rs`): reading the control stream once the session is
-//! live (log heads and entries, batch requests and batches, proposals), answering batch
-//! requests from the store, and serving block requests on their own streams.
+//! live (log heads and entries, batch requests and batches, proposals, acknowledgements),
+//! answering batch requests from the store, and serving block requests on their own streams.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -139,6 +139,7 @@ async fn handle(
             Ok(())
         }
         Message::Proposal(proposal) => shared.receive_proposal(link.peer, *proposal).await,
+        Message::Ack(ack) => shared.receive_ack(link.peer, *ack).await,
         Message::Hello(_) | Message::GetBlocks { .. } => Err(SessionError::Unexpected(
             "hello or block request on the control stream after setup",
         )),

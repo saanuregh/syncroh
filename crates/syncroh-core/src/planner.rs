@@ -25,6 +25,7 @@
 
 mod admit;
 mod apply;
+mod committed;
 mod copies;
 mod fetch;
 mod local;
@@ -157,6 +158,9 @@ pub struct Planner {
     out_of_sync: BTreeMap<NfcPath, Vec<FileRecord>>,
     /// [`Event::Override`] arrived before the first full scan.
     override_requested: bool,
+    /// Per author and epoch, received sequences not yet committed to the index: the path
+    /// of a merged record, or `None` from a batch not merged; see [`committed`].
+    uncommitted: BTreeMap<(Fingerprint, u64), BTreeMap<u64, Option<NfcPath>>>,
 }
 
 /// How many of its own signed records a planner keeps to recognise a clone.
@@ -206,6 +210,7 @@ impl Planner {
             send_only: false,
             out_of_sync: BTreeMap::new(),
             override_requested: false,
+            uncommitted: BTreeMap::new(),
         };
         let mut reports = Vec::new();
         planner.load_spec(spec, &mut reports);
@@ -265,6 +270,7 @@ impl Planner {
             self.retry_waiting(now, &mut out);
             self.publish_resolutions(now, &mut out);
         }
+        self.prune_committed();
         out
     }
 
@@ -448,6 +454,7 @@ impl Planner {
         self.refused.clear();
         self.gap_requests.clear();
         self.out_of_sync.clear();
+        self.uncommitted.clear();
         self.phase = Phase::Pulling;
         out.push(Command::RequestBatches(self.batch_request()));
     }
