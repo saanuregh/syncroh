@@ -120,6 +120,9 @@ pub enum Event {
     },
     /// The user confirmed held deletes (`syncroh folder resume`).
     GuardConfirmed,
+    /// The user rejected held deletes (`syncroh folder reject`): files deleted here come back
+    /// from peers, and files deleted elsewhere are kept and published again.
+    GuardRejected,
     SpecChanged(EffectiveSpec),
     /// The folder's ignore patterns changed (decision 52).
     IgnoreChanged(IgnoreMatcher),

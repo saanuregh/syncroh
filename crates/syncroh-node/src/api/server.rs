@@ -45,6 +45,15 @@ pub enum ServeError {
          (systemd: RuntimeDirectoryMode=0700) or choose another --socket"
     )]
     OpenSocketDir { path: PathBuf, mode: u32 },
+    #[error(
+        "the socket path {path} is too long for a Unix socket (at most 107 bytes); choose a \
+         shorter --socket"
+    )]
+    SocketPathTooLong {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ServeError + '_ {
@@ -110,7 +119,16 @@ impl ApiListener {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(path)(error)),
         }
-        let listener = UnixListener::bind(path).map_err(io_error(path))?;
+        let listener = UnixListener::bind(path).map_err(|source| {
+            if source.kind() == io::ErrorKind::InvalidInput {
+                ServeError::SocketPathTooLong {
+                    path: path.to_owned(),
+                    source,
+                }
+            } else {
+                io_error(path)(source)
+            }
+        })?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io_error(path))?;
         let meta = fs::symlink_metadata(path).map_err(io_error(path))?;
         Ok(ApiListener {

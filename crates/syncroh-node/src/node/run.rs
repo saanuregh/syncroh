@@ -365,6 +365,10 @@ impl Engine {
         let runtime = self.folders.get_mut(folder)?;
         let planner = runtime.planner.as_mut()?;
         let commands = planner.handle(now(), event);
+        // The planner lifts a guard pause by itself once nothing is held any more.
+        if planner.delete_guard_paused().is_none() {
+            runtime.clear_guard_pause();
+        }
         runtime.dirty = true;
         Some(commands)
     }

@@ -39,7 +39,7 @@ use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
 use syncroh_core::log::{Entry, Log, LogError, LogHash};
 use syncroh_core::paths::NfcPath;
-use syncroh_core::planner::{PauseReason, StatusEvent};
+use syncroh_core::planner::{Event, PauseReason, StatusEvent};
 use syncroh_core::spec::ClusterSpec;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -435,7 +435,15 @@ impl Node {
     /// Confirms the deletes a folder's delete guard holds (`syncroh folder resume`).
     pub async fn resume_folder(&self, folder: &str) -> Result<(), NodeError> {
         let folder = folder.to_owned();
-        self.call(|reply| Control::Resume(folder, reply)).await?
+        self.call(|reply| Control::GuardDecision(folder, Event::GuardConfirmed, reply))
+            .await?
+    }
+
+    /// Undoes the deletes a folder's delete guard holds (`syncroh folder reject`).
+    pub async fn reject_folder(&self, folder: &str) -> Result<(), NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::GuardDecision(folder, Event::GuardRejected, reply))
+            .await?
     }
 
     pub async fn list_trash(&self, folder: &str) -> Result<Vec<TrashEntry>, NodeError> {

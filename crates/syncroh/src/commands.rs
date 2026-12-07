@@ -107,7 +107,8 @@ pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
 }
 
 /// Waits until the daemon has scanned every folder, pulled from every connected peer and
-/// finished the work that led to; lists files that kept changing meanwhile.
+/// finished the work that led to; lists files that kept changing meanwhile. Fails when a
+/// folder is paused or stopped, since it did not sync.
 pub fn sync(paths: &Paths) -> Result<()> {
     let reply = request(paths, Command::Sync)?;
     let Reply::Synced { still_changing } = reply else {
@@ -116,8 +117,20 @@ pub fn sync(paths: &Paths) -> Result<()> {
     for (folder, path) in &still_changing {
         out!("still changing: {folder} {path}");
     }
-    out!("synced");
-    Ok(())
+    let reply = request(paths, Command::FolderList)?;
+    let Reply::Folders(folders) = reply else {
+        return Err(unexpected(reply));
+    };
+    let stalled: Vec<String> = folders
+        .iter()
+        .filter(|folder| folder.state != "running")
+        .map(|folder| format!("not synced: folder {} {}", folder.id, folder.state))
+        .collect();
+    if stalled.is_empty() {
+        out!("synced");
+        return Ok(());
+    }
+    bail!("{}\nsee `syncroh status -v`", stalled.join("\n"))
 }
 
 /// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
@@ -214,6 +227,11 @@ pub fn folder(paths: &Paths, command: FolderCommand) -> Result<()> {
             out!("resumed folder {id}");
             Ok(())
         }
+        FolderCommand::Reject { id } => {
+            expect_done(request(paths, Command::FolderReject { id: id.clone() })?)?;
+            out!("rejected the held deletes in folder {id}; the files come back");
+            Ok(())
+        }
         FolderCommand::Rebind { id, yes } => rebind(paths, &id, yes),
     }
 }
@@ -298,9 +316,11 @@ fn folder_details(folder: &FolderRow) {
     let held = &folder.held_deletes;
     if held.count > 0 {
         out!(
-            "  {} delete{} held by the delete guard; confirm with `syncroh folder resume {}`",
+            "  {} delete{} held by the delete guard; confirm with `syncroh folder resume {}` or \
+             undo with `syncroh folder reject {}`",
             held.count,
             plural(held.count),
+            folder.id,
             folder.id
         );
         sample_lines(held);

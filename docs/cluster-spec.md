@@ -5,7 +5,9 @@ holding one `cluster.toml` and any number of `*.cedar` policy files. Other files
 `README` or `.git`, are ignored. Each device's own settings live in `syncroh.toml` instead.
 
 - `syncroh cluster export <dir>` writes the current spec, including `base`.
-- `syncroh cluster diff <dir>` shows what would change.
+- `syncroh cluster diff <dir>` shows what would change and records the current log head as
+  `base`. If the spec was exported before later changes and applying it would undo them, it
+  lists them and leaves `base` alone; export again, or pass `--rebase` to undo them on purpose.
 - `syncroh cluster apply <dir>` signs the spec and appends it to the membership log. Only an
   admin device can do this.
 - `syncroh config check` validates the directory offline, for example in CI.
@@ -43,7 +45,7 @@ receive_only = ["nas"]
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `format` | yes | File format version. This build reads `1`; any other value is refused. |
-| `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. |
+| `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. `diff` keeps an old `base` when the spec would undo later changes, unless given `--rebase`. |
 | `admins` | no | Device names that may change the cluster. Each one also needs a root-signed admin certificate, so adding an admin asks for the 24 recovery words. |
 | `approvals` | no, default 1 | How many admins must approve a change. From 1 up to the number of admins. Recorded now; enforced in a later release. |
 

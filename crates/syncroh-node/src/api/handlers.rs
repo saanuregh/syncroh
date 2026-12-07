@@ -66,7 +66,16 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
             node.resume_folder(&id).await.map_err(failed)?;
             Ok(Reply::Done)
         }
-        Command::ClusterExport => Ok(Reply::Spec(log(node).await?.head_spec())),
+        Command::FolderReject { id } => {
+            node.reject_folder(&id).await.map_err(failed)?;
+            Ok(Reply::Done)
+        }
+        Command::ClusterExport { at: None } => Ok(Reply::Spec(log(node).await?.head_spec())),
+        Command::ClusterExport { at: Some(at) } => log(node)
+            .await?
+            .spec_at(&at)
+            .map(Reply::Spec)
+            .ok_or_else(|| ApiError::new(format!("this device's log holds no entry {at}"))),
         Command::PrepareAdminApply { spec } => {
             let plan = node.admin_plan(&spec).await.map_err(failed)?;
             Ok(Reply::AdminPlan {

@@ -40,7 +40,7 @@ use syncroh_core::spec::ClusterSpec;
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 4;
+pub const API_VERSION: u32 = 5;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -84,6 +84,9 @@ pub enum Command {
     FolderResume {
         id: String,
     },
+    FolderReject {
+        id: String,
+    },
     /// The path and `.syncroh/identity` of a folder stopped by an identity mismatch.
     FolderBinding {
         id: String,
@@ -92,8 +95,11 @@ pub enum Command {
     FolderRebind {
         id: String,
     },
-    /// The head's spec with `base` set to the head (`cluster export`, and `diff`'s left side).
-    ClusterExport,
+    /// The spec at log entry `at`, or at the head, with `base` set to that entry (`cluster
+    /// export`, and `diff`'s comparisons).
+    ClusterExport {
+        at: Option<LogHash>,
+    },
     /// What the root must sign before `spec`, which adds admins, can be applied.
     PrepareAdminApply {
         spec: ClusterSpec,
@@ -382,7 +388,10 @@ pub enum ClientError {
     },
     /// The path is too long for a Unix socket address (`SUN_LEN`), so no daemon can listen
     /// there.
-    #[error("the socket path {path} cannot be used; choose a shorter --socket")]
+    #[error(
+        "the socket path {path} is too long for a Unix socket (at most 107 bytes); choose a \
+         shorter --socket"
+    )]
     UnusableSocketPath {
         path: PathBuf,
         #[source]

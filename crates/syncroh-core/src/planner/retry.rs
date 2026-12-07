@@ -228,4 +228,49 @@ impl Planner {
         self.commit_local(changes, out);
         self.run_steps(now, steps, None, out);
     }
+
+    /// Undoes the held deletes. A file deleted here is marked as awaiting a scan, so the
+    /// rescan pulls it back from peers instead of sending its delete. A file a peer deleted
+    /// stays, and this device publishes it again over the delete, so peers fetch it back.
+    pub(super) fn on_guard_rejected(&mut self, now: Duration, out: &mut Vec<Command>) {
+        if self.guard.paused_by().is_none() {
+            return;
+        }
+        self.guard.resume();
+        let mut pulls = Vec::new();
+        let mut republished = Vec::new();
+        for (path, held) in std::mem::take(&mut self.held) {
+            let Some(entry) = self.index.get(&path).cloned() else {
+                continue;
+            };
+            if entry.record.deleted {
+                continue;
+            }
+            match held {
+                Held::LocalDelete => {
+                    if let Some(entry) = self.index.get_mut(&path) {
+                        entry.local = LocalState::NeedsScan;
+                    }
+                    pulls.push(path);
+                }
+                Held::Remote(step) if entry.local == LocalState::Present => {
+                    let merged = entry.record.version.merge(&step.target.version);
+                    let Some(version) = self.bumped(now, &merged, &path, out) else {
+                        continue;
+                    };
+                    let record = FileRecord {
+                        version,
+                        sequence: 0,
+                        ..entry.record
+                    };
+                    republished.push((record, entry.disk_name));
+                }
+                Held::Remote(_) => {}
+            }
+        }
+        if !pulls.is_empty() {
+            out.push(Command::Rescan(ScanScope::Paths(pulls)));
+        }
+        self.commit_local(republished, out);
+    }
 }

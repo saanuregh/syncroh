@@ -122,6 +122,9 @@ pub enum FolderCommand {
     },
     /// Confirm the deletes a folder's delete guard holds
     Resume { id: String },
+    /// Undo the deletes a folder's delete guard holds: files deleted here come back from peers,
+    /// files deleted on other devices are kept and sent back to them
+    Reject { id: String },
     /// Bind a folder stopped by an identity mismatch to the directory at its path, keeping its
     /// saved index: files missing there are deleted on every device, under the delete guard
     Rebind {
@@ -136,7 +139,13 @@ pub enum FolderCommand {
 #[derive(Debug, Subcommand)]
 pub enum ClusterCommand {
     /// Show what applying a spec directory would change, and record the log head it is based on
-    Diff { dir: PathBuf },
+    Diff {
+        dir: PathBuf,
+        /// Record the head even when applying the spec would undo changes made since it was
+        /// exported
+        #[arg(long)]
+        rebase: bool,
+    },
     /// Sign a spec directory and append it to the membership log
     Apply {
         dir: PathBuf,

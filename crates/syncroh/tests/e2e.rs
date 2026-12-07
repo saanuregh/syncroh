@@ -22,6 +22,8 @@ struct Options {
     policy: Option<(&'static str, &'static str)>,
     /// A `delete_guard` table for `docs` on `a`.
     guard_on_a: Option<&'static str>,
+    /// A `delete_guard` table for `docs` on `b`.
+    guard_on_b: Option<&'static str>,
 }
 
 /// Three daemons that know each other's addresses.
@@ -96,12 +98,26 @@ impl Trio {
             wait_until(&format!("{} is enrolled", device.name), || {
                 !device.ok(&["status"]).contains("waiting for enrollment")
             });
-            device.ok(&[
-                "folder",
-                "add",
-                "docs",
-                device.folder("docs").to_str().unwrap(),
-            ]);
+            if let Some(guard) = options.guard_on_b.filter(|_| device.name == "b") {
+                // Through the config file, which the daemon reloads when it changes.
+                fs::create_dir_all(device.folder("docs")).unwrap();
+                device.append_config(&format!(
+                    "\n[[folder]]\nid = \"docs\"\npath = {:?}\ndelete_guard = {guard}\n",
+                    device.folder("docs").to_str().unwrap()
+                ));
+                wait_until("b's folder runs", || {
+                    device
+                        .ok(&["folder", "list"])
+                        .contains("folder docs running")
+                });
+            } else {
+                device.ok(&[
+                    "folder",
+                    "add",
+                    "docs",
+                    device.folder("docs").to_str().unwrap(),
+                ]);
+            }
         }
         Trio {
             devices,
@@ -305,7 +321,13 @@ fn delete_guard_pauses_until_resume() {
     for name in &names[1..] {
         fs::remove_file(file(trio.a(), name)).unwrap();
     }
-    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    let refused = trio.a().fails(&["sync"]);
+    assert!(
+        refused.contains("not synced: folder docs paused: the delete guard holds local deletes"),
+        "{refused}"
+    );
+    sync(trio.b());
+    sync(trio.c());
     let list = trio.a().ok(&["folder", "list"]);
     assert!(
         list.contains("folder docs paused: the delete guard holds local deletes")
@@ -315,7 +337,8 @@ fn delete_guard_pauses_until_resume() {
     let status = trio.a().ok(&["status", "-v"]);
     assert!(
         status.contains(
-            "5 deletes held by the delete guard; confirm with `syncroh folder resume docs`"
+            "5 deletes held by the delete guard; confirm with `syncroh folder resume docs` or \
+             undo with `syncroh folder reject docs`"
         ),
         "{status}"
     );
@@ -338,6 +361,86 @@ fn delete_guard_pauses_until_resume() {
             .ok(&["folder", "list"])
             .contains("folder docs running")
     );
+}
+
+/// Two ways out of a delete guard pause besides confirming: putting the files back lifts the
+/// pause by itself, and `folder reject` brings deleted files back from the other devices.
+#[test]
+fn delete_guard_pause_lifts_or_is_rejected() {
+    let trio = Trio::start(Options {
+        guard_on_a: Some("{ percent = 50, min_files = 3 }"),
+        ..Options::default()
+    });
+    let names: Vec<String> = (0..6).map(|n| format!("file{n}.txt")).collect();
+    for name in &names {
+        write(trio.a(), name, name);
+    }
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    let paused = |device: &Device| device.ok(&["folder", "list"]).contains("paused");
+
+    for name in &names[1..] {
+        fs::remove_file(file(trio.a(), name)).unwrap();
+    }
+    wait_until("A pauses", || paused(trio.a()));
+    for name in &names[1..] {
+        write(trio.a(), name, name);
+    }
+    wait_until("A's pause lifts", || !paused(trio.a()));
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+
+    for name in &names[1..] {
+        fs::remove_file(file(trio.a(), name)).unwrap();
+    }
+    wait_until("A pauses again", || paused(trio.a()));
+    trio.a().ok(&["folder", "reject", "docs"]);
+    sync(trio.a());
+    for device in &trio.devices {
+        for name in &names {
+            assert_has(device, name, name);
+        }
+    }
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    for device in &trio.devices[1..] {
+        for name in &names {
+            assert_has(device, name, name);
+        }
+    }
+}
+
+/// A deletes most of `docs`; B's delete guard holds the incoming deletes. `folder reject` on
+/// B keeps B's files and sends them back, so A has them again.
+#[test]
+fn rejecting_incoming_deletes_sends_the_files_back() {
+    let trio = Trio::start(Options {
+        guard_on_b: Some("{ percent = 50, min_files = 3 }"),
+        ..Options::default()
+    });
+    let names: Vec<String> = (0..6).map(|n| format!("file{n}.txt")).collect();
+    for name in &names {
+        write(trio.a(), name, name);
+    }
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+
+    for name in &names[1..] {
+        fs::remove_file(file(trio.a(), name)).unwrap();
+    }
+    sync(trio.a());
+    wait_until("B pauses", || {
+        trio.b()
+            .ok(&["folder", "list"])
+            .contains("paused: the delete guard holds incoming deletes")
+    });
+    for name in &names {
+        assert_has(trio.b(), name, name);
+    }
+    trio.b().ok(&["folder", "reject", "docs"]);
+    sync(trio.b());
+    sync_from(trio.b(), &[trio.a(), trio.c()]);
+    for device in &trio.devices {
+        for name in &names {
+            assert_has(device, name, name);
+        }
+    }
 }
 
 /// C is receive-only for `docs`: its local edits reach neither A nor B, while it still

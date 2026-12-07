@@ -195,6 +195,16 @@ pub fn set_base(dir: &Path, head: LogHash) -> Result<()> {
 }
 
 /// One line per change from `old` to `new`: `+` added, `-` removed, `~` changed.
+/// The lines of going from `head` to `spec` that turn changes made since `base` back to how
+/// they were at `base`: what applying a spec exported at `base` would undo.
+pub fn undone(base: &ClusterSpec, head: &ClusterSpec, spec: &ClusterSpec) -> Vec<String> {
+    let back_to_base = diff(head, base);
+    diff(head, spec)
+        .into_iter()
+        .filter(|line| back_to_base.contains(line))
+        .collect()
+}
+
 pub fn diff(old: &ClusterSpec, new: &ClusterSpec) -> Vec<String> {
     let mut lines = Vec::new();
     let old_devices = by_name(&old.devices, |device| &device.name);

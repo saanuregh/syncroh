@@ -28,7 +28,7 @@ use crate::{spec_dir, words};
 
 pub fn cluster(paths: &Paths, command: ClusterCommand) -> Result<()> {
     match command {
-        ClusterCommand::Diff { dir } => diff(paths, &dir),
+        ClusterCommand::Diff { dir, rebase } => diff(paths, &dir, rebase),
         ClusterCommand::Apply { dir, words_file } => apply(paths, &dir, words_file.as_deref()),
         ClusterCommand::Export { dir, force } => {
             let head = head_spec(paths)?;
@@ -46,7 +46,12 @@ pub fn cluster(paths: &Paths, command: ClusterCommand) -> Result<()> {
 
 /// The log head's spec, with `base` set to the head.
 pub fn head_spec(paths: &Paths) -> Result<ClusterSpec> {
-    match request(paths, Command::ClusterExport)? {
+    spec_at(paths, None)
+}
+
+/// The spec at log entry `at`, or at the head, with `base` set to that entry.
+fn spec_at(paths: &Paths, at: Option<LogHash>) -> Result<ClusterSpec> {
+    match request(paths, Command::ClusterExport { at })? {
         Reply::Spec(spec) => Ok(spec),
         other => Err(unexpected(other)),
     }
@@ -56,14 +61,20 @@ fn base_text(spec: &ClusterSpec) -> String {
     spec.base.map(|base| base.to_string()).unwrap_or_default()
 }
 
-fn diff(paths: &Paths, dir: &Path) -> Result<()> {
+/// Shows what applying `dir` would change and records the head as its base. A spec exported
+/// before later changes would undo them; then the base stays, so `apply` refuses, unless
+/// `rebase` says the undo is meant.
+fn diff(paths: &Paths, dir: &Path, rebase: bool) -> Result<()> {
     let head = head_spec(paths)?;
     let spec = spec_dir::parse(dir)?;
     let head_hash = head
         .base
         .context("the daemon sent a spec without its head")?;
+    let mut undone = Vec::new();
     if let Some(base) = spec.base.filter(|base| *base != head_hash) {
         out!("note: the spec was based on {base}; comparing with the current head");
+        let base_spec = spec_at(paths, Some(base))?;
+        undone = spec_dir::undone(&base_spec, &head, &spec);
     }
     let changes = spec_dir::diff(&head, &spec);
     if changes.is_empty() {
@@ -71,6 +82,20 @@ fn diff(paths: &Paths, dir: &Path) -> Result<()> {
     }
     for line in &changes {
         out!("{line}");
+    }
+    if !undone.is_empty() && !rebase {
+        out!(
+            "warning: these changes were made after the spec was exported, and applying it \
+             undoes them:"
+        );
+        for line in &undone {
+            out!("  {line}");
+        }
+        bail!(
+            "base not updated; export the spec again and redo your edits, or run `syncroh \
+             cluster diff --rebase {}` to undo them on purpose",
+            dir.display()
+        );
     }
     if spec.base != Some(head_hash) {
         spec_dir::set_base(dir, head_hash)?;

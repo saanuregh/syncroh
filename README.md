@@ -10,7 +10,8 @@ Status: first milestone, not released. The wire and storage formats may still ch
   files you can keep in git.
 - One binary, CLI first; a local API for future UIs.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
-  conflict copies, and mass deletes pause a folder until you confirm.
+  conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
+  them (`folder reject`).
 
 Read [docs/threat-model.md](docs/threat-model.md) before trusting it with your files, and
 [docs/cluster-spec.md](docs/cluster-spec.md) for the spec format.

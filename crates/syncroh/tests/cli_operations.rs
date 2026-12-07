@@ -214,7 +214,7 @@ fn signing_plan_with_an_extra_certificate_is_refused() {
             let mut stream = stream.unwrap();
             let request: Request = read_frame(&mut stream).unwrap();
             let response: Response = match request.command {
-                Command::ClusterExport => Ok(Reply::Spec(head.clone())),
+                Command::ClusterExport { at: None } => Ok(Reply::Spec(head.clone())),
                 Command::PrepareAdminApply { .. } => {
                     let certificate = |seed| EntryBody::AdminCert {
                         device: device_key(seed).public().fingerprint(),
@@ -358,6 +358,33 @@ fn open_socket_directory_is_refused() {
     let refused = a.fails(&["run"]);
     assert!(refused.contains("open to other users"), "stderr: {refused}");
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
+}
+
+/// A socket path too long for a Unix socket address is named as such, in plain words.
+#[test]
+fn too_long_socket_path_is_explained() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    a.init(7);
+    let long_socket = a.path(&format!("{}/api.sock", "s".repeat(120)));
+    let output = Command_::new(binary())
+        .arg("--config")
+        .arg(a.config_path())
+        .arg("--state-dir")
+        .arg(a.path("state"))
+        .arg("--socket")
+        .arg(&long_socket)
+        .arg("run")
+        .env("HOME", a.path("home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("too long for a Unix socket"),
+        "stderr: {stderr}"
+    );
 }
 
 /// `device key` reads a key file that systemd's `LoadCredential=` made group-readable (mode

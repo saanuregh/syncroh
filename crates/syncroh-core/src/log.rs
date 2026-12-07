@@ -233,6 +233,15 @@ impl Log {
         spec
     }
 
+    /// The spec on entry `hash`'s own branch with `base` set to `hash`, as `cluster export`
+    /// wrote it then; `None` for an entry this log does not hold.
+    pub fn spec_at(&self, hash: &LogHash) -> Option<ClusterSpec> {
+        let node = self.nodes.iter().find(|node| node.hash == *hash)?;
+        let mut spec = (*node.state.spec).clone();
+        spec.base = Some(*hash);
+        Some(spec)
+    }
+
     /// Extend-only: an entry is stored only when its parents are known entries. A live child
     /// of the head moves the head; any other live entry is a fork branch.
     pub fn accept(&mut self, entry: Entry) -> Result<Accepted, LogError> {

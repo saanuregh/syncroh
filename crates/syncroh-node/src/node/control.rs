@@ -28,7 +28,8 @@ pub(super) enum Control {
     Entry(String, NfcPath, oneshot::Sender<Option<IndexEntry>>),
     Reload(Box<Config>, oneshot::Sender<ReloadOutcome>),
     SpecApplied(Box<EffectiveSpec>),
-    Resume(String, oneshot::Sender<Result<(), NodeError>>),
+    /// `GuardConfirmed` or `GuardRejected` for a folder's held deletes.
+    GuardDecision(String, Event, oneshot::Sender<Result<(), NodeError>>),
     ListTrash(String, oneshot::Sender<Result<Vec<TrashEntry>, NodeError>>),
     RestoreTrash(String, TrashId, oneshot::Sender<Result<NfcPath, NodeError>>),
     Conflicts(oneshot::Sender<Vec<(String, NfcPath)>>),
@@ -57,11 +58,11 @@ impl Engine {
                 let _ = reply.send(outcome);
             }
             Control::SpecApplied(spec) => self.spec_changed(*spec).await,
-            Control::Resume(folder, reply) => {
+            Control::GuardDecision(folder, decision, reply) => {
                 let result = match self.folders.get_mut(&folder) {
                     Some(runtime) if runtime.planner.is_some() => {
                         runtime.clear_guard_pause();
-                        self.pending.push_back((folder, Event::GuardConfirmed));
+                        self.pending.push_back((folder, decision));
                         Ok(())
                     }
                     _ => Err(NodeError::NoFolder(folder)),

@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The README's two-machine quick start, command for command: the second device prints its
-//! own entry, the first adds it to the spec and shares the folder with `folder share`.
+//! own entry, the first adds it to the spec and shares the folder with `folder share`; the
+//! spec exported before the share is then stale.
 
 mod cli_support;
 
@@ -50,4 +51,23 @@ fn readme_quick_start_syncs_a_shared_folder() {
     });
     let status = laptop.ok(&["status"]);
     assert!(!status.contains("not-sent"), "{status}");
+
+    // `spec/` predates the share. Diffing it again would undo the share, so diff warns and
+    // keeps its base, and apply refuses; `--rebase` records the head for an intended undo.
+    let refused = laptop.fails(&["cluster", "diff", spec.to_str().unwrap()]);
+    assert!(refused.contains("export the spec again"), "{refused}");
+    let warned = String::from_utf8(
+        laptop
+            .run(&["cluster", "diff", spec.to_str().unwrap()])
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        warned.contains("applying it undoes them:\n  - folder photos"),
+        "{warned}"
+    );
+    let refused = laptop.fails(&["cluster", "apply", spec.to_str().unwrap()]);
+    assert!(!refused.is_empty());
+    assert!(laptop.ok(&["status"]).contains("with nas"));
+    laptop.ok(&["cluster", "diff", "--rebase", spec.to_str().unwrap()]);
 }
