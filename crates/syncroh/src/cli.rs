@@ -113,7 +113,8 @@ pub enum FolderCommand {
     List,
     /// Remove a folder from syncroh.toml; its files stay
     Remove { id: String },
-    /// Share a folder with devices in the cluster spec and apply it
+    /// Share a folder with devices in the cluster spec and apply it; a folder new to the spec
+    /// also lists this device when it holds the folder
     Share {
         id: String,
         #[arg(required = true)]

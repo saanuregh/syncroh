@@ -59,7 +59,7 @@ syncroh cluster export spec/       # writes cluster.toml
 $EDITOR spec/cluster.toml          # paste the [[device]] block
 syncroh cluster diff spec/
 syncroh cluster apply spec/
-syncroh folder share photos nas    # adds a [[folder]] table for photos and applies it
+syncroh folder share photos nas    # shares photos between this device and nas, and applies it
 ```
 
 The second machine enrolls itself when the first one connects; no secret moves. Add the folder

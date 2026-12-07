@@ -310,29 +310,41 @@ async fn folder_share(node: &Node, id: &str, devices: Vec<String>) -> Answer {
             "the cluster spec lists no device {unknown:?}"
         )));
     }
-    let index = match spec.folders.iter().position(|folder| folder.id == id) {
-        Some(index) => index,
-        None => {
-            spec.folders.push(FolderEntry {
-                id: id.to_owned(),
-                devices: Vec::new(),
-                groups: Vec::new(),
-                receive_only: Vec::new(),
-            });
-            spec.folders.len() - 1
+    if let Some(folder) = spec.folders.iter_mut().find(|folder| folder.id == id) {
+        let before = folder.devices.len();
+        for name in devices {
+            if !folder.devices.contains(&name) {
+                folder.devices.push(name);
+            }
         }
-    };
-    let folder = &mut spec.folders[index];
-    let before = folder.devices.len();
-    for name in devices {
-        if !folder.devices.contains(&name) {
-            folder.devices.push(name);
+        if folder.devices.len() == before {
+            return Err(ApiError::new(format!(
+                "folder {id:?} is already shared with those devices"
+            )));
         }
-    }
-    if folder.devices.len() == before && before > 0 {
-        return Err(ApiError::new(format!(
-            "folder {id:?} is already shared with those devices"
-        )));
+    } else {
+        // A new folder entry includes this device when it holds the folder, so sharing a
+        // folder it just added does not shut it out of its own folder.
+        let status = node_status(node).await?;
+        let holds_it = status.folders.iter().any(|folder| folder.id == id);
+        let me = spec
+            .devices
+            .iter()
+            .find(|device| device.fingerprint == status.device)
+            .filter(|_| holds_it)
+            .map(|device| device.name.clone());
+        let mut members: Vec<String> = me.into_iter().collect();
+        for name in devices {
+            if !members.contains(&name) {
+                members.push(name);
+            }
+        }
+        spec.folders.push(FolderEntry {
+            id: id.to_owned(),
+            devices: members,
+            groups: Vec::new(),
+            receive_only: Vec::new(),
+        });
     }
     apply_checked(node, spec).await
 }
