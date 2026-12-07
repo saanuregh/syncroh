@@ -15,6 +15,65 @@ let
   credentialPath = "/run/credentials/syncroh.service/device-key";
   keyFileSetting = if cfg.keyFileViaCredential then credentialPath else cfg.keyFile;
 
+  # The TPM-sealed key (decisions 48, 57): root seals it once, systemd decrypts it for the
+  # daemon at each start (`LoadCredentialEncrypted=`).
+  sealedKeyDir = "/var/lib/syncroh-key";
+  sealedKey = "${sealedKeyDir}/device-key.cred";
+
+  # Seals `keyFile`, or a new key on a device that has never run, unless a sealed key exists.
+  # Never makes a new key for a device with saved state: that would be a new identity.
+  sealScript = pkgs.writeShellScript "syncroh-keyseal" ''
+    set -eu
+    PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+    if [ -e ${sealedKey} ]; then
+      exit 0
+    fi
+    install -d -m 0700 -o root -g root ${sealedKeyDir}
+    work=$(mktemp -d /run/syncroh-keyseal.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    ${
+      if cfg.keyFile != null then
+        ''
+          plain=${lib.escapeShellArg cfg.keyFile}
+          if [ ! -e "$plain" ]; then
+            echo "syncroh-keyseal: no sealed key at ${sealedKey} and no key at $plain to seal;" \
+              "restore the sealed file, or re-add this device as a new device" >&2
+            exit 1
+          fi
+        ''
+      else
+        ''
+          if [ -e /var/lib/syncroh/index.redb ]; then
+            echo "syncroh-keyseal: no sealed key at ${sealedKey}, but /var/lib/syncroh has state;" \
+              "a new key would be a new identity. Restore the sealed file, or re-add this" \
+              "device as a new device after moving /var/lib/syncroh away" >&2
+            exit 1
+          fi
+          plain="$work/device-key"
+          ${lib.getExe' cfg.package "syncroh"} --system device keygen --name ${lib.escapeShellArg cfg.deviceName} "$plain"
+        ''
+    }
+    ${pkgs.systemd}/bin/systemd-creds encrypt --with-key=tpm2 --name=device-key \
+      ${
+        lib.optionalString (
+          cfg.tpm.pcrs != [ ]
+        ) "--tpm2-pcrs=${lib.concatMapStringsSep "+" toString cfg.tpm.pcrs}"
+      } "$plain" ${sealedKey}.new
+    sync ${sealedKey}.new
+    mv ${sealedKey}.new ${sealedKey}
+    sync ${sealedKeyDir}
+  '';
+
+  # Runs after the daemon reported ready, so the sealed key has loaded and matched the
+  # recorded fingerprint; only then is the plain copy deleted (decision 17).
+  removePlainKey = pkgs.writeShellScript "syncroh-remove-plain-key" ''
+    if [ -e ${lib.escapeShellArg cfg.keyFile} ]; then
+      ${pkgs.coreutils}/bin/rm -f -- ${lib.escapeShellArg cfg.keyFile} \
+        && echo "removed the plain device key ${cfg.keyFile}; the TPM-sealed copy is in use" \
+        || echo "warning: could not remove the plain device key ${cfg.keyFile}" >&2
+    fi
+  '';
+
   # `syncroh` for admins: the daemon only answers its own user, so run as that user with the
   # system paths. Root switches with runuser; the service user runs it directly.
   adminWrapper = pkgs.writeShellScriptBin "syncroh" ''
@@ -60,7 +119,8 @@ let
     device = {
       name = cfg.deviceName;
     }
-    // lib.optionalAttrs (cfg.keyFile != null) { key_file = keyFileSetting; };
+    // lib.optionalAttrs (cfg.tpm.enable) { key_backend = "tpm"; }
+    // lib.optionalAttrs (cfg.keyFile != null && !cfg.tpm.enable) { key_file = keyFileSetting; };
     cluster = {
       root = cfg.clusterRoot;
     }
@@ -185,9 +245,10 @@ in
       description = ''
         Absolute path of a device key written by `syncroh device keygen`, for example from sops
         or agenix, with mode 0600. It must not be a Nix path, which would copy it into the
-        world-readable store. See `keyFileViaCredential` for who must own it. When null, the daemon creates a key in its state directory on
-        first start. The key backend is recorded at first start; switching between the two
-        later is refused.
+        world-readable store. See `keyFileViaCredential` for who must own it. When null, the
+        daemon creates a key in its state directory on first start. The key backend is recorded
+        at first start; the only switch allowed later is sealing this same key with
+        `tpm.enable`.
       '';
     };
 
@@ -202,6 +263,34 @@ in
         owned by the service user. When false, the daemon reads `keyFile` directly, and it
         must be owned by the service user.
       '';
+    };
+
+    tpm = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Keep the device key sealed to this machine's TPM2 as a systemd credential
+          (`systemd-creds encrypt --with-key=tpm2`). Before the daemon's first start,
+          `syncroh-keyseal.service` seals `keyFile`, or a new key when `keyFile` is null, into
+          `${sealedKey}`; with `keyFile` set, that file is deleted after the daemon's first
+          start with the sealed key, and older copies may remain in backups. Turning this on
+          for a device that already ran with `keyFile` keeps its identity; a device that kept
+          its key in the state directory (no `keyFile`) cannot switch. A lost TPM or sealed
+          file means re-adding the device as a new device: there is no backup.
+          `keyFileViaCredential` does not apply.
+        '';
+      };
+      pcrs = mkOption {
+        type = types.listOf (types.ints.between 0 23);
+        default = [ ];
+        example = [ 7 ];
+        description = ''
+          TPM PCRs the sealed key is bound to (`--tpm2-pcrs`); empty binds to the TPM only.
+          Binding to PCRs that change with firmware or boot updates makes the key unreadable
+          after such an update. Changing this does not reseal an existing key.
+        '';
+      };
     };
 
     folders = mkOption {
@@ -265,6 +354,19 @@ in
         assertion = !cfg.openFirewall || cfg.network.port != 0;
         message = "services.syncroh.openFirewall needs a fixed services.syncroh.network.port.";
       }
+      {
+        assertion = !cfg.tpm.enable || cfg.keyFile == null || !lib.hasPrefix "/run/credentials/" cfg.keyFile;
+        message = ''
+          services.syncroh.tpm.enable seals keyFile as root before the daemon starts, so keyFile
+          must name the plain key file itself, not a credential inside a running service.
+        '';
+      }
+      {
+        assertion =
+          !cfg.tpm.enable
+          || !(cfg.extraSettings ? device && cfg.extraSettings.device ? key_file);
+        message = "services.syncroh.tpm.enable reads the sealed key; do not set device.key_file in extraSettings.";
+      }
     ];
 
     environment.etc."syncroh/syncroh.toml".source = configFile;
@@ -301,6 +403,22 @@ in
       ];
     };
 
+    systemd.services.syncroh-keyseal = lib.mkIf cfg.tpm.enable {
+      description = "Seal the syncroh device key to the TPM";
+      before = [ "syncroh.service" ];
+      requiredBy = [ "syncroh.service" ];
+      after = [ "tpm2.target" ];
+      wants = [ "tpm2.target" ];
+      unitConfig.RequiresMountsFor = [ sealedKeyDir ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = sealScript;
+        UMask = "0077";
+        PrivateNetwork = true;
+      };
+    };
+
     systemd.services.syncroh = {
       description = "syncroh file sync";
       wantedBy = [ "multi-user.target" ];
@@ -315,6 +433,7 @@ in
           inherit (settings) cluster;
           network = settings.network or { };
           key_file = settings.device.key_file or null;
+          key_backend = settings.device.key_backend or null;
         })
       ];
       serviceConfig = {
@@ -331,8 +450,11 @@ in
         RuntimeDirectory = "syncroh";
         RuntimeDirectoryMode = "0700";
         LoadCredential = lib.optional (
-          cfg.keyFile != null && cfg.keyFileViaCredential
+          cfg.keyFile != null && cfg.keyFileViaCredential && !cfg.tpm.enable
         ) "device-key:${cfg.keyFile}";
+        LoadCredentialEncrypted = lib.optional cfg.tpm.enable "device-key:${sealedKey}";
+        # "+": as root, outside the sandbox, so it may delete a root-owned key file.
+        ExecStartPost = lib.optional (cfg.tpm.enable && cfg.keyFile != null) "+${removePlainKey}";
         UMask = "0077";
 
         ProtectSystem = "strict";

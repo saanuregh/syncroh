@@ -12,7 +12,7 @@ use syncroh_node::api::{
     Command, DeviceKey, FolderRow, PathSample, ReloadSummary, Reply, SNAPSHOT_SUGGESTED_ENTRIES,
     TrashRow, fingerprint_text,
 };
-use syncroh_node::config::{self, Config};
+use syncroh_node::config::{self, Config, KeySource};
 use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
 use syncroh_node::syncroh_core::crypto::Seed;
 use syncroh_node::text::hex;
@@ -167,7 +167,8 @@ pub fn sync(paths: &Paths) -> Result<()> {
 }
 
 /// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
-/// without ever creating one.
+/// without ever creating one. A TPM-sealed key is readable only inside the service, so then it
+/// asks for the daemon instead.
 fn device_key(paths: &Paths) -> Result<()> {
     if let Some(reply) = try_request(paths, Command::DeviceKey)? {
         let Reply::DeviceKey(key) = reply else {
@@ -177,7 +178,14 @@ fn device_key(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     let config = Config::load(&paths.config)?;
-    let (backend, path) = keys::key_location(&paths.state_dir, config.device.key_file.as_deref());
+    if config.device.key_backend == KeySource::Tpm {
+        bail!(
+            "the device key is a TPM2-sealed systemd credential, which only the service can \
+             decrypt; start the daemon (systemctl start syncroh) and run this again, or run it \
+             as the service user inside the unit that loads the credential"
+        );
+    }
+    let (backend, path) = keys::key_location(&paths.state_dir, &config.device)?;
     if !path.exists() {
         match backend {
             KeyBackend::File => bail!(
@@ -189,6 +197,7 @@ fn device_key(paths: &Paths) -> Result<()> {
                  device keygen` (syncroh never creates it)",
                 path.display()
             ),
+            KeyBackend::Tpm => bail!("no sealed device key at {}", path.display()),
         }
     }
     let device = DeviceKeys::from_seed(keys::read_key_file(&path)?, backend);

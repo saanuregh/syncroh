@@ -94,7 +94,7 @@ pub fn init(
             paths.state_dir.display()
         );
     }
-    let device_keys = keys::load(&paths.state_dir, config.device.key_file.as_deref(), &store)?;
+    let device_keys = keys::load(&paths.state_dir, &config.device, &store)?;
     let device_key = device_keys.signing_key()?;
     let endpoint_id = device_keys.endpoint_id()?;
     first_spec(&config.device.name, &device_key, endpoint_id, LogHash::ZERO)

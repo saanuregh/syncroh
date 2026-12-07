@@ -176,6 +176,9 @@ impl Engine {
         if config.device.key_file != self.config.device.key_file {
             outcome.needs_restart.push("device.key_file");
         }
+        if config.device.key_backend != self.config.device.key_backend {
+            outcome.needs_restart.push("device.key_backend");
+        }
         if config.cluster_root != self.config.cluster_root {
             outcome.needs_restart.push("cluster.root");
         }

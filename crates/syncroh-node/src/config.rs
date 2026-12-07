@@ -105,6 +105,19 @@ pub struct DeviceConfig {
     /// A file holding the device seed, for secret managers (decision 26); without it the seed
     /// lives in the state directory.
     pub key_file: Option<PathBuf>,
+    /// `key_backend`: where the device seed is kept.
+    pub key_backend: KeySource,
+}
+
+/// The `device.key_backend` setting (decision 48).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeySource {
+    /// `device.key_file`, or `device.key` in the state directory when it is unset.
+    #[default]
+    File,
+    /// A TPM2-sealed systemd credential named `device-key`, which syncroh never creates.
+    Tpm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +205,8 @@ struct RawConfig {
 struct RawDevice {
     name: String,
     key_file: Option<PathBuf>,
+    #[serde(default)]
+    key_backend: KeySource,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +322,13 @@ impl RawConfig {
         if self.device.name.trim().is_empty() {
             return Err(invalid("device.name is empty".to_owned()));
         }
+        if self.device.key_backend == KeySource::Tpm && self.device.key_file.is_some() {
+            return Err(invalid(
+                "device.key_file cannot be set with key_backend = \"tpm\", which reads the \
+                 sealed credential device-key"
+                    .to_owned(),
+            ));
+        }
         let cluster_root = parse_fingerprint(&self.cluster.root)
             .map_err(|error| invalid(format!("cluster.root: {error}")))?;
         let cluster_id = match &self.cluster.id {
@@ -400,6 +422,7 @@ impl RawConfig {
             device: DeviceConfig {
                 name: self.device.name,
                 key_file: self.device.key_file,
+                key_backend: self.device.key_backend,
             },
             cluster_root,
             cluster_id,

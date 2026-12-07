@@ -131,6 +131,10 @@
           inherit pkgs;
           module = self.nixosModules.syncroh;
         };
+        syncroh-tpm = import ./nix/vm-tpm.nix {
+          inherit pkgs;
+          module = self.nixosModules.syncroh;
+        };
       });
 
       devShells = forAllSystems (

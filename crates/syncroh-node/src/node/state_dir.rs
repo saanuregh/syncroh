@@ -18,7 +18,7 @@ pub(super) fn open_state(
     let config = Config::load(config_path)?;
     create_state_dir(state_dir)?;
     let store = Arc::new(Store::open(state_dir.join(STORE_FILE_NAME))?);
-    let keys = keys::load(state_dir, config.device.key_file.as_deref(), &store)?;
+    let keys = keys::load(state_dir, &config.device, &store)?;
     Ok((config, store, keys))
 }
 
