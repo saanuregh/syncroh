@@ -28,6 +28,7 @@ pub mod server;
 
 #[cfg(unix)]
 mod folder_rows;
+#[cfg(unix)]
 mod handlers;
 #[cfg(unix)]
 mod proposals;

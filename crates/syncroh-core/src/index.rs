@@ -248,7 +248,8 @@ pub struct SignedBatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseInfo {
     pub replaced_epoch: u64,
-    /// One past the last sequence the author signed in `replaced_epoch`.
+    /// One past the last sequence the author signed in `replaced_epoch`. Reserved: signed and
+    /// stored, but nothing reads it yet; it stays so the signed bytes do not change.
     pub final_seq: u64,
     /// How many records the base holds, from sequence 1; they may span several batches.
     pub records: u64,
@@ -343,6 +344,7 @@ impl SignedBatch {
     ) -> Result<SignedBatch, BatchError> {
         let author_key = key.public();
         let author = author_key.fingerprint();
+        let unsigned = Signature::from_bytes(author_key.alg(), Vec::new());
         let mut batch = SignedBatch {
             author,
             author_key,
@@ -350,7 +352,7 @@ impl SignedBatch {
             epoch,
             first_seq,
             records,
-            signature: Signature::from_bytes(key.public().alg(), Vec::new()),
+            signature: unsigned,
             base,
         };
         batch.check_shape()?;

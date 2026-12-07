@@ -10,17 +10,14 @@
 use std::sync::Arc;
 
 use syncroh_core::crypto::Fingerprint;
-use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash};
+use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash, ROTATION_VERSION};
 
 use super::admin::extend;
 use super::control::Control;
 use super::{Node, NodeError};
 use crate::config::Config;
 use crate::store::Store;
-use crate::transport::blocking;
-
-/// The protocol version a root rotation needs from every member, and raises `min_version` to.
-const ROTATION_VERSION: u32 = 2;
+use crate::transport::{Shared, blocking};
 
 /// What `root rotate` must sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,16 +59,14 @@ impl Node {
         let gate = self.version_gate(ROTATION_VERSION);
         self.refuse_while_frozen()?;
         let _applying = self.applying.lock().await;
-        let (store, root) = (self.store.clone(), self.root);
-        let entry = blocking(move || -> Result<Entry, NodeError> {
-            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
-            check_rotation_allowed(&log, gate)?;
-            extend(&mut log, &entry)?;
-            store.put_log_entries(std::slice::from_ref(&entry))?;
-            Ok(entry)
-        })
-        .await?;
-        if self.transport.reload_log().await? {
+        let rotation = entry.clone();
+        let build = move |log: &mut Log| -> Result<Vec<Entry>, NodeError> {
+            check_rotation_allowed(log, gate)?;
+            extend(log, &rotation)?;
+            Ok(vec![rotation])
+        };
+        let (_, update) = self.transport.append_own(build).await?;
+        if update.spec_changed {
             let spec = self.transport.spec();
             let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
         }
@@ -147,16 +142,13 @@ pub(super) async fn cluster_id(
     .await
 }
 
-/// Blocking. The stored log, verified from `root`, frozen by the late entry the transport's
-/// log refused, if any, as that log is.
+/// Blocking. The stored log, verified from `root`, knowing what this device pruned and frozen
+/// by the late entry the transport's log refused, if any, as that log is
+/// ([`Shared::load_log`]).
 pub(super) fn stored_log(
     store: &Store,
     root: &Fingerprint,
     refused: Option<LogHash>,
 ) -> Result<Log, NodeError> {
-    let mut log = Log::verify_from_root(root, &store.log_entries()?)?;
-    if let Some(refused) = refused {
-        log.note_refused(refused);
-    }
-    Ok(log)
+    Shared::load_log(store, root, refused)
 }

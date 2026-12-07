@@ -185,19 +185,19 @@ fn device_key(paths: &Paths) -> Result<()> {
         );
     }
     let (backend, path) = keys::key_location(&paths.state_dir, &config.device)?;
+    // The TPM backend was refused above, so the key is a file.
+    if !path.exists() && backend == KeyBackend::File {
+        bail!(
+            "no device key at {} yet; `syncroh run` creates it at first start",
+            path.display()
+        );
+    }
     if !path.exists() {
-        match backend {
-            KeyBackend::File => bail!(
-                "no device key at {} yet; `syncroh run` creates it at first start",
-                path.display()
-            ),
-            KeyBackend::KeyFile => bail!(
-                "no device key at {}, which device.key_file names; write one with `syncroh \
-                 device keygen` (syncroh never creates it)",
-                path.display()
-            ),
-            KeyBackend::Tpm => bail!("no sealed device key at {}", path.display()),
-        }
+        bail!(
+            "no device key at {}, which device.key_file names; write one with `syncroh device \
+             keygen` (syncroh never creates it)",
+            path.display()
+        );
     }
     let device = DeviceKeys::from_seed(keys::read_key_file(&path)?, backend);
     print_device_entry(&DeviceKey {
@@ -473,7 +473,6 @@ pub fn trash(paths: &Paths, command: TrashCommand) -> Result<()> {
     }
 }
 
-/// Every page of a folder's trash.
 pub fn store(paths: &Paths, command: StoreCommand) -> Result<()> {
     match command {
         StoreCommand::Vacuum => {
@@ -488,6 +487,7 @@ pub fn store(paths: &Paths, command: StoreCommand) -> Result<()> {
     }
 }
 
+/// Every page of a folder's trash.
 fn trash_rows(paths: &Paths, folder: &str) -> Result<Vec<TrashRow>> {
     let mut all = Vec::new();
     let mut start = Some(0);

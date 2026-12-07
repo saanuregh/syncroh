@@ -66,17 +66,18 @@ impl Planner {
         }
         planner.resync_paths = state.resync_paths.into_iter().collect();
         for record in state.out_of_sync {
-            let path = record.path.clone();
-            if planner.send_only {
-                planner.out_of_sync.entry(path).or_default().push(record);
-            } else {
-                // The spec stopped making this device send-only while it was down.
-                planner.waiting.entry(path).or_default().push(record);
-            }
+            planner
+                .out_of_sync
+                .entry(record.path.clone())
+                .or_default()
+                .push(record);
         }
-        if planner.send_only {
-            planner.hold_waiting();
-        }
+        // The state does not say whether the device was send-only, and the spec may have
+        // changed while it was down, so it makes the live change into its current mode. Made
+        // again in the mode it was in, that change finds nothing held to hand back, or holds
+        // what a send-only device should not pull anyway.
+        let send_only = planner.send_only;
+        planner.send_only_changed(!send_only, &mut commands);
         planner.refused = state.refused_batches;
         planner.restore_uncommitted(state.uncommitted);
         for known in state.bases {

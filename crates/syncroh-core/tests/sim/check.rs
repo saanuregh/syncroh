@@ -189,7 +189,7 @@ fn same_but_mtime(a: &FileRecord, b: &FileRecord) -> bool {
 /// A base re-signs its author's records under new sequences (M2 decision 2): a device that
 /// got a record from the base holds the same record as one that got it before, but for the
 /// sequence.
-fn same_but_sequence(a: &FileRecord, b: &FileRecord) -> bool {
+pub(crate) fn same_but_sequence(a: &FileRecord, b: &FileRecord) -> bool {
     FileRecord {
         sequence: b.sequence,
         ..a.clone()
@@ -317,8 +317,9 @@ fn disk_matches_index(
 /// not apply, so peers keep both. An override is a content change (its content vector is its
 /// whole vector) over every version the node held back, so what it replaces at a path counts
 /// as replaced, as for any user's edit or delete. It also deletes the paths the node does not
-/// have, conflict copies included (decision 20), so content whose copy at another path an
-/// override replaced counts as replaced too ([`overridden`]).
+/// have, conflict copies included (decision 20), so content whose conflict copy an override
+/// replaced counts as replaced too ([`overridden`]). Only the override's own records count,
+/// at the record's path or its copy's.
 pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     for record in &sim.published {
@@ -376,10 +377,19 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     broken
 }
 
-/// Whether an override replaced a published record with `record`'s bytes at some path.
+/// Whether an override replaced a published record with `record`'s bytes at its path or at a
+/// conflict copy's name. The same bytes at one path are one version (decision 13), so the copy
+/// may carry the name of an earlier record there with these bytes.
 fn overridden(sim: &Sim, record: &FileRecord) -> bool {
+    let copy_names: Vec<NfcPath> = sim
+        .published
+        .iter()
+        .filter(|same| same.path == record.path && same.content == record.content)
+        .map(conflict_copy_name)
+        .collect();
     sim.overrides.iter().any(|over| {
-        over.content_version == over.version
+        (over.path == record.path || copy_names.contains(&over.path))
+            && over.content_version == over.version
             && sim.published.iter().any(|same| {
                 same.path == over.path
                     && same.content == record.content
@@ -402,19 +412,20 @@ pub fn storage_misuse(sim: &Sim) -> Vec<String> {
 }
 
 /// M2 decision 6: once every counted node committed a tombstone, no node later holds a live
-/// record that the tombstone dominates; a newer edit is not dominated. Left out: nodes that
-/// were absent past the limit (the known limit of decision 4) and paths where an author lost
-/// write access ([`Sim::revoked_at`]). A node that drops a path and later takes an older
-/// record there is caught as it happens (`history::note_forgotten`, in `sim.violations`).
+/// record that the tombstone dominates; a newer edit is not dominated. Left out: a node absent
+/// past the limit that missed the tombstone before it settled (the known limit of decision 4),
+/// and tombstones whose author lost write access ([`Sim::lost_write`]). A node that drops a
+/// path and later takes an older record there is caught as it happens
+/// (`history::note_forgotten`, in `sim.violations`).
 pub fn deleted_stays_deleted(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     for tombstone in sim.history.tombstones.iter().filter(|t| t.settled) {
         let gone = &tombstone.record;
-        if sim.revoked_at(&gone.path) {
+        if sim.lost_write(gone) {
             continue;
         }
         for (index, node) in sim.nodes.iter().enumerate() {
-            if sim.history.was_absent.contains(&index) {
+            if tombstone.missed.contains(&index) {
                 continue;
             }
             let Some(entry) = node.planner.entry(&gone.path) else {

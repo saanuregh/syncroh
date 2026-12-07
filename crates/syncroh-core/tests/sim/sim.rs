@@ -53,9 +53,9 @@ pub struct Node {
     /// Author, epoch and sequence of every record in a batch this node refused as
     /// unauthorized; a spec change may rewind the author's progress to one of them.
     pub refused: BTreeSet<(Fingerprint, u64, u64)>,
-    /// An override left deletes to the delete guard, so what confirming it publishes is the
-    /// override's.
-    pub override_held: bool,
+    /// Paths whose deletes an override left to the delete guard, so what confirming it
+    /// publishes there is the override's.
+    pub override_held: BTreeSet<NfcPath>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,7 +177,7 @@ impl Sim {
                 spec_version: 0,
                 guard_hold: false,
                 refused: BTreeSet::new(),
-                override_held: false,
+                override_held: BTreeSet::new(),
             });
         }
         for node in 0..sim.nodes.len() {
@@ -315,26 +315,39 @@ impl Sim {
             Event::RemoteBatch(batch) => Some((batch.author, batch.epoch, batch.records.clone())),
             _ => None,
         };
+        // The paths an override covers: what the send-only node held out of sync before it,
+        // or the deletes it left to the guard.
         let overriding = matches!(event, Event::Override);
-        let by_override = overriding
-            || (matches!(event, Event::GuardConfirmed) && self.nodes[node].override_held);
-        if matches!(event, Event::GuardConfirmed | Event::GuardRejected) {
-            self.nodes[node].override_held = false;
+        let override_paths: BTreeSet<NfcPath> = if overriding {
+            self.nodes[node].planner.out_of_sync().cloned().collect()
+        } else if matches!(event, Event::GuardConfirmed) {
+            std::mem::take(&mut self.nodes[node].override_held)
+        } else {
+            BTreeSet::new()
+        };
+        if matches!(event, Event::GuardRejected) {
+            self.nodes[node].override_held.clear();
         }
         let commands = self.nodes[node].planner.handle(now, event);
-        if by_override {
-            self.overrides.extend(
-                commands
-                    .iter()
-                    .filter_map(|command| match command {
-                        Command::SendBatch(batch) => Some(batch.records.iter().cloned()),
-                        _ => None,
-                    })
-                    .flatten(),
-            );
-        }
-        if overriding && self.nodes[node].planner.held_deletes().next().is_some() {
-            self.nodes[node].override_held = true;
+        self.overrides.extend(
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::SendBatch(batch) => Some(batch.records.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|record| override_paths.contains(&record.path))
+                .cloned(),
+        );
+        if overriding {
+            let held: BTreeSet<NfcPath> = self.nodes[node]
+                .planner
+                .held_deletes()
+                .filter(|path| override_paths.contains(*path))
+                .cloned()
+                .collect();
+            self.nodes[node].override_held = held;
         }
         if let Some(event) = traced {
             println!("[{}] {} <- {event}", self.steps, self.nodes[node].name);

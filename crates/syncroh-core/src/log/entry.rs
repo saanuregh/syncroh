@@ -147,6 +147,10 @@ pub struct SnapshotState {
     /// The head's root, which signs the snapshot.
     #[serde(with = "wire::public_key")]
     pub root: PublicKey,
+    /// How many snapshots lead to this one, itself included: one more than the newest
+    /// snapshot on its head's branch (or the log's start), 1 for the first. A device only
+    /// ever restarts from a higher one, so an older snapshot never replaces a newer one.
+    pub height: u64,
 }
 
 impl<S> EntryBodyOf<S> {
@@ -368,17 +372,22 @@ impl Entry {
     /// An unsigned entry for a log whose effective `approvals` is given: as [`Entry::new`],
     /// except that with `approvals` above 1 a change held to the approval threshold (a spec
     /// update, merge or admin revocation) is version 2 and its spec's `min_version` at least
-    /// 2, so it is checked under the M2 rules and only M2 devices take it.
+    /// 2, so it is checked under the M2 rules and only M2 devices take it. A spec that sets
+    /// `approvals` above 1 raises `min_version` the same way
+    /// ([`ClusterSpec::needed_for_approvals`]), so the threshold holds from that entry on.
     pub fn with_approvals(parent: LogHash, approvals: u32, mut body: EntryBody) -> Entry {
-        if approvals <= 1 {
-            return Entry::new(parent, body);
-        }
+        let held = approvals > 1;
         let version = match &mut body {
             EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => {
-                spec.min_version = spec.min_version.max(THRESHOLD_VERSION);
-                THRESHOLD_VERSION
+                let needed = if held {
+                    THRESHOLD_VERSION
+                } else {
+                    spec.needed_for_approvals()
+                };
+                spec.min_version = spec.min_version.max(needed);
+                needed
             }
-            EntryBody::AdminRevoke { .. } => THRESHOLD_VERSION,
+            EntryBody::AdminRevoke { .. } if held => THRESHOLD_VERSION,
             _ => FIRST_VERSION,
         };
         let mut entry = Entry::new(parent, body);

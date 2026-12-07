@@ -31,7 +31,11 @@
 //! error, never a reason to make a new identity, and a key that does not match the recorded
 //! fingerprint is refused. The key file path itself may change. One switch is allowed: from
 //! `KeyFile` to `Tpm` when the sealed key has the recorded fingerprint, which is how an
-//! existing key is moved into the TPM (decision 17).
+//! existing key is moved into the TPM (decision 17). The switch is recorded only by
+//! [`confirm_backend`] once the daemon is ready, which is also when the NixOS module deletes
+//! the plain key file. Until then the record still names `KeyFile`, so a sealed start that
+//! fails later leaves the admin free to turn the TPM off again and start from the intact key
+//! file.
 
 use std::fmt;
 use std::fs;
@@ -222,7 +226,7 @@ fn load_from(backend: KeyBackend, path: &Path, store: &Store) -> Result<DeviceKe
         return Ok(keys);
     };
     // The one allowed switch (decision 17): an existing key file moved into the TPM. It is
-    // read and checked below like any key before the new backend is recorded.
+    // read and checked below like any key; `confirm_backend` records it.
     let sealing = recorded.backend == KeyBackend::KeyFile && backend == KeyBackend::Tpm;
     if recorded.backend != backend && !sealing {
         return Err(KeyError::BackendChanged {
@@ -232,31 +236,57 @@ fn load_from(backend: KeyBackend, path: &Path, store: &Store) -> Result<DeviceKe
     }
     let seed = read_key_file(path).map_err(|error| missing_error(backend, path, error))?;
     let keys = DeviceKeys::from_seed(seed, backend);
-    let recorded_fp: [u8; 48] = recorded
-        .device
-        .as_slice()
-        .try_into()
-        .map_err(|_| KeyError::BadRecord)?;
-    let recorded_fp = Fingerprint::from_bytes(recorded_fp);
-    let found = keys.fingerprint()?;
-    if found != recorded_fp {
-        return Err(KeyError::WrongKey {
-            recorded: recorded_fp,
-            found,
-        });
-    }
+    let found = check_fingerprint(&recorded, keys.fingerprint()?)?;
     if sealing {
-        store.set_device_record(&DeviceRecord {
-            backend,
-            device: recorded.device,
-        })?;
         tracing::info!(
             fingerprint = %found,
-            "device key backend changed from {} to {backend}; the key is unchanged",
+            "device key loaded from the {backend}; the change from the {} is recorded once \
+             syncroh is ready",
             KeyBackend::KeyFile
         );
     }
     Ok(keys)
+}
+
+/// Records `backend`, which the key of `device` loaded from, once the node is ready with it:
+/// only the switch from `KeyFile` to `Tpm` is recorded here, as [`load`] recorded every other
+/// backend at first start. Blocks.
+pub fn confirm_backend(
+    store: &Store,
+    backend: KeyBackend,
+    device: Fingerprint,
+) -> Result<(), KeyError> {
+    let Some(recorded) = store.device_record::<DeviceRecord>()? else {
+        return Ok(());
+    };
+    if recorded.backend != KeyBackend::KeyFile || backend != KeyBackend::Tpm {
+        return Ok(());
+    }
+    check_fingerprint(&recorded, device)?;
+    store.set_device_record(&DeviceRecord {
+        backend,
+        device: recorded.device,
+    })?;
+    tracing::info!(
+        fingerprint = %device,
+        "device key backend changed from {} to {backend}; the key is unchanged",
+        KeyBackend::KeyFile
+    );
+    Ok(())
+}
+
+/// Refuses `found` unless it is the recorded device fingerprint.
+fn check_fingerprint(recorded: &DeviceRecord, found: Fingerprint) -> Result<Fingerprint, KeyError> {
+    let recorded: [u8; 48] = recorded
+        .device
+        .as_slice()
+        .try_into()
+        .map_err(|_| KeyError::BadRecord)?;
+    let recorded = Fingerprint::from_bytes(recorded);
+    if found != recorded {
+        return Err(KeyError::WrongKey { recorded, found });
+    }
+    Ok(found)
 }
 
 /// The error for a key that is not there: a hint to run the sealing unit for the TPM
@@ -542,190 +572,4 @@ fn create_owner_only(_: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn chmod(path: &Path, mode: u32) {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    /// A key file as systemd's `LoadCredential=` makes it: mode 0440 in the credentials
-    /// directory. It is accepted there and nowhere else, and only while the directory is closed
-    /// to writers other than its owner.
-    #[test]
-    fn systemd_credentials_may_be_group_readable() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let credentials = dir.path().join("credentials");
-        fs::create_dir(&credentials).unwrap();
-        let seed = Seed::from_bytes(&[5; 32]);
-        let key = credentials.join("device-key");
-        write_key_file(&key, &seed).unwrap();
-        chmod(&key, 0o440);
-        chmod(&credentials, 0o500);
-
-        let read = read_key_file_with(&key, Some(&credentials)).unwrap();
-        assert_eq!(read.as_bytes(), seed.as_bytes());
-
-        let error = read_key_file_with(&key, None).err().unwrap();
-        assert!(
-            matches!(error, KeyError::LoosePermissions { mode: 0o440, .. }),
-            "{error:?}"
-        );
-        let elsewhere = dir.path().join("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
-        let error = read_key_file_with(&key, Some(&elsewhere)).err().unwrap();
-        assert!(
-            matches!(error, KeyError::LoosePermissions { .. }),
-            "{error:?}"
-        );
-
-        // A symlink from outside that resolves into the directory is the credential itself.
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&key, &link).unwrap();
-        assert!(read_key_file_with(&link, Some(&credentials)).is_ok());
-
-        chmod(&credentials, 0o770);
-        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
-        assert!(
-            matches!(error, KeyError::CredentialRefused { .. }),
-            "{error:?}"
-        );
-        chmod(&credentials, 0o700);
-
-        chmod(&key, 0o444);
-        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
-        assert!(
-            matches!(error, KeyError::CredentialRefused { .. }),
-            "{error:?}"
-        );
-        chmod(&key, 0o460);
-        let error = read_key_file_with(&key, Some(&credentials)).err().unwrap();
-        assert!(
-            matches!(error, KeyError::CredentialRefused { .. }),
-            "{error:?}"
-        );
-    }
-
-    fn key(dir: &Path, name: &str, byte: u8) -> PathBuf {
-        let path = dir.join(name);
-        write_key_file(&path, &Seed::from_bytes(&[byte; 32])).unwrap();
-        path
-    }
-
-    fn recorded_backend(store: &Store) -> KeyBackend {
-        store
-            .device_record::<DeviceRecord>()
-            .unwrap()
-            .unwrap()
-            .backend
-    }
-
-    /// Moving an existing key into the TPM (decision 17): the sealed copy of the same key is
-    /// accepted and its backend recorded, after which the plain file is a backend switch.
-    #[test]
-    fn key_file_moves_to_tpm_with_the_same_key() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("index")).unwrap();
-        let plain = key(dir.path(), "plain.key", 7);
-        let before = load_from(KeyBackend::KeyFile, &plain, &store).unwrap();
-        let sealed = key(dir.path(), TPM_CREDENTIAL_NAME, 7);
-
-        let after = load_from(KeyBackend::Tpm, &sealed, &store).unwrap();
-        assert_eq!(after.backend(), KeyBackend::Tpm);
-        assert_eq!(after.fingerprint().unwrap(), before.fingerprint().unwrap());
-        assert_eq!(recorded_backend(&store), KeyBackend::Tpm);
-        assert!(load_from(KeyBackend::Tpm, &sealed, &store).is_ok());
-
-        let error = load_from(KeyBackend::KeyFile, &plain, &store).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                KeyError::BackendChanged {
-                    recorded: KeyBackend::Tpm,
-                    configured: KeyBackend::KeyFile
-                }
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn tpm_with_another_key_is_refused() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("index")).unwrap();
-        let plain = key(dir.path(), "plain.key", 7);
-        load_from(KeyBackend::KeyFile, &plain, &store).unwrap();
-        let sealed = key(dir.path(), TPM_CREDENTIAL_NAME, 8);
-
-        let error = load_from(KeyBackend::Tpm, &sealed, &store).unwrap_err();
-        assert!(matches!(error, KeyError::WrongKey { .. }), "{error:?}");
-        assert_eq!(recorded_backend(&store), KeyBackend::KeyFile);
-    }
-
-    /// Only a key file moves to the TPM; the state directory's own key does not.
-    #[test]
-    fn state_directory_key_does_not_move_to_tpm() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("index")).unwrap();
-        let created = load_from(KeyBackend::File, &dir.path().join(KEY_FILE_NAME), &store).unwrap();
-        let sealed = dir.path().join(TPM_CREDENTIAL_NAME);
-        write_key_file(&sealed, &created.seed).unwrap();
-
-        let error = load_from(KeyBackend::Tpm, &sealed, &store).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                KeyError::BackendChanged {
-                    recorded: KeyBackend::File,
-                    configured: KeyBackend::Tpm
-                }
-            ),
-            "{error:?}"
-        );
-        assert_eq!(recorded_backend(&store), KeyBackend::File);
-    }
-
-    /// A missing sealed key is a hard error naming the sealing unit, never a new key.
-    #[test]
-    fn missing_tpm_credential_names_the_sealing_unit() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("index")).unwrap();
-        let sealed = dir.path().join(TPM_CREDENTIAL_NAME);
-
-        let error = load_from(KeyBackend::Tpm, &sealed, &store).unwrap_err();
-        let text = error.to_string();
-        assert!(
-            matches!(error, KeyError::TpmCredentialMissing { .. }),
-            "{error:?}"
-        );
-        assert!(text.contains("syncroh-keyseal.service"), "{text}");
-        assert!(text.contains("never creates"), "{text}");
-        assert!(!sealed.exists());
-        assert!(store.device_record::<DeviceRecord>().unwrap().is_none());
-
-        let plain = key(dir.path(), "plain.key", 7);
-        load_from(KeyBackend::KeyFile, &plain, &store).unwrap();
-        load_from(KeyBackend::Tpm, &key(dir.path(), "sealed", 7), &store).unwrap();
-        let error = load_from(KeyBackend::Tpm, &sealed, &store).unwrap_err();
-        assert!(
-            matches!(error, KeyError::TpmCredentialMissing { .. }),
-            "{error:?}"
-        );
-
-        let device = DeviceConfig {
-            name: "a".to_owned(),
-            key_file: None,
-            key_backend: KeySource::Tpm,
-        };
-        let error = key_location_with(dir.path(), &device, None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("CREDENTIALS_DIRECTORY is not set"),
-            "{error}"
-        );
-        let (backend, path) = key_location_with(dir.path(), &device, Some(dir.path())).unwrap();
-        assert_eq!((backend, path), (KeyBackend::Tpm, sealed));
-    }
-}
+mod tests;

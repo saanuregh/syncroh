@@ -4,6 +4,7 @@
 
 //! Known limits [`crate::check::converged`] leaves out, each as narrow as its cause.
 
+use crate::check::same_but_sequence;
 use crate::planner_support::*;
 use crate::sim::Sim;
 use syncroh_core::index::LocalState;
@@ -45,14 +46,8 @@ pub(crate) fn unpublishable_result(
     let Some(agreed) = rest.first() else {
         return false;
     };
-    // A base signs records again under new sequences (M2 decision 2).
     let same_record = |a: &Option<FileRecord>, b: &Option<FileRecord>| match (a, b) {
-        (Some(a), Some(b)) => {
-            FileRecord {
-                sequence: b.sequence,
-                ..a.clone()
-            } == *b
-        }
+        (Some(a), Some(b)) => same_but_sequence(a, b),
         _ => a == b,
     };
     !skipped.is_empty()

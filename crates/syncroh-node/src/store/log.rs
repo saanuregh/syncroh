@@ -98,6 +98,21 @@ fn starts_from_snapshot(
     Ok(matches!(entry.body, EntryBody::Snapshot { .. }))
 }
 
+/// Whether a stored entry has an entry version above `version`, for the format roll-back:
+/// an older build cannot decode it.
+pub(super) fn holds_entries_above(
+    txn: &WriteTransaction,
+    version: u32,
+) -> Result<bool, StoreError> {
+    for row in txn.open_table(LOG_ENTRIES)?.iter()? {
+        let entry = Entry::from_bytes(unwrap(LOG_ENTRIES_NAME, row?.1.value())?)?;
+        if entry.version > version {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the log in a write transaction starts from a snapshot, for the format roll-back.
 pub(super) fn log_starts_from_snapshot(txn: &WriteTransaction) -> Result<bool, StoreError> {
     starts_from_snapshot(&txn.open_table(LOG_ORDER)?, &txn.open_table(LOG_ENTRIES)?)

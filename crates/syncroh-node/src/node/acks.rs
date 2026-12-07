@@ -7,7 +7,9 @@
 //!
 //! What the other members acknowledged goes to each folder's planner as `Event::Acks` when it
 //! changed, and at least every [`ACK_EVERY`], so the planner compacts and prunes (M2 decisions
-//! 2 to 5). A member silent past the spec's absence limit is marked absent there.
+//! 2 to 5). A member silent past the spec's absence limit is marked absent there. The stored
+//! acknowledgements are read again only after one from a peer changed them, or the spec
+//! changed, and every [`ACK_EVERY`], when absence may have changed.
 //!
 //! Right after each save, a folder whose committed progress changed sends a new
 //! acknowledgement, at most every [`ACK_EVERY`]; the first after the folder starts goes at
@@ -37,6 +39,8 @@ const DAY_S: u64 = 24 * 60 * 60;
 pub(super) struct AcksFed {
     acks: Vec<MemberAck>,
     at: Instant,
+    /// Stored acknowledgements or the members changed since; read them again.
+    stale: bool,
 }
 
 /// The acknowledgement a folder last sent.
@@ -120,7 +124,8 @@ impl Engine {
 impl Engine {
     /// Hands each running folder's planner what the folder's other current members
     /// acknowledged, when that changed, at least every [`ACK_EVERY`], and always when `synced`
-    /// (a `sync_once` call is answered).
+    /// (a `sync_once` call is answered). Reads the store only for a folder never fed, marked
+    /// by [`Engine::acks_changed`], due, or `synced`.
     pub(super) async fn feed_acks(&mut self, synced: bool) {
         if !self.enrolled {
             return;
@@ -130,7 +135,14 @@ impl Engine {
         let running: Vec<String> = self
             .folders
             .iter()
-            .filter(|(_, runtime)| runtime.planner.is_some())
+            .filter(|(_, runtime)| {
+                runtime.planner.is_some()
+                    && (synced
+                        || runtime
+                            .acks_fed
+                            .as_ref()
+                            .is_none_or(|fed| fed.stale || fed.at.elapsed() >= ACK_EVERY))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in running {
@@ -165,13 +177,31 @@ impl Engine {
                     .as_ref()
                     .is_none_or(|fed| fed.acks != acks || fed.at.elapsed() >= ACK_EVERY);
             if !due {
+                if let Some(fed) = runtime.acks_fed.as_mut() {
+                    fed.stale = false;
+                }
                 continue;
             }
             runtime.acks_fed = Some(AcksFed {
                 acks: acks.clone(),
                 at: Instant::now(),
+                stale: false,
             });
             self.feed(&id, Event::Acks(acks)).await;
+        }
+    }
+}
+
+impl Engine {
+    /// The stored acknowledgements of `folder`, or the members counted, changed: the next
+    /// [`Engine::feed_acks`] reads them again.
+    pub(super) fn acks_changed(&mut self, folder: &str) {
+        if let Some(fed) = self
+            .folders
+            .get_mut(folder)
+            .and_then(|runtime| runtime.acks_fed.as_mut())
+        {
+            fed.stale = true;
         }
     }
 }

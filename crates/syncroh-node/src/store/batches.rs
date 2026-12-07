@@ -44,10 +44,20 @@ pub enum BatchOutcome {
 }
 
 /// Keeps a (folder, author, epoch) free of overlapping batches, so every sequence has one
-/// batch and [`from`] finds it.
-pub(super) fn put(txn: &WriteTransaction, batch: &SignedBatch) -> Result<BatchOutcome, StoreError> {
+/// batch and [`from`] finds it. `bases_table` is whether `batch_bases` may exist; without it
+/// no base replaced anything.
+pub(super) fn put(
+    txn: &WriteTransaction,
+    batch: &SignedBatch,
+    bases_table: bool,
+) -> Result<BatchOutcome, StoreError> {
     let (folder, author) = (batch.folder.as_str(), batch.author.as_bytes());
-    if replaced_through(txn, folder, author)?.is_some_and(|replaced| batch.epoch <= replaced) {
+    let replaced = if bases_table {
+        replaced_through(txn, folder, author)?
+    } else {
+        None
+    };
+    if replaced.is_some_and(|replaced| batch.epoch <= replaced) {
         return Ok(BatchOutcome::Replaced);
     }
     let mut table = txn.open_table(BATCHES)?;
@@ -75,9 +85,6 @@ fn replaced_through(
     folder: &str,
     author: &[u8; FINGERPRINT_LEN],
 ) -> Result<Option<u64>, StoreError> {
-    if !has_bases(txn)? {
-        return Ok(None);
-    }
     let table = txn.open_table(BATCH_BASES)?;
     let newest = table
         .range((folder, author, 0, 0)..=(folder, author, u64::MAX, u64::MAX))?
@@ -87,12 +94,6 @@ fn replaced_through(
         .map(|(_, value)| decode::<BaseInfo>(BATCH_BASES_NAME, value.value()))
         .transpose()
         .map(|base| base.map(|base| base.replaced_epoch))
-}
-
-fn has_bases(txn: &WriteTransaction) -> Result<bool, StoreError> {
-    Ok(txn
-        .list_tables()?
-        .any(|table| redb::TableHandle::name(&table) == BATCH_BASES_NAME))
 }
 
 /// Moves the author's batches of epochs up to `through` to the archive, where nothing serves
@@ -171,7 +172,7 @@ pub(super) fn remove_folder(txn: &WriteTransaction, folder: &str) -> Result<(), 
     let high = (folder, &[0xff; FINGERPRINT_LEN], u64::MAX, u64::MAX);
     txn.open_table(BATCHES)?
         .retain_in(low..=high, |_, _| false)?;
-    if has_bases(txn)? {
+    if super::table_exists(txn, BATCH_BASES_NAME)? {
         txn.open_table(BATCH_BASES)?
             .retain_in(low..=high, |_, _| false)?;
     }

@@ -29,6 +29,7 @@ mod guard_lift;
 mod history;
 mod lifecycle;
 mod limits;
+mod narrow_checks;
 mod net;
 mod ops;
 mod review;

@@ -8,11 +8,11 @@
 //! [`Node::apply_root_signed`], which verifies them through the log like any other entry.
 
 use syncroh_core::crypto::Fingerprint;
-use syncroh_core::log::{Accepted, Entry, EntryBody, Log, LogError, LogHash};
+use syncroh_core::log::{Accepted, Entry, EntryBody, Log, LogHash, check_base};
 use syncroh_core::spec::ClusterSpec;
 
 use super::control::Control;
-use super::rotation::gate_below;
+use super::rotation::{gate_below, stored_log};
 use super::{Node, NodeError};
 use crate::transport::blocking;
 
@@ -36,10 +36,11 @@ impl Node {
     /// be known: this device's own, or one stored when that device's hello verified.
     pub async fn admin_plan(&self, spec: &ClusterSpec) -> Result<AdminPlan, NodeError> {
         let (store, root, own) = (self.store.clone(), self.root, self.key.public());
+        let refused = self.transport.refused_late();
         let spec = spec.clone();
         blocking(move || {
-            let log = Log::verify_from_root(&root, &store.log_entries()?)?;
-            let head = check_base(&log, &spec)?;
+            let log = stored_log(&store, &root, refused)?;
+            let head = checked_head(&log, &spec)?;
             let certified = log.current_spec().admins;
             let mut certificates = Vec::new();
             for name in &spec.admins {
@@ -87,11 +88,10 @@ impl Node {
         let gate = self.version_gate(spec.min_version);
         self.refuse_while_frozen()?;
         let _applying = self.applying.lock().await;
-        let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
-        let appended = blocking(move || -> Result<Vec<Entry>, NodeError> {
-            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
-            check_base(&log, &spec)?;
-            gate_below(&log, spec.min_version, gate)?;
+        let key = self.key.clone();
+        let build = move |log: &mut Log| -> Result<Vec<Entry>, NodeError> {
+            checked_head(log, &spec)?;
+            gate_below(log, spec.min_version, gate)?;
             let (last, certificates) = match entries.split_last() {
                 Some((last, rest)) if matches!(last.body, EntryBody::SpecUpdate { .. }) => {
                     (Some(last.clone()), rest.to_vec())
@@ -105,7 +105,7 @@ impl Node {
                         "only admin certificates may come before the spec update",
                     ));
                 }
-                extend(&mut log, &entry)?;
+                extend(log, &entry)?;
                 appended.push(entry);
             }
             match last {
@@ -119,7 +119,7 @@ impl Node {
                             "the signed spec update is not the spec being applied",
                         ));
                     }
-                    extend(&mut log, &entry)?;
+                    extend(log, &entry)?;
                     appended.push(entry);
                 }
                 None => {
@@ -127,11 +127,10 @@ impl Node {
                     appended.push(log.apply(spec, &key)?);
                 }
             }
-            store.put_log_entries(&appended)?;
             Ok(appended)
-        })
-        .await?;
-        if self.transport.reload_log().await? {
+        };
+        let (appended, update) = self.transport.append_own(build).await?;
+        if update.spec_changed {
             let spec = self.transport.spec();
             let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
         }
@@ -139,14 +138,11 @@ impl Node {
     }
 }
 
-/// The spec's base must be the current head (decision 50); returns the head.
-fn check_base(log: &Log, spec: &ClusterSpec) -> Result<LogHash, NodeError> {
+/// The log head, which must be the spec's base (decision 50).
+fn checked_head(log: &Log, spec: &ClusterSpec) -> Result<LogHash, NodeError> {
     let head = log.head();
-    match spec.base {
-        None => Err(LogError::MissingBase.into()),
-        Some(base) if base != head => Err(LogError::StaleBase { base, head }.into()),
-        Some(_) => Ok(head),
-    }
+    check_base(spec, head)?;
+    Ok(head)
 }
 
 /// Accepts `entry`, which must move the head forward.

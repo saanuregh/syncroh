@@ -4,8 +4,8 @@
 
 //! `cluster snapshot` (plan M2 decisions 13, 14): the node builds the snapshot of the log
 //! head, the CLI signs it with the root key rebuilt from the recovery words in its own
-//! process, and the node appends it, which prunes the entries before it into the log archive
-//! in the same commit.
+//! process, and the node appends it through the transport's log, which prunes the entries
+//! before it into the log archive in the same commit.
 
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::{Entry, EntryBody, Log, SNAPSHOT_VERSION};
@@ -13,7 +13,6 @@ use syncroh_core::log::{Entry, EntryBody, Log, SNAPSHOT_VERSION};
 use super::admin::extend;
 use super::rotation::gate_below;
 use super::{Node, NodeError};
-use crate::transport::blocking;
 
 /// What `cluster snapshot` must sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,17 +52,13 @@ impl Node {
         let gate = self.version_gate(SNAPSHOT_VERSION);
         self.refuse_while_frozen()?;
         let _applying = self.applying.lock().await;
-        let (store, root) = (self.store.clone(), self.root);
-        let archived = blocking(move || -> Result<usize, NodeError> {
-            let mut log = Log::verify_from_root(&root, &store.log_entries()?)?;
-            gate_below(&log, SNAPSHOT_VERSION, gate)?;
+        let build = move |log: &mut Log| -> Result<Vec<Entry>, NodeError> {
+            gate_below(log, SNAPSHOT_VERSION, gate)?;
             log.snapshot()?;
-            extend(&mut log, &entry)?;
-            let kept: Vec<Entry> = log.entries().cloned().collect();
-            Ok(store.rebase_log(&kept, &[])?)
-        })
-        .await?;
-        self.transport.reload_log().await?;
-        Ok(archived)
+            extend(log, &entry)?;
+            Ok(vec![entry])
+        };
+        let (_, update) = self.transport.append_own(build).await?;
+        Ok(update.archived)
     }
 }

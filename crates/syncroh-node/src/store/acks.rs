@@ -54,14 +54,24 @@ pub struct StoredAck {
     pub heard_s: u64,
     /// The highest sequence acknowledged per author and epoch, sorted.
     pub progress: Vec<AckedProgress>,
-    /// The acknowledgement that last raised a stored value, passed on to peers.
+    /// The latest-signed acknowledgement stored, which new sessions are offered.
     pub latest: SignedAck,
 }
 
-/// Stores the maxima `ack` raises. An older acker epoch than the stored one is ignored; a newer
-/// one replaces every row of the acker. Returns whether a stored value rose (a sequence, the
-/// epoch or the heard time); only then is the acknowledgement worth passing on.
-pub(super) fn put(txn: &WriteTransaction, ack: &SignedAck, now_s: u64) -> Result<bool, StoreError> {
+/// Stores the maxima `ack` raises, for authors `is_device` accepts (the spec's devices), so a
+/// member cannot make its peers keep rows for made-up authors. An older acker epoch than the
+/// stored one is ignored; a newer one replaces every row of the acker. Returns whether the
+/// acknowledgement is new: it raised a stored sequence or the epoch, or was signed after the
+/// stored latest one. Only then is it worth passing on, and only a later-signed one becomes
+/// the latest, which new sessions are offered. The heard time is the signing time capped at
+/// `now_s`, so a clock ahead cannot keep a member present; it takes no part in deciding what
+/// is new, or an acknowledgement from ahead would be new again every second.
+pub(super) fn put(
+    txn: &WriteTransaction,
+    ack: &SignedAck,
+    now_s: u64,
+    is_device: impl Fn(&Fingerprint) -> bool,
+) -> Result<bool, StoreError> {
     let folder = ack.folder.as_str();
     let acker = ack.acker.as_bytes();
     let mut ackers = txn.open_table(ACKERS)?;
@@ -70,16 +80,17 @@ pub(super) fn put(txn: &WriteTransaction, ack: &SignedAck, now_s: u64) -> Result
         None => None,
     };
     let mut acks = txn.open_table(ACKS)?;
-    let mut raised = match &stored {
+    let stored = match stored {
         Some(row) if row.acker_epoch > ack.acker_epoch => return Ok(false),
-        Some(row) if row.acker_epoch == ack.acker_epoch => false,
+        Some(row) if row.acker_epoch == ack.acker_epoch => Some(row),
         Some(_) => {
             remove_acker(&mut acks, folder, acker)?;
-            true
+            None
         }
-        None => true,
+        None => None,
     };
-    for entry in &ack.progress {
+    let mut raised = false;
+    for entry in ack.progress.iter().filter(|entry| is_device(&entry.author)) {
         let key = (folder, acker, entry.author.as_bytes(), entry.epoch);
         let higher = match acks.get(key)? {
             Some(bytes) => decode::<AckValue>(ACKS_NAME, bytes.value())?.next_seq < entry.next_seq,
@@ -95,20 +106,29 @@ pub(super) fn put(txn: &WriteTransaction, ack: &SignedAck, now_s: u64) -> Result
         }
     }
     let heard_s = ack.issued_s.min(now_s);
-    let stored_heard = stored
-        .as_ref()
-        .filter(|row| row.acker_epoch == ack.acker_epoch)
-        .map(|row| row.heard_s);
-    raised |= stored_heard.is_none_or(|before| heard_s > before);
-    if raised {
-        let row = AckerRow {
+    let row = match stored {
+        None => AckerRow {
             acker_epoch: ack.acker_epoch,
-            heard_s: stored_heard.map_or(heard_s, |before| before.max(heard_s)),
+            heard_s,
             latest: ack.clone(),
-        };
-        ackers.insert((folder, acker), encode(&row)?.as_slice())?;
-    }
-    Ok(raised)
+        },
+        Some(row) => {
+            if !raised && ack.issued_s <= row.latest.issued_s {
+                return Ok(false);
+            }
+            if ack.issued_s < row.latest.issued_s {
+                // Older, but it raised a sequence, which the rows above now hold.
+                return Ok(true);
+            }
+            AckerRow {
+                heard_s: row.heard_s.max(heard_s),
+                latest: ack.clone(),
+                ..row
+            }
+        }
+    };
+    ackers.insert((folder, acker), encode(&row)?.as_slice())?;
+    Ok(true)
 }
 
 /// Every acker's stored acknowledgements of `folder`, by acker.
@@ -178,10 +198,7 @@ pub(super) fn retain(
 
 /// Removes every acknowledgement of `folder`. Does nothing in a store without the tables.
 pub(super) fn remove_folder(txn: &WriteTransaction, folder: &str) -> Result<(), StoreError> {
-    let has_tables = txn
-        .list_tables()?
-        .any(|table| redb::TableHandle::name(&table) == ACKS_NAME);
-    if has_tables {
+    if super::table_exists(txn, ACKS_NAME)? {
         retain(txn, |row_folder, _| row_folder != folder)?;
     }
     Ok(())

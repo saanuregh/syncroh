@@ -197,6 +197,8 @@ pub enum SessionEvent {
         folder: String,
         denied: bool,
     },
+    /// An acknowledgement from a peer changed what is stored of `folder`'s acknowledgements.
+    AcksChanged { folder: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -381,7 +383,15 @@ impl Transport {
     /// storing what arrived just before.
     pub async fn wait_released(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
-        while Arc::strong_count(&self.shared) > 1 && Instant::now() < deadline {
+        while Arc::strong_count(&self.shared) > 1 {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    holders = Arc::strong_count(&self.shared) - 1,
+                    "session tasks still hold the transport after {limit:?}; stopping without \
+                     waiting for them"
+                );
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }

@@ -18,6 +18,11 @@
 //! send-only member holds the tombstone out of sync rather than committing it, so its
 //! acknowledgement stays below it.
 //!
+//! Nothing is pruned or cleaned up while this device remembers a refused batch: a policy
+//! change fetches it again, and it may hold a live version the dropped record replaced, at a
+//! path it does not name ([`super::RefusedBatch`] keeps only the first refused path). A base
+//! that replaces the batch's epoch drops the entry.
+//!
 //! A path whose sources were all replaced by complete bases that left it out is an orphan:
 //! none of the authors that wrote it still states it, because a newer record replaced it or
 //! its tombstone was pruned. The base is the author's full state, so the index drops it, and a
@@ -155,7 +160,7 @@ impl Planner {
 
     /// Prunes the tombstones that are safe to drop and cleans up orphans; see the module.
     pub(super) fn prune_history(&mut self, now: Duration, out: &mut Vec<Command>) {
-        if self.phase != Phase::Running || self.member_acks.is_none() {
+        if self.phase != Phase::Running || self.member_acks.is_none() || !self.refused.is_empty() {
             return;
         }
         let counted = self.counted_members();

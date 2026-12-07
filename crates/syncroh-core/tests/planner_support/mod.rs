@@ -28,6 +28,7 @@ pub const SECOND: i64 = 1_000_000_000;
 
 #[path = "../common/mod.rs"]
 mod common;
+pub mod compact;
 pub use common::key;
 
 pub fn at(seconds: u64) -> Duration {

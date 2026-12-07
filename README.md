@@ -119,8 +119,11 @@ What the module does:
   key file may stay root-owned, as sops-nix and agenix create it.
 - With `tpm.enable = true`, seals the device key into the TPM (`systemd-creds`, no PCR binding
   unless you list `tpm.pcrs`): a root `syncroh-keyseal` unit seals `keyFile`, keeping the
-  device's identity, or a fresh key, and removes the plain file once syncroh started from the
-  sealed one. Older plaintext copies may remain in backups, and a secret manager that recreates
+  device's identity, or a fresh key, and removes the plain file once syncroh is ready with the
+  sealed one, and only while it still holds the sealed key (checked against
+  `/var/lib/syncroh-key/device-key.sha384`); a `keyFile` holding a different key is kept, with a
+  warning. Until that first ready start, turning `tpm.enable` off again goes back to the key
+  file. Older plaintext copies may remain in backups, and a secret manager that recreates
   `keyFile` on every activation keeps recreating it (it is removed again). If the TPM is
   cleared or replaced, add the machine as a new device; there is no key backup. `device key`
   then needs the running daemon.

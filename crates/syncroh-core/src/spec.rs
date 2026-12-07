@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{FINGERPRINT_LEN, Fingerprint};
-use crate::log::LogHash;
+use crate::log::{LogHash, THRESHOLD_VERSION};
 use crate::wire;
 
 pub const SPEC_FORMAT: u32 = 1;
@@ -63,6 +63,8 @@ pub enum SpecError {
     SendOnlyNeedsVersion,
     #[error("approvals must be at least 1, got {0}")]
     InvalidApprovals(u32),
+    #[error("approvals above 1 need min_version {THRESHOLD_VERSION} or above")]
+    ApprovalsNeedVersion,
     #[error("min_version must be at least 1")]
     InvalidMinVersion,
     #[error("absence_limit_days must be at least 1")]
@@ -257,8 +259,9 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
         min_version: raw.min_version,
         absence_limit_days: raw.absence_limit_days,
     };
-    // Version-1 log entries cannot carry `send_only` or another absence limit, so using them
-    // raises the version every member must run, as `diff` then shows.
+    // Version-1 log entries cannot carry `send_only` or another absence limit, and M1 devices
+    // do not hold entries to `approvals`, so using them raises the version every member must
+    // run, as `diff` then shows.
     if spec
         .folders
         .iter()
@@ -266,6 +269,9 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
         || spec.absence_limit_days != DEFAULT_ABSENCE_LIMIT_DAYS
     {
         spec.min_version = spec.min_version.max(SEND_ONLY_VERSION);
+    }
+    if spec.approvals > 1 {
+        spec.min_version = spec.min_version.max(THRESHOLD_VERSION);
     }
     spec.validate()?;
     Ok(spec)
@@ -312,9 +318,29 @@ impl ClusterSpec {
         self.devices.iter().find(|device| device.name == name)
     }
 
+    /// The `min_version` that `approvals` needs: [`THRESHOLD_VERSION`] above 1, since only
+    /// entries of that version are held to approval thresholds.
+    pub fn needed_for_approvals(&self) -> u32 {
+        if self.approvals > 1 {
+            THRESHOLD_VERSION
+        } else {
+            1
+        }
+    }
+
     /// Checks every rule `parse_spec_dir` checks; log entries decoded from the network go through
     /// this too.
     pub fn validate(&self) -> Result<(), SpecError> {
+        self.validate_as_version_one()?;
+        if self.min_version < self.needed_for_approvals() {
+            return Err(SpecError::ApprovalsNeedVersion);
+        }
+        Ok(())
+    }
+
+    /// [`ClusterSpec::validate`] as M1 ran it for specs of version-1 log entries, which may hold
+    /// `approvals` above 1 without `min_version`: stored M1 logs keep verifying.
+    pub fn validate_as_version_one(&self) -> Result<(), SpecError> {
         if self.format != SPEC_FORMAT {
             return Err(SpecError::UnknownFormat(self.format));
         }

@@ -166,7 +166,7 @@ impl Sim {
     }
 
     /// Whether `record`'s author lost write access to its path during the run.
-    fn lost_write(&self, record: &FileRecord) -> bool {
+    pub fn lost_write(&self, record: &FileRecord) -> bool {
         self.lost_write.iter().any(|(device, everywhere)| {
             *device == record.modified_by && (*everywhere || record.path.as_str().starts_with('d'))
         })

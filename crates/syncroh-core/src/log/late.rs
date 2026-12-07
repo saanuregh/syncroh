@@ -10,7 +10,7 @@
 //! like any concurrent entry (decision 50), when it is root-signed or a revocation (an
 //! `AdminRevoke`, or a spec update that only removes) by the root or an admin at the snapshot.
 //! Any other late entry whose signatures verify is refused, and cluster changes freeze until
-//! a merge arrives. An entry whose signers are not the root or admins at the snapshot, or whose
+//! a merge that names it arrives. An entry whose signers are not the root or admins at the snapshot, or whose
 //! parent this device never held, cannot be checked here and is ignored; on a device that
 //! still holds its history it is inert or freezes cluster changes, and the merge that resolves
 //! that arrives here as a merge whose other parent is missing, which is checked on its first
@@ -44,8 +44,9 @@ impl Log {
 
     /// Where `entry` goes. In a log from genesis every parent must be stored. In a log from a
     /// snapshot, a missing first parent makes a late entry when this device pruned it (or
-    /// `stored`: it accepted the entry before), and a merge whose other parent is missing
-    /// builds on its first parent alone.
+    /// `stored`: it accepted the entry before). A merge whose other parent is missing builds
+    /// on its first parent alone in a log from a snapshot, and in any log when it names a
+    /// refused entry.
     pub(super) fn place(&self, entry: &Entry, stored: bool) -> Result<Place, LogError> {
         let snapshot_log = self.base.is_some();
         let Some(&first) = self.index.get(&entry.parent) else {
@@ -61,7 +62,7 @@ impl Log {
         if let EntryBody::Merge { other_parent, .. } = &entry.body {
             match self.index.get(other_parent) {
                 Some(&other) => parents.push(other),
-                None if snapshot_log => {}
+                None if snapshot_log || self.refused_late.contains(other_parent) => {}
                 None => return Err(LogError::UnknownParent(*other_parent)),
             }
         }
@@ -120,7 +121,7 @@ impl Log {
         !self.refused_late.is_empty()
     }
 
-    /// A refused late entry, if any; a merge naming it lifts the freeze.
+    /// A refused late entry, if any; a merge naming it lifts the freeze it caused.
     pub fn refused_late(&self) -> Option<LogHash> {
         self.refused_late.first().copied()
     }

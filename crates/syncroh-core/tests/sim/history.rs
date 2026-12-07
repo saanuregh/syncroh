@@ -31,6 +31,9 @@ pub struct Tombstone {
     pub committed: BTreeSet<usize>,
     /// Every node that counted at the time had committed it.
     pub settled: bool,
+    /// Nodes absent past the limit that had not committed it when it settled: a delete they
+    /// missed may come back on them (the known limit of decision 4).
+    pub missed: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -39,8 +42,6 @@ pub struct History {
     pub acks: Vec<BTreeMap<Fingerprint, Heard>>,
     /// Nodes peers stopped counting since an `Absent` op, until one of their acks arrives.
     pub absent_now: BTreeSet<usize>,
-    /// Nodes that were absent past the limit at some point: the known limit of decision 4.
-    pub was_absent: BTreeSet<usize>,
     pub tombstones: Vec<Tombstone>,
     /// How many of `Sim::published` were looked at for tombstones.
     pub published_seen: usize,
@@ -181,7 +182,6 @@ impl Sim {
         }
         if days > u64::from(self.spec.absence_limit_days) {
             self.history.absent_now.insert(node);
-            self.history.was_absent.insert(node);
         }
     }
 
@@ -215,6 +215,7 @@ impl Sim {
                 record,
                 committed: BTreeSet::new(),
                 settled: false,
+                missed: BTreeSet::new(),
             }));
         let planner = &self.nodes[node].planner;
         let counted: Vec<usize> = (0..self.nodes.len())
@@ -233,6 +234,14 @@ impl Sim {
             tombstone.settled = counted
                 .iter()
                 .all(|index| tombstone.committed.contains(index));
+            if tombstone.settled {
+                tombstone.missed = self
+                    .history
+                    .absent_now
+                    .difference(&tombstone.committed)
+                    .copied()
+                    .collect();
+            }
         }
     }
 

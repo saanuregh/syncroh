@@ -61,6 +61,8 @@ fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
 
 /// Refused once the log starts from a snapshot: version 1 cannot read it, and putting the
 /// archived entries back would lose every entry after the snapshot, revocations included.
+/// Refused while any stored log entry has entry version 2 (a root rotation, or a spec with
+/// `min_version` above 1), which version 1 cannot decode.
 /// Refused too once compaction archived batches or a base was stored (M2 decision 2): version
 /// 1 would serve a base without its marker, which no peer can verify, and would take the
 /// replaced epochs again. A send-only device's out-of-sync records become pending records.
@@ -69,6 +71,9 @@ fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
 fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
     if super::log::log_starts_from_snapshot(txn)? {
         return Err(StoreError::LogSnapshotTooNew(1));
+    }
+    if super::log::holds_entries_above(txn, syncroh_core::log::FIRST_VERSION)? {
+        return Err(StoreError::LogEntryTooNew(1));
     }
     if super::archive::holds_compacted_batches(txn)? {
         return Err(StoreError::CompactedTooNew(1));
@@ -156,10 +161,7 @@ fn run_step(
 }
 
 fn stored_version(txn: &WriteTransaction) -> Result<Option<u32>, StoreError> {
-    let has_meta = txn
-        .list_tables()?
-        .any(|table| redb::TableHandle::name(&table) == META_NAME);
-    if !has_meta {
+    if !super::table_exists(txn, META_NAME)? {
         return Ok(None);
     }
     meta::version_in(&txn.open_table(META)?).map(Some)

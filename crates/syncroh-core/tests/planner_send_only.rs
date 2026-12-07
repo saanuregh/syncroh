@@ -470,3 +470,68 @@ fn override_leaves_names_this_device_cannot_hold() {
     assert!(sent(&commands).is_empty(), "{commands:?}");
     assert_eq!(listed(&local), ["B.jpg", "aux.txt"]);
 }
+
+/// As above, but the spec stops making the device send-only while it is down: restoring
+/// under the new spec follows the same rules, so the local file becomes a conflict copy.
+#[test]
+fn unpublished_file_restored_after_leaving_send_only_follows_the_reset_rules() {
+    let world = World::new();
+    let mut local = send_only(&world, GuardSettings::default());
+    local.handle(at(0), Event::IndexReset { epoch: 2 });
+    let own_before = record(&world.local, "a.jpg", Some(2), 10);
+    local.handle(
+        at(1),
+        batch_in(&world, &world.local, 1, 1, vec![own_before.clone()]),
+    );
+    local.handle(at(2), Event::PullDone { answered: 1 });
+    let commands = local.handle(at(3), full_scan(vec![file("a.jpg", 1, 10)]));
+    assert!(sent(&commands).is_empty(), "{commands:?}");
+    assert_eq!(listed(&local), ["a.jpg"]);
+
+    let state = local.state();
+    let (mut local, commands) = Planner::restore(
+        world.config(),
+        world.local.clone(),
+        &world.spec(Vec::new()),
+        state,
+    );
+    let mut all = drive(&mut local, 4, commands);
+    let commands = local.handle(at(5), full_scan(vec![file("a.jpg", 1, 10)]));
+    all.extend(drive(&mut local, 5, commands));
+    let placed = replaces(&all);
+    assert_eq!(placed.len(), 1, "{all:?}");
+    assert!(matches!(placed[0].old, OldFile::ConflictCopy(_)), "{all:?}");
+    assert!(listed(&local).is_empty());
+}
+
+/// A device that becomes send-only while it is down holds the records it had not pulled yet,
+/// as [`becoming_send_only_holds_from_then_on`] does live.
+#[test]
+fn becoming_send_only_while_down_holds_what_was_not_pulled() {
+    let world = World::new();
+    let mut local = world.planner();
+    let commands = local.handle(
+        at(0),
+        batch(
+            &world,
+            &world.peer,
+            1,
+            vec![record(&world.peer, "b.jpg", Some(3), 10)],
+        ),
+    );
+    assert!(!commands.iter().any(touches_disk), "{commands:?}");
+
+    let state = local.state();
+    let (mut local, commands) = Planner::restore(
+        world.config(),
+        world.local.clone(),
+        &send_only_spec(&world),
+        state,
+    );
+    let mut all = drive(&mut local, 1, commands);
+    let commands = local.handle(at(2), full_scan(Vec::new()));
+    all.extend(drive(&mut local, 2, commands));
+    assert!(fetched(&all).is_empty(), "{all:?}");
+    assert!(!all.iter().any(touches_disk), "{all:?}");
+    assert_eq!(listed(&local), ["b.jpg"]);
+}

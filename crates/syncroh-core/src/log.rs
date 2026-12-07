@@ -30,6 +30,8 @@ pub use entry::{
     ENTRY_VERSION, Entry, EntryBody, EntryBodyOf, FIRST_VERSION, LogHash, SnapshotState,
 };
 use liveness::Bits;
+pub use rotation::ROTATION_VERSION;
+pub use rules::check_base;
 use rules::{check_signatures, signers};
 use snapshot::Base;
 pub use snapshot::SNAPSHOT_VERSION;
@@ -208,6 +210,7 @@ impl TrustState {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     hash: LogHash,
     entry: Entry,
@@ -239,6 +242,7 @@ struct Node {
 
 /// Verified entries from genesis or a snapshot, indexed in arrival order (parents before
 /// children).
+#[derive(Clone)]
 pub struct Log {
     nodes: Vec<Node>,
     index: BTreeMap<LogHash, usize>,
@@ -261,7 +265,8 @@ pub struct Log {
     /// Entries this device pruned, and the head of the snapshot it starts from: a copy that
     /// arrives again is ignored, and a child is a late entry.
     pruned: BTreeSet<LogHash>,
-    /// Late entries refused since the last merge; cluster changes are frozen while any remain.
+    /// Late entries, and snapshots carrying a competing root chain, refused and not yet named
+    /// by a merge; cluster changes are frozen while any remain.
     refused_late: BTreeSet<LogHash>,
 }
 
@@ -374,6 +379,11 @@ impl Log {
         self.nodes.iter().map(|node| &node.entry)
     }
 
+    /// How many entries [`Log::entries`] yields.
+    pub fn entry_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// The head's spec with `base` set to the head, ready for `cluster export` or editing.
     pub fn head_spec(&self) -> ClusterSpec {
         let mut spec = (*self.nodes[self.head].state.spec).clone();
@@ -415,10 +425,11 @@ impl Log {
         };
         let node = &self.nodes[index];
         if accepted != Accepted::Inert
-            && matches!(node.entry.body, EntryBody::Merge { .. })
+            && let EntryBody::Merge { other_parent, .. } = &node.entry.body
             && node.parents.len() == 1
         {
-            self.refused_late.clear();
+            let named = *other_parent;
+            self.refused_late.remove(&named);
         }
         self.rebase_if_settled()?;
         Ok(accepted)

@@ -19,8 +19,8 @@ use syncroh_core::guard::GuardState;
 use syncroh_core::index::FileRecord;
 use syncroh_core::planner::{ClonedAuthor, PlannerState};
 
-use super::StoreError;
 use super::envelope::{decode, encode};
+use super::{StoreError, table_exists};
 
 /// Folder name to [`Scalars`].
 const FOLDER_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new(FOLDER_STATE_NAME);
@@ -57,7 +57,8 @@ pub(super) const OWN_RECORDS: &str = "folder_own_records";
 /// Row key: the path.
 pub(super) const SOURCES: &str = "folder_sources";
 /// The row tables store format 2 added; a store written before one of them lacks it until a
-/// save needs it.
+/// save needs it, and a format 1 store (tests still open them) lacks them all, so code here
+/// checks `table_exists` before opening one it would otherwise create.
 pub(super) const FORMAT_2_ROW_TABLES: [&str; 5] =
     [OUT_OF_SYNC, UNCOMMITTED, BASES, OWN_RECORDS, SOURCES];
 
@@ -110,7 +111,7 @@ pub(super) fn remove(
         replace_rows(txn, name, folder, Rows::new())?;
     }
     for name in FORMAT_2_ROW_TABLES {
-        if has_table(txn, name)? {
+        if table_exists(txn, name)? {
             replace_rows(txn, name, folder, Rows::new())?;
         }
     }
@@ -234,7 +235,7 @@ pub(super) fn save(
         .map(|path| Ok((path_key(path.path.as_str()), encode(path)?)))
         .collect::<Result<Rows, StoreError>>()?;
     replace_format_2_rows(txn, SOURCES, folder, source_rows)?;
-    if out_of_sync.is_empty() && !has_table(txn, OUT_OF_SYNC)? {
+    if out_of_sync.is_empty() && !table_exists(txn, OUT_OF_SYNC)? {
         return Ok(());
     }
     let mut by_path: BTreeMap<&str, Vec<&FileRecord>> = BTreeMap::new();
@@ -302,7 +303,7 @@ fn replace_format_2_rows(
     folder: &str,
     rows: Rows,
 ) -> Result<(), StoreError> {
-    if rows.is_empty() && !has_table(txn, name)? {
+    if rows.is_empty() && !table_exists(txn, name)? {
         return Ok(());
     }
     replace_rows(txn, name, folder, rows)
@@ -328,7 +329,7 @@ fn decode_format_2_rows<T: serde::de::DeserializeOwned>(
 /// becomes a pending record of its folder, which that build merges as any device would. Does
 /// nothing once the table is gone.
 pub(super) fn out_of_sync_to_pending(txn: &WriteTransaction) -> Result<(), StoreError> {
-    if !has_table(txn, OUT_OF_SYNC)? {
+    if !table_exists(txn, OUT_OF_SYNC)? {
         return Ok(());
     }
     let mut by_folder: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
@@ -352,15 +353,6 @@ pub(super) fn out_of_sync_to_pending(txn: &WriteTransaction) -> Result<(), Store
         }
     }
     Ok(())
-}
-
-/// Only a store of format 2 or later has the format 2 tables; tests still open format 1
-/// stores, and a format 2 store written before `folder_uncommitted` lacks that one until a
-/// save needs it.
-fn has_table(txn: &WriteTransaction, name: &str) -> Result<bool, StoreError> {
-    Ok(txn
-        .list_tables()?
-        .any(|table| redb::TableHandle::name(&table) == name))
 }
 
 fn load_out_of_sync(txn: &ReadTransaction, folder: &str) -> Result<Vec<FileRecord>, StoreError> {

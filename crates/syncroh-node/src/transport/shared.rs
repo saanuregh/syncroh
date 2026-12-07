@@ -17,17 +17,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use iroh::EndpointId;
 use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
-use syncroh_core::log::{Accepted, Entry, Log, LogHash};
+use syncroh_core::log::{Accepted, Entry, Log, LogError, LogHash};
 use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
 use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::session::Link;
-use super::{ClusterIdentity, ContentLocator, Located, SessionError, SessionEvent, close_code};
+use super::{
+    ClusterIdentity, ContentLocator, Located, SessionError, SessionEvent, Transport, close_code,
+};
 use crate::protocol::{Message, Role};
 use crate::storage::FolderHandle;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::transfer::{OutboardCache, Transfers};
 
 /// What the log grants now; replaced whole after every log change.
@@ -83,6 +85,9 @@ pub(crate) struct LogUpdate {
     /// Some entry was placed in the log, stored now or before; late entries the log cannot
     /// check are not.
     pub(crate) placed: bool,
+    /// Stored entries moved to the log archive because the log now starts from a newer
+    /// snapshot.
+    pub(crate) archived: usize,
 }
 
 pub(crate) struct Shared {
@@ -129,12 +134,10 @@ impl Shared {
         events: mpsc::Sender<SessionEvent>,
         allow_unenrolled: bool,
     ) -> Result<Shared, SessionError> {
-        let entries = store.log_entries()?;
-        let (log, trust) = if entries.is_empty() && allow_unenrolled {
+        let (log, trust) = if allow_unenrolled && store.log_entries()?.is_empty() {
             (None, unenrolled_trust()?)
         } else {
-            let mut log = Log::verify_from_root(&cluster.root, &entries)?;
-            log.note_pruned(store.archived_log_hashes()?);
+            let log = Shared::load_log::<SessionError>(&store, &cluster.root, None)?;
             let spec = log.current_spec();
             // As after a log change: rules that fail to load deny everything until a later
             // entry fixes them, rather than keeping the daemon from starting. The planners
@@ -249,7 +252,7 @@ impl Shared {
     /// it. A failure only costs that ability, so it is logged rather than ending the session.
     pub(crate) async fn remember_key(self: &Arc<Self>, key: PublicKey) {
         let store = self.store.clone();
-        let stored = super::blocking(move || -> Result<(), crate::store::StoreError> {
+        let stored = super::blocking(move || -> Result<(), StoreError> {
             if store.peer_key(&key.fingerprint())?.is_none() {
                 store.put_peer_key(&key)?;
             }
@@ -268,6 +271,24 @@ impl Shared {
     /// Sends an event; a caller that dropped the receiver gets none.
     pub(crate) async fn emit(&self, event: SessionEvent) {
         let _ = self.events.send(event).await;
+    }
+
+    /// Blocking. The log in `store`, verified from the pinned `root`, knowing the entries
+    /// this device pruned (its log archive) and, frozen as the transport's log is, the late
+    /// entry it refused. Every rebuild of the log from the store goes through here.
+    /// Generic over the caller's error so a [`LogError`] such as an empty log keeps its own
+    /// variant.
+    pub(crate) fn load_log<E: From<LogError> + From<StoreError>>(
+        store: &Store,
+        root: &Fingerprint,
+        refused: Option<LogHash>,
+    ) -> Result<Log, E> {
+        let mut log = Log::verify_from_root(root, &store.log_entries()?)?;
+        log.note_pruned(store.archived_log_hashes()?);
+        if let Some(refused) = refused {
+            log.note_refused(refused);
+        }
+        Ok(log)
     }
 
     /// Blocking. Verifies `entries` in order through the log, stores the new ones in one
@@ -297,12 +318,19 @@ impl Shared {
         let mut placed = false;
         let mut result = Ok(());
         for entry in entries {
+            let (start_before, count_before) = (log.start_hash(), log.entry_count());
             match log.accept(entry.clone()) {
-                Ok(Accepted::Refused | Accepted::Unplaced) => {}
                 Ok(Accepted::AlreadyKnown) => placed = true,
-                Ok(_) => {
-                    placed = true;
-                    added.push(entry);
+                Ok(accepted) => {
+                    let stored = !matches!(accepted, Accepted::Refused | Accepted::Unplaced);
+                    placed |= stored;
+                    if log.start_hash() == start_before {
+                        // Every entry the log stored: this one, or the rotations a snapshot
+                        // carried even when the snapshot itself was not taken.
+                        added.extend(log.entries().skip(count_before).cloned());
+                    } else if stored {
+                        added.push(entry);
+                    }
                 }
                 Err(error) => {
                     result = Err(error.into());
@@ -310,41 +338,57 @@ impl Shared {
                 }
             }
         }
-        if let Err(error) = self.persist(log, start, &added) {
-            // Never let the log in memory run ahead of the store: rebuild it from disk.
-            result = Err(error.into());
-            match self.stored_log() {
-                Ok(rebuilt) => *log = rebuilt,
-                Err(error) => return (LogUpdate::default(), Err(error)),
+        let archived = match self.persist(log, start, &added) {
+            Ok(archived) => archived,
+            Err(error) => {
+                // Never let the log in memory run ahead of the store: rebuild it from disk.
+                result = Err(error.into());
+                match Shared::load_log(&self.store, &self.root, log.refused_late()) {
+                    Ok(rebuilt) => *log = rebuilt,
+                    Err(error) => return (LogUpdate::default(), Err(error)),
+                }
+                0
             }
-        }
+        };
         let (mut update, refreshed) = self.refresh(log);
         update.placed = placed;
+        update.archived = archived;
         (update, result.and(refreshed))
     }
 
     /// Stores what `log` gained since it started from `start`: the `added` entries, or, when
-    /// it now starts from a newer snapshot, the whole log in place of the old one.
-    fn persist(
-        &self,
-        log: &Log,
-        start: LogHash,
-        added: &[Entry],
-    ) -> Result<(), crate::store::StoreError> {
+    /// it now starts from a newer snapshot, the whole log in place of the old one. Returns
+    /// how many stored entries moved to the archive.
+    fn persist(&self, log: &Log, start: LogHash, added: &[Entry]) -> Result<usize, StoreError> {
         if log.start_hash() != start {
             let kept: Vec<Entry> = log.entries().cloned().collect();
-            self.store.rebase_log(&kept, added)?;
-        } else if !added.is_empty() {
+            return self.store.rebase_log(&kept, added);
+        }
+        if !added.is_empty() {
             self.store.put_log_entries(added)?;
         }
-        Ok(())
+        Ok(0)
     }
 
-    /// Blocking. The stored log, verified from the pinned root, knowing what was pruned.
-    fn stored_log(&self) -> Result<Log, SessionError> {
-        let mut log = Log::verify_from_root(&self.root, &self.store.log_entries()?)?;
-        log.note_pruned(self.store.archived_log_hashes()?);
-        Ok(log)
+    /// Blocking. Appends entries this device made, under the log lock: `build` checks a copy
+    /// of the log and returns the entries it accepted there; they then go through
+    /// [`Shared::apply_entries_to`] like a peer's. Nothing is stored when `build` fails.
+    fn append_own<E: From<SessionError>>(
+        &self,
+        build: impl FnOnce(&mut Log) -> Result<Vec<Entry>, E>,
+    ) -> (LogUpdate, Result<Vec<Entry>, E>) {
+        let mut guard = self.log.blocking_lock();
+        let Some(log) = guard.as_mut() else {
+            let error = SessionError::Unexpected("no membership log yet");
+            return (LogUpdate::default(), Err(error.into()));
+        };
+        let mut draft = log.clone();
+        let entries = match build(&mut draft) {
+            Ok(entries) => entries,
+            Err(error) => return (LogUpdate::default(), Err(error)),
+        };
+        let (update, applied) = self.apply_entries_to(log, entries.clone());
+        (update, applied.map(|()| entries).map_err(E::from))
     }
 
     /// Blocking. Feeds every stored entry through the log, under the log lock, so an entry a
@@ -363,7 +407,11 @@ impl Shared {
                 log
             }
             None if stored.is_empty() => return Ok(LogUpdate::default()),
-            None => guard.insert(self.stored_log()?),
+            None => guard.insert(Shared::load_log::<SessionError>(
+                &self.store,
+                &self.root,
+                None,
+            )?),
         };
         let (update, refreshed) = self.refresh(log);
         refreshed.map(|()| update)
@@ -378,7 +426,7 @@ impl Shared {
         let update = LogUpdate {
             spec_changed: spec != old.spec,
             heads_changed: heads != old.heads,
-            placed: false,
+            ..LogUpdate::default()
         };
         let refused_late = log.refused_late();
         if !update.spec_changed && !update.heads_changed && refused_late == old.refused_late {
@@ -475,6 +523,26 @@ impl Shared {
             return true;
         }
         false
+    }
+}
+
+impl Transport {
+    /// Appends entries this device made (`cluster apply` with the recovery words, `root
+    /// rotate`, `cluster snapshot`) through the log every session uses, under its lock, so an
+    /// entry a peer sends meanwhile is neither lost nor archived behind that log's back.
+    /// `build` checks a copy of the log and returns the entries it accepted there; nothing is
+    /// stored when it fails. Pushes the new heads to every session.
+    pub(crate) async fn append_own<E>(
+        &self,
+        build: impl FnOnce(&mut Log) -> Result<Vec<Entry>, E> + Send + 'static,
+    ) -> Result<(Vec<Entry>, LogUpdate), E>
+    where
+        E: From<SessionError> + Send + 'static,
+    {
+        let worker = self.shared.clone();
+        let (update, appended) = super::blocking(move || worker.append_own(build)).await;
+        self.shared.log_updated(update, false).await;
+        appended.map(|entries| (entries, update))
     }
 }
 

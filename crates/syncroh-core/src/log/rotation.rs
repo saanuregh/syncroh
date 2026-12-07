@@ -17,7 +17,7 @@
 //! ancestry stay live as competing branches, which freeze cluster changes like any fork until
 //! one side's root signs a merge.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::liveness::Bits;
@@ -26,8 +26,31 @@ use super::{Entry, EntryBody, Log, LogError, LogHash, TrustState};
 use crate::crypto::{Fingerprint, PublicKey};
 use crate::spec::ClusterSpec;
 
-/// The protocol version a rotation raises the spec's `min_version` to.
-const ROTATION_VERSION: u32 = 2;
+/// The protocol version a rotation needs from every member, and raises the spec's
+/// `min_version` to.
+pub const ROTATION_VERSION: u32 = 2;
+
+/// A rotation's signatures: each from `old` or `new`, and both present.
+pub(super) fn check_rotation_signatures(
+    entry: &Entry,
+    hash: LogHash,
+    old: &PublicKey,
+    new: &PublicKey,
+) -> Result<(), LogError> {
+    check_signatures(entry, hash, &signers([old, new]))?;
+    let signed = |key: &PublicKey| {
+        let signer = key.fingerprint();
+        entry
+            .signatures
+            .entries()
+            .iter()
+            .any(|(fp, _)| *fp == signer)
+    };
+    if !signed(old) || !signed(new) {
+        return Err(LogError::RotationNeedsBothRoots);
+    }
+    Ok(())
+}
 
 impl Log {
     /// The genesis root's fingerprint: the cluster ID, which never changes.
@@ -81,17 +104,8 @@ impl Log {
         new_root: &PublicKey,
     ) -> Result<TrustState, LogError> {
         let state = &self.nodes[parent].state;
-        check_signatures(entry, hash, &signers([&state.root, new_root]))?;
-        let signed: BTreeSet<Fingerprint> = entry
-            .signatures
-            .entries()
-            .iter()
-            .map(|(signer, _)| *signer)
-            .collect();
+        check_rotation_signatures(entry, hash, &state.root, new_root)?;
         let new = new_root.fingerprint();
-        if !signed.contains(&state.root.fingerprint()) || !signed.contains(&new) {
-            return Err(LogError::RotationNeedsBothRoots);
-        }
         if self.roots_on_branch(parent).any(|root| root == new) {
             return Err(LogError::RootReused(new));
         }

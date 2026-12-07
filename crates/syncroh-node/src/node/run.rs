@@ -412,6 +412,7 @@ impl Engine {
                 folder,
                 denied,
             } => self.on_batches_done(peer, &folder, denied),
+            SessionEvent::AcksChanged { folder } => self.acks_changed(&folder),
         }
     }
 
@@ -529,6 +530,8 @@ impl Engine {
                     .push_back((folder.clone(), Event::SpecChanged(spec.clone())));
                 // A member that left may have been the last one that had not answered.
                 self.fail_unfetchable(&folder);
+                // Which acknowledgements count follows the members.
+                self.acks_changed(&folder);
             }
         }
         self.dial_missing();

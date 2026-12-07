@@ -1,11 +1,13 @@
 # TPM-sealed device keys (decisions 17, 48, 57) with the virtual TPM (swtpm). `sealed` first
 # runs with a plain key file (test seed 0x11), then switches to `tpm.enable`: the key is sealed,
-# keeps its fingerprint, and the plain file goes after the first sealed start. `fresh` seals a
-# new key on first boot. The fixed test identities are in test-identities.nix.
+# keeps its fingerprint, and the plain file goes after the first sealed start. Then `keyFile`
+# names another key (specialisation `other`): the sealed key stays in use and that file is kept.
+# `fresh` seals a new key on first boot. The fixed test identities are in test-identities.nix.
 { pkgs, module }:
 let
   inherit (import ./test-identities.nix { inherit (pkgs) lib; }) root devices;
   plainKey = "/var/lib/syncroh-test/device-key";
+  otherKey = "/var/lib/syncroh-test/other-key";
   sealedKey = "/var/lib/syncroh-key/device-key.cred";
 
   common = {
@@ -48,6 +50,10 @@ pkgs.testers.runNixOSTest {
           keyFile = plainKey;
         };
         specialisation.tpm.configuration.services.syncroh.tpm.enable = true;
+        specialisation.other.configuration.services.syncroh = {
+          tpm.enable = true;
+          keyFile = lib.mkForce otherKey;
+        };
       };
     fresh = {
       imports = [ common ];
@@ -92,6 +98,23 @@ pkgs.testers.runNixOSTest {
         sealed.wait_for_unit("syncroh.service", timeout=120)
         out = status(sealed)
         assert f"{node1} (key: TPM2-sealed systemd credential)" in out, out
+
+    with subtest("a key file that is not the sealed key is kept"):
+        sealed.succeed(
+            "(umask 077; printf 'syncroh-device-seed 1\\n%s\\n' ${pkgs.lib.strings.replicate 32 devices.node2.seed} > ${otherKey})"
+        )
+        sealed.succeed("/run/booted-system/specialisation/other/bin/switch-to-configuration test")
+        sealed.succeed("systemctl restart syncroh")
+        sealed.wait_for_unit("syncroh.service", timeout=120)
+        out = status(sealed)
+        assert f"{node1} (key: TPM2-sealed systemd credential)" in out, out
+        sealed.succeed("test -s ${otherKey}")
+        sealed.wait_until_succeeds(
+            "journalctl -u syncroh | grep -q 'kept the plain device key ${otherKey}'", timeout=30
+        )
+        assert sealed.succeed("stat -c '%a %U' /var/lib/syncroh-key/device-key.sha384").strip() == "600 root"
+        sealed.succeed("/run/booted-system/specialisation/tpm/bin/switch-to-configuration test")
+        sealed.succeed("rm ${otherKey}")
 
     with subtest("device key without a daemon asks for the daemon"):
         sealed.succeed("systemctl stop syncroh")

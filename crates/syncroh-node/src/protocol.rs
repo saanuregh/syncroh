@@ -310,4 +310,31 @@ mod tests {
         assert_eq!(frame_limit(13), MAX_FRAME);
         assert_eq!(frame_limit(14), MEDIUM_FRAME);
     }
+
+    /// The first batch of a base travels as `BaseBatch` (tag 15) or `PushedBaseBatch` (tag 16),
+    /// both with the largest limit, like the batches they stand for.
+    #[test]
+    fn base_batches_have_the_batch_limit() {
+        use syncroh_core::crypto::{Seed, SigningKey};
+        use syncroh_core::index::BaseInfo;
+
+        let key = SigningKey::from_seed(&Seed::from_bytes(&[3; 32]), "device").unwrap();
+        let cluster = key.public().fingerprint();
+        let base = BaseInfo {
+            replaced_epoch: 4,
+            final_seq: 9,
+            records: 0,
+        };
+        let batch =
+            SignedBatch::sign_base(&key, &cluster, "photos".to_owned(), vec![], base).unwrap();
+        let tagged = [
+            (Message::answer_batch(batch.clone()), 15),
+            (Message::pushed_batch(batch), 16),
+        ];
+        for (message, tag) in tagged {
+            let body = postcard::to_allocvec(&message).unwrap();
+            assert_eq!(body[0], tag, "{message:?}");
+            assert_eq!(frame_limit(tag), MAX_FRAME);
+        }
+    }
 }

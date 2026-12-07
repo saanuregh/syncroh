@@ -186,7 +186,8 @@ impl Device {
             child,
             log: self.path("daemon.log"),
         };
-        wait_until(&format!("{}'s daemon answers", self.name), || {
+        let deadline = Instant::now() + WAIT;
+        loop {
             if let Some(status) = daemon.child.try_wait().unwrap() {
                 panic!(
                     "{}'s daemon exited ({status}):\n{}",
@@ -194,8 +195,19 @@ impl Device {
                     daemon.log()
                 );
             }
-            self.run(&["status"]).status.success()
-        });
+            let status = self.run(&["status"]);
+            if status.status.success() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting until {}'s daemon answers; status said:\n{}\ndaemon log:\n{}",
+                self.name,
+                String::from_utf8_lossy(&status.stderr),
+                daemon.log()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
         daemon
     }
 

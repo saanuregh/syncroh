@@ -11,7 +11,7 @@ use syncroh_core::log::Approvals;
 use syncroh_core::spec::{DeviceEntry, PolicyFile};
 
 /// The common cluster with `d1` certified as a third admin and `approvals = m`, applied by
-/// the root as an M1 entry. `d2` is receive-only in `photos`, `d3` is in group `g`, and the
+/// the root; above 1 that entry is version 2 and raises `min_version`. `d2` is receive-only in `photos`, `d3` is in group `g`, and the
 /// spec holds one policy file.
 fn approvals_cluster(m: u32) -> Cluster {
     let mut c = cluster();
@@ -31,7 +31,7 @@ fn approvals_cluster(m: u32) -> Cluster {
         source: "permit(principal, action, resource);".to_owned(),
     }];
     let entry = c.log.apply(next, &c.root).unwrap();
-    assert_eq!(entry.version, 1);
+    assert_eq!(entry.version, if m > 1 { 2 } else { 1 });
     c
 }
 
@@ -322,11 +322,23 @@ fn fewer_admins_than_approvals_leaves_grants_to_the_root() {
     assert_eq!(c.log.accept(removal).unwrap(), Accepted::Extended);
 }
 
-/// An M1 log may hold `approvals = 2` with single-signed version-1 entries after it; they
-/// still verify, and only entries created now follow the threshold.
+/// An M1 log may hold `approvals = 2` in a version-1 entry, with single-signed version-1
+/// entries after it; they still verify, and only entries created now follow the threshold.
 #[test]
 fn version_one_entries_keep_the_m1_rule() {
-    let mut c = approvals_cluster(2);
+    let mut c = cluster();
+    c.log.append(cert(&c.d1), &c.root).unwrap();
+    let all = [&c.h, &c.m, &c.d1, &c.d2, &c.d3];
+    let mut raised = spec(c.log.head(), &all, &[&c.h, &c.m, &c.d1], &[&c.d1]);
+    raised.approvals = 2;
+    let m1_raise = signed(
+        c.log.head(),
+        EntryBody::SpecUpdate { spec: raised },
+        &c.root,
+    );
+    assert_eq!(m1_raise.version, 1);
+    assert_eq!(c.log.accept(m1_raise).unwrap(), Accepted::Extended);
+    assert_eq!(c.log.head_spec().min_version, 1);
     let d4 = device_entry(&c, &c.d4);
     let mut next = c.log.head_spec();
     next.devices.push(d4);
@@ -350,6 +362,49 @@ fn version_one_entries_keep_the_m1_rule() {
         c.log.accept(m1_revoke),
         Err(LogError::NeedsApprovals { .. })
     ));
+}
+
+/// Raising `approvals` above 1 takes a version-2 entry that raises `min_version`, so one admin
+/// cannot later skip the threshold with a version-1 entry, such as one lowering it again.
+#[test]
+fn raising_approvals_holds_later_entries_to_the_threshold() {
+    let mut c = cluster();
+    let mut raised = c.log.head_spec();
+    raised.approvals = 2;
+    let entry = c.log.apply(raised, &c.h.key).unwrap();
+    assert_eq!(entry.version, 2);
+    assert_eq!(c.log.head_spec().min_version, 2);
+
+    let mut lowered = c.log.head_spec();
+    lowered.approvals = 1;
+    lowered.min_version = 1;
+    let crafted = signed(
+        c.log.head(),
+        EntryBody::SpecUpdate { spec: lowered },
+        &c.h.key,
+    );
+    assert_eq!(crafted.version, 1);
+    assert!(c.log.accept(crafted).is_err());
+    assert_eq!(c.log.head(), entry.hash().unwrap());
+}
+
+/// `cluster.toml` with `approvals` above 1 raises `min_version`, as `send_only` does, and a
+/// spec that keeps it at 1 is invalid.
+#[test]
+fn approvals_above_one_need_min_version_2() {
+    let c = cluster();
+    let text = format!("format = 1\nbase = \"{}\"\napprovals = 2\n", c.log.head());
+    let files = SpecFiles {
+        files: vec![SpecFile {
+            name: "cluster.toml".to_owned(),
+            contents: text,
+        }],
+    };
+    let parsed = parse_spec_dir(&files).unwrap();
+    assert_eq!(parsed.min_version, 2);
+    let mut spec = parsed;
+    spec.min_version = 1;
+    assert!(spec.validate().is_err());
 }
 
 #[test]
@@ -398,6 +453,7 @@ fn approvals_above_the_admin_count_parse() {
     let c = cluster();
     let mut text = c.log.head_spec();
     text.approvals = 5;
+    text.min_version = 2;
     text.validate().unwrap();
     text.approvals = 0;
     assert!(text.validate().is_err());

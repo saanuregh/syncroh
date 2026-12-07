@@ -51,7 +51,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, ConfigError, FolderConfig};
-use crate::keys::KeyError;
+use crate::keys::{KeyBackend, KeyError};
 use crate::scan::WatchSettings;
 use crate::storage::{StorageError, TrashEntry, TrashId};
 use crate::store::{Store, StoreError};
@@ -179,6 +179,7 @@ pub struct Node {
     transport: Transport,
     key: Arc<SigningKey>,
     device: Fingerprint,
+    key_backend: KeyBackend,
     /// The device name from the config the node started with; a reload keeps it.
     name: String,
     root: Fingerprint,
@@ -279,6 +280,7 @@ impl Node {
             transport,
             key,
             device,
+            key_backend: keys.backend(),
             name,
             root,
             applying: Mutex::new(()),
@@ -288,6 +290,15 @@ impl Node {
 
     pub fn device(&self) -> Fingerprint {
         self.device
+    }
+
+    /// Records the key backend this node started with, for the daemon to call once it is
+    /// ready: a key file moved into the TPM counts as moved only from then on (decision 17),
+    /// so a sealed start that fails earlier can still go back to the key file.
+    pub async fn confirm_key_backend(&self) -> Result<(), NodeError> {
+        let (store, backend, device) = (self.store.clone(), self.key_backend, self.device);
+        blocking(move || crate::keys::confirm_backend(&store, backend, device)).await?;
+        Ok(())
     }
 
     /// This device's name, as the config the node started with gives it.
@@ -447,30 +458,27 @@ impl Node {
         crate::spec_rules::check(&spec).map_err(NodeError::SpecRefused)?;
         let gate = self.version_gate(spec.min_version.max(THRESHOLD_VERSION));
         let _applying = self.applying.lock().await;
-        let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
-        let refused = self.transport.refused_late();
-        let entry = blocking(move || -> Result<Entry, NodeError> {
-            let mut log = rotation::stored_log(&store, &root, refused)?;
+        let key = self.key.clone();
+        let build = move |log: &mut Log| -> Result<Vec<Entry>, NodeError> {
             let needed = if log.current_spec().approvals > 1 {
                 spec.min_version.max(THRESHOLD_VERSION)
             } else {
                 spec.min_version
             };
-            rotation::gate_below(&log, needed, gate)?;
+            rotation::gate_below(log, needed, gate)?;
             let body = if merge {
                 log.spec_change(spec)
             } else {
                 EntryBody::SpecUpdate { spec }
             };
-            let entry = log.append(body, &key)?;
-            store.put_log_entries(std::slice::from_ref(&entry))?;
-            Ok(entry)
-        })
-        .await?;
-        if self.transport.reload_log().await? {
+            Ok(vec![log.append(body, &key)?])
+        };
+        let (mut entries, update) = self.transport.append_own(build).await?;
+        if update.spec_changed {
             let spec = self.transport.spec();
             let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
         }
+        let entry = entries.pop().expect("build returns the appended entry");
         Ok(entry)
     }
 

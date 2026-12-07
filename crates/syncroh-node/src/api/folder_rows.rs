@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::log::Log;
 use syncroh_core::planner::PauseReason;
+use syncroh_core::spec::EffectiveSpec;
 
 use super::handlers::{failed, log_if_enrolled, node_status};
 use super::{ApiError, FolderRow, MemberHeard, PathSample};
-use crate::node::{Detail, FolderState, Node, NodeStatus};
+use crate::node::{Detail, FolderState, FolderStatus, Node, NodeStatus};
 
 /// One row per running folder, with the other devices the effective spec shares it with, when
 /// each last acknowledged it, and the conflict copies its index holds.
@@ -79,11 +80,32 @@ pub(super) async fn folder_rows_of(
                 waiting_scan: path_sample(&folder.waiting_scan),
                 out_of_sync: path_sample(&folder.out_of_sync),
                 acks,
-                compaction_waits_on: names(&folder.compaction_waits),
+                compaction_waits_on: compaction_waits_on(effective.as_ref(), folder),
                 absent: names(&folder.absent),
             }
         })
         .collect())
+}
+
+/// The members compaction waits on. A send-only member never acknowledges what it holds out
+/// of sync, so it may wait until that member overrides rather than only until it catches up.
+fn compaction_waits_on(effective: Option<&EffectiveSpec>, folder: &FolderStatus) -> Vec<String> {
+    let Some(spec) = effective else {
+        return Vec::new();
+    };
+    let send_only = spec.folders.get(&folder.id).map(|entry| &entry.send_only);
+    folder
+        .compaction_waits
+        .iter()
+        .filter_map(|device| {
+            let name = &spec.devices.get(device)?.name;
+            Some(if send_only.is_some_and(|set| set.contains(device)) {
+                format!("{name} (send-only: until it overrides or catches up)")
+            } else {
+                name.clone()
+            })
+        })
+        .collect()
 }
 
 fn path_sample(detail: &Detail) -> PathSample {

@@ -39,6 +39,7 @@ pub use migrate::{MIGRATIONS, Migration};
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use redb::{Database, Durability, ReadOnlyDatabase, ReadableDatabase, WriteTransaction};
 use serde::Serialize;
@@ -90,6 +91,15 @@ pub enum StoreError {
         epoch: u64,
         first_seq: u64,
     },
+    #[error(
+        "a base of {author} replaced epoch {epoch}, so the batch starting at {first_seq} \
+         cannot be stored"
+    )]
+    BatchReplaced {
+        author: Fingerprint,
+        epoch: u64,
+        first_seq: u64,
+    },
     #[error("log entry parent {0} is not stored yet")]
     LogParentMissing(LogHash),
     #[error("a genesis log entry must have the all-zero parent and be the first entry stored")]
@@ -99,6 +109,12 @@ pub enum StoreError {
          run an older build, enroll this device again with an empty state directory"
     )]
     LogSnapshotTooNew(u32),
+    #[error(
+        "the membership log holds entries of a newer entry version (a root rotation, or a \
+         cluster minimum version above 1), which format version {0} cannot decode; to run an \
+         older build, enroll this device again with an empty state directory"
+    )]
+    LogEntryTooNew(u32),
     #[error(
         "this device compacted index history, which format version {0} cannot serve; to run \
          an older build, enroll this device again with an empty state directory"
@@ -133,6 +149,11 @@ pub struct Store {
     db: Database,
     format_version: u32,
     store_id: StoreId,
+    /// Whether `batch_bases` may exist, so storing a batch looks for a base that replaced its
+    /// epoch only then, without listing the tables each time. Set before a commit that may
+    /// create the table, inside the write transaction, so a later writer sees it; a stale
+    /// `true` only opens (and creates) an empty table.
+    bases_table: AtomicBool,
 }
 
 impl Store {
@@ -160,12 +181,14 @@ impl Store {
         let txn = begin_durable_write(&db)?;
         migrate::to_supported(&txn, migrations)?;
         create_tables(&txn)?;
+        let bases_table = table_exists(&txn, batches::BATCH_BASES_NAME)?;
         txn.commit()?;
         let store_id = meta::read(&db.begin_read()?.open_table(META)?, STORE_ID_KEY)?;
         Ok(Store {
             db,
             format_version: supported,
             store_id,
+            bases_table: AtomicBool::new(bases_table),
         })
     }
 
@@ -249,8 +272,9 @@ impl Store {
 
     /// Saves the folder's state and stores the batches it is about to send in one durable
     /// commit: the write-ahead step before `Command::SendBatch`. A batch that conflicts with a
-    /// stored one ([`BatchOutcome::Conflict`]) fails the call and nothing is saved; one stored
-    /// already is kept.
+    /// stored one ([`BatchOutcome::Conflict`]) or whose epoch a stored base replaced
+    /// ([`BatchOutcome::Replaced`]) fails the call and nothing is saved; one stored already is
+    /// kept.
     pub fn save_folder_state_with_batches(
         &self,
         folder: &str,
@@ -260,15 +284,23 @@ impl Store {
         self.write(Durability::Immediate, |txn| {
             folder::save(txn, folder, state)?;
             for batch in batches {
-                if matches!(
-                    batches::put(txn, batch)?,
-                    BatchOutcome::Conflict | BatchOutcome::Replaced
-                ) {
-                    return Err(StoreError::BatchConflict {
-                        author: batch.author,
-                        epoch: batch.epoch,
-                        first_seq: batch.first_seq,
-                    });
+                let (author, epoch, first_seq) = (batch.author, batch.epoch, batch.first_seq);
+                match self.put_batch_in(txn, batch)? {
+                    BatchOutcome::New | BatchOutcome::Same => {}
+                    BatchOutcome::Conflict => {
+                        return Err(StoreError::BatchConflict {
+                            author,
+                            epoch,
+                            first_seq,
+                        });
+                    }
+                    BatchOutcome::Replaced => {
+                        return Err(StoreError::BatchReplaced {
+                            author,
+                            epoch,
+                            first_seq,
+                        });
+                    }
                 }
             }
             Ok(())
@@ -312,13 +344,21 @@ impl Store {
         })
     }
 
-    /// Stores what a signed acknowledgement raises; only for one that passed
-    /// `SignedAck::check`. `now_s` caps its signing time as the acker's last-heard time.
-    /// Returns whether a stored value rose, which is when to pass it on. An acknowledgement
-    /// from an older index epoch of its acker than the stored one is ignored, and a newer
-    /// epoch replaces the older one's rows. Durable when it returns.
-    pub fn put_ack(&self, ack: &SignedAck, now_s: u64) -> Result<bool, StoreError> {
-        self.write(Durability::Immediate, |txn| acks::put(txn, ack, now_s))
+    /// Stores what a signed acknowledgement raises, for the authors `is_device` accepts; only
+    /// for one that passed `SignedAck::check`. `now_s` caps its signing time as the acker's
+    /// last-heard time. Returns whether it raised a stored sequence or epoch or was signed
+    /// after the latest stored one, which is when to pass it on. An acknowledgement from an
+    /// older index epoch of its acker than the stored one is ignored, and a newer epoch
+    /// replaces the older one's rows. Durable when it returns.
+    pub fn put_ack(
+        &self,
+        ack: &SignedAck,
+        now_s: u64,
+        is_device: impl Fn(&Fingerprint) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.write(Durability::Immediate, |txn| {
+            acks::put(txn, ack, now_s, is_device)
+        })
     }
 
     /// What each acker acknowledged of `folder`, by acker.
@@ -340,7 +380,7 @@ impl Store {
     /// is not stored, nor one of an epoch a stored base replaced. Storing a base archives its
     /// author's replaced epochs in the same commit.
     pub fn put_batch(&self, batch: &SignedBatch) -> Result<BatchOutcome, StoreError> {
-        self.write(Durability::Immediate, |txn| batches::put(txn, batch))
+        self.write(Durability::Immediate, |txn| self.put_batch_in(txn, batch))
     }
 
     /// Up to `limit` of the author's batches for the folder and epoch that hold sequence `seq`
@@ -457,6 +497,17 @@ impl Store {
         log::archived_hashes(&self.db.begin_read()?)
     }
 
+    fn put_batch_in(
+        &self,
+        txn: &WriteTransaction,
+        batch: &SignedBatch,
+    ) -> Result<BatchOutcome, StoreError> {
+        if batch.base.is_some() {
+            self.bases_table.store(true, Ordering::Release);
+        }
+        batches::put(txn, batch, self.bases_table.load(Ordering::Acquire))
+    }
+
     fn write<T>(
         &self,
         durability: Durability,
@@ -491,6 +542,14 @@ fn existing_version(path: &Path) -> Result<Option<u32>, StoreError> {
         Err(error) => return Err(error.into()),
     };
     meta::read_version(&db.begin_read()?)
+}
+
+/// Whether the store has the table `name`. A write transaction creates a table it opens, so
+/// code that must not add a table to an older format asks first.
+fn table_exists(txn: &WriteTransaction, name: &str) -> Result<bool, StoreError> {
+    Ok(txn
+        .list_tables()?
+        .any(|table| redb::TableHandle::name(&table) == name))
 }
 
 /// Every table of the current format; opening one in a write transaction creates it.

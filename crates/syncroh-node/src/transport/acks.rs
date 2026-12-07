@@ -3,11 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Passing signed acknowledgements (M2 decision 3) between members, like pushed batches: an
-//! acknowledgement whose acker is a member of its folder is stored, and when it raised a
-//! stored value it goes on to every other connected peer that may read the folder. Each
-//! device passes one on only when it raised a value there, so none circles forever. When a
-//! session starts, each side sends the latest acknowledgement it holds of every member of
-//! every folder the peer may read, up to [`MAX_OFFERED_ACKS`].
+//! acknowledgement whose acker is a member of its folder is stored (progress only for authors
+//! the spec lists), and when it is new there, having raised a stored value or been signed
+//! after the latest stored one, it goes on to every other connected peer that may read the
+//! folder. A device passes the same acknowledgement on at most once, so none circles
+//! forever. When a session starts, each side sends the latest acknowledgement it holds of
+//! every member of every folder the peer may read, up to [`MAX_OFFERED_ACKS`].
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use syncroh_core::spec::EffectiveSpec;
 use tracing::{debug, warn};
 
 use super::session::Link;
-use super::{SessionError, Shared, Transport, blocking};
+use super::{SessionError, SessionEvent, Shared, Transport, blocking};
 use crate::proposals::now_s;
 use crate::protocol::Message;
 
@@ -62,9 +63,19 @@ impl Shared {
     ) -> Result<bool, SessionError> {
         ack.check(&self.cluster_id, &self.trust().spec)?;
         let (store, stored) = (self.store.clone(), ack.clone());
-        let raised = blocking(move || store.put_ack(&stored, now_s())).await?;
+        let trust = self.trust();
+        let raised = blocking(move || {
+            store.put_ack(&stored, now_s(), |author| {
+                trust.spec.devices.contains_key(author)
+            })
+        })
+        .await?;
         if raised {
             self.pass_on(&ack, from);
+            if from.is_some() {
+                let folder = ack.folder;
+                self.emit(SessionEvent::AcksChanged { folder }).await;
+            }
         }
         Ok(raised)
     }

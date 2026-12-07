@@ -38,10 +38,9 @@ fn reject(batch: &SignedBatch, reason: RejectReason, out: &mut Vec<Command>) {
 
 impl Planner {
     /// Order: signature, folder, an epoch a base replaced, this device's own identity, a
-    /// refused cloned author, author
-    /// membership, per-record authorization, counter bound, sequence continuity, a second
-    /// version of records already received; then merge, ignore routing, name check, directory
-    /// check and the guard. A batch is accepted or rejected whole, since it is signed as a unit
+    /// refused cloned author, author membership, per-record authorization, counter bound,
+    /// sequence continuity, a second version of records already received; then merge, ignore
+    /// routing, name check, directory check and the guard. A batch is accepted or rejected whole, since it is signed as a unit
     /// and a partly applied batch would leave a hole in the author's sequence. Batches of an
     /// author's older epochs are merged like current ones: records carry their own versions,
     /// so an old record never undoes a newer one. Epochs a base of the author replaced are

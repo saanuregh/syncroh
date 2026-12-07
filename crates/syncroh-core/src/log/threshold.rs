@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrival::Prepared;
+use super::rules::admin_fingerprints;
 use super::{Entry, EntryBody, Log, LogError, Node};
 use crate::crypto::Fingerprint;
 use crate::spec::{ClusterSpec, FolderEntry};
@@ -93,14 +94,6 @@ pub(super) fn threshold(
         _ => m,
     };
     Threshold { required, eligible }
-}
-
-/// The fingerprints of the devices `spec` names as admins.
-fn admin_fingerprints(spec: &ClusterSpec) -> BTreeSet<Fingerprint> {
-    spec.admins
-        .iter()
-        .filter_map(|name| spec.device(name).map(|device| device.fingerprint))
-        .collect()
 }
 
 impl Threshold {

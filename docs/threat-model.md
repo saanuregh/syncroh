@@ -62,7 +62,10 @@ ML-DSA-87 hello of a key the spec lists.
 - The thief has the device key and every file the device synced, in clear. syncroh does not
   encrypt files at rest; use disk encryption. A TPM-sealed key (NixOS `tpm.enable`) cannot be
   read from a copied disk image, only on that machine; plain key files from before sealing may
-  remain in backups.
+  remain in backups. A secret manager (sops-nix, agenix) that recreates `keyFile` puts the key
+  back in clear on every activation until syncroh removes it again, and its encrypted copy
+  unlocks the key without the TPM, so sealing protects such a key only as well as that
+  secret manager does.
 - Remove the device with `syncroh device remove`. Every other device closes its sessions and
   refuses it from then on, including sessions already open (decision 50).
 - Edits the thief makes before the removal are signed by that device and accepted where it may
@@ -87,7 +90,11 @@ Rotate them with `syncroh root rotate` and update `[cluster] root` on every devi
 pinned to the new root ignores everything the old root signs that the rotation did not already
 include. A device still pinned to the old root follows the rotation but can still be disrupted by
 the leaked key until it is re-pinned: the thief can fork the log and freeze cluster changes there,
-and on that device its revocations count. Lost words cannot be replaced: rotation needs them.
+and on that device its revocations count. If the thief's rotation arrives inside a snapshot, it
+competes with the owner's rotation in either order of arrival and freezes cluster changes on that
+device; it is not followed silently. A device that holds neither rotation's parent takes the
+first snapshot it sees and freezes when the other arrives. Lost words cannot be replaced:
+rotation needs them.
 
 ### Compromised receive-only device
 

@@ -3,8 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The history a planner tracks for compaction (M2 decision 2), rebuilt from the stored
-//! batches for a folder state saved before it was tracked: every stored batch was admitted,
-//! or signed by this device, and the store holds no replaced epoch.
+//! batches for a folder state saved before it was tracked. The store holds no replaced epoch,
+//! but not every stored batch was admitted: the transport stores a verified batch before the
+//! planner judges it. The rebuild is therefore conservative: a batch the planner refused or
+//! has not committed only adds sources, and a tombstone is pruned, or a file cleaned up as an
+//! orphan, only when every source allows it; a base it has not committed keeps
+//! `bases_complete` false, which holds both back. This device's own records come only from
+//! batches it signed.
 
 use std::collections::BTreeMap;
 

@@ -10,6 +10,7 @@ mod node_support;
 
 use node_support::*;
 use syncroh_node::node::ApplyOutcome;
+use syncroh_node::syncroh_core::log::Accepted;
 
 async fn wait_for_start(node: &Node, start: LogHash) {
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -181,4 +182,26 @@ async fn a_merge_resolves_a_late_entry_freeze() {
     }
     node_a.stop().await.unwrap();
     node_b.stop().await.unwrap();
+}
+
+/// Every rebuild of the log from the store knows what this device archived: a copy of an
+/// archived entry is known there, not a late entry the log cannot place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stored_log_knows_archived_entries() {
+    let a = Device::new("a", 96);
+    let cluster = Cluster::with_admins(1, &[a.member()], &[("photos", &["a"])], &[("a", &a)]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    let node = a.start(&cluster).await.unwrap();
+    let archived = cluster.entries().pop().unwrap();
+    let mut next = node.log().await.unwrap().head_spec();
+    next.min_version = 2;
+    node.apply_spec(next).await.unwrap();
+
+    let mut snapshot = node.snapshot_plan().await.unwrap().entry;
+    snapshot.sign(&cluster.root).unwrap();
+    assert_eq!(node.apply_snapshot(snapshot.clone()).await.unwrap(), 4);
+    let mut log = node.log().await.unwrap();
+    assert_eq!(log.start_hash(), snapshot.hash().unwrap());
+    assert_eq!(log.accept(archived).unwrap(), Accepted::AlreadyKnown);
+    node.stop().await.unwrap();
 }

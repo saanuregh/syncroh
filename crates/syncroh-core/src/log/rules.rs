@@ -8,19 +8,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::entry::SIGNATURE_DOMAIN;
+use super::entry::{FIRST_VERSION, SIGNATURE_DOMAIN};
 use super::threshold::{THRESHOLD_VERSION, Threshold, enforced, threshold};
 use super::{Entry, EntryBody, Log, LogError, LogHash, TrustState};
 use crate::crypto::{Fingerprint, PublicKey, verify};
 use crate::spec::{ClusterSpec, EffectiveSpec};
 
-pub(super) fn demoted(before: BTreeSet<Fingerprint>, spec: &ClusterSpec) -> BTreeSet<Fingerprint> {
-    let after: BTreeSet<_> = spec
-        .admins
+/// The fingerprints of the devices `spec` names as admins.
+pub(super) fn admin_fingerprints(spec: &ClusterSpec) -> BTreeSet<Fingerprint> {
+    spec.admins
         .iter()
         .filter_map(|name| spec.device(name).map(|device| device.fingerprint))
-        .collect();
-    before.difference(&after).copied().collect()
+        .collect()
+}
+
+pub(super) fn demoted(before: BTreeSet<Fingerprint>, spec: &ClusterSpec) -> BTreeSet<Fingerprint> {
+    before
+        .difference(&admin_fingerprints(spec))
+        .copied()
+        .collect()
 }
 
 /// The state after a spec change: `rooted`'s root and rotation, `spec`, and `certificates`
@@ -95,17 +101,28 @@ pub(super) fn check_signatures(
     Ok(())
 }
 
+/// The spec's `base` must be `head`, the entry it was built on (decision 50).
+pub fn check_base(spec: &ClusterSpec, head: LogHash) -> Result<(), LogError> {
+    match spec.base {
+        None => Err(LogError::MissingBase),
+        Some(base) if base != head => Err(LogError::StaleBase { base, head }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Checks the spec of an entry of `version` on entry `parent`.
 pub(super) fn check_spec(
     spec: &ClusterSpec,
+    version: u32,
     parent: LogHash,
     certificates: &BTreeMap<Fingerprint, PublicKey>,
 ) -> Result<(), LogError> {
-    spec.validate()?;
-    match spec.base {
-        None => return Err(LogError::MissingBase),
-        Some(base) if base != parent => return Err(LogError::StaleBase { base, head: parent }),
-        Some(_) => {}
+    if version == FIRST_VERSION {
+        spec.validate_as_version_one()?;
+    } else {
+        spec.validate()?;
     }
+    check_base(spec, parent)?;
     for name in &spec.admins {
         let certified = spec
             .device(name)
@@ -202,7 +219,7 @@ impl Log {
                     (effective, allowed, certificates, before)
                 };
                 check_signatures(entry, hash, &allowed)?;
-                check_spec(spec, entry.parent, &certificates)?;
+                check_spec(spec, entry.version, entry.parent, &certificates)?;
                 check_min_version(spec, parent.spec.min_version.max(other.spec.min_version))?;
                 let demoted = demoted(before, spec);
                 Ok((
@@ -216,7 +233,7 @@ impl Log {
             EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => {
                 let effective = parent.effective();
                 check_signatures(entry, hash, &authorities(parent, &effective))?;
-                check_spec(spec, entry.parent, &parent.certificates)?;
+                check_spec(spec, entry.version, entry.parent, &parent.certificates)?;
                 check_min_version(spec, parent.spec.min_version)?;
                 let demoted = demoted(parent.admin_fingerprints(), spec);
                 Ok((

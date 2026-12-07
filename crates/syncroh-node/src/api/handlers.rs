@@ -230,10 +230,6 @@ async fn device_list(node: &Node) -> Answer {
     Ok(Reply::Devices(rows))
 }
 
-async fn apply_checked(node: &Node, spec: ClusterSpec) -> Answer {
-    super::proposals::apply_or_propose(node, spec).await
-}
-
 async fn apply(node: &Node, spec: ClusterSpec, root_signed: Vec<Entry>) -> Answer {
     if root_signed.is_empty() {
         return super::proposals::apply_or_merge(node, spec).await;
@@ -268,7 +264,7 @@ async fn device_remove(node: &Node, name: &str) -> Answer {
         folder.receive_only.retain(|device| device != name);
         folder.send_only.retain(|device| device != name);
     }
-    apply_checked(node, spec).await
+    super::proposals::apply_or_propose(node, spec).await
 }
 
 async fn folder_share(node: &Node, id: &str, devices: Vec<String>) -> Answer {
@@ -315,7 +311,7 @@ async fn folder_share(node: &Node, id: &str, devices: Vec<String>) -> Answer {
             send_only: Vec::new(),
         });
     }
-    apply_checked(node, spec).await
+    super::proposals::apply_or_propose(node, spec).await
 }
 
 async fn admin_demote(node: &Node, name: &str) -> Answer {
@@ -324,7 +320,7 @@ async fn admin_demote(node: &Node, name: &str) -> Answer {
         return Err(ApiError::new(format!("{name:?} is not an admin")));
     }
     spec.admins.retain(|admin| admin != name);
-    apply_checked(node, spec).await
+    super::proposals::apply_or_propose(node, spec).await
 }
 
 async fn cluster_status(node: &Node) -> Answer {

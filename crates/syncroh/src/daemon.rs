@@ -88,6 +88,11 @@ async fn daemon(paths: &Paths) -> Result<()> {
     let node = Node::start(NodeOptions::new(&paths.config, &paths.state_dir))
         .await
         .context("starting the node")?;
+    // Before READY, after which the NixOS module deletes a plain key the TPM now holds. A
+    // failure leaves the old backend recorded, which the next start records again.
+    if let Err(error) = node.confirm_key_backend().await {
+        warn!(error = %syncroh_node::text::error_chain(&error), "recording the device key backend");
+    }
     let node = Arc::new(node);
     info!(
         device = %node.device(),

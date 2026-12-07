@@ -19,6 +19,9 @@ let
   # daemon at each start (`LoadCredentialEncrypted=`).
   sealedKeyDir = "/var/lib/syncroh-key";
   sealedKey = "${sealedKeyDir}/device-key.cred";
+  # The SHA-384 of the key file that was sealed, so the plain file is deleted only while it
+  # still holds that key. A digest of a 256-bit secret reveals nothing about it.
+  sealedDigest = "${sealedKeyDir}/device-key.sha384";
 
   # Seals `keyFile`, or a new key on a device that has never run, unless a sealed key exists.
   # Never makes a new key for a device with saved state: that would be a new identity.
@@ -40,6 +43,10 @@ let
               "restore the sealed file, or re-add this device as a new device" >&2
             exit 1
           fi
+          # Written before the sealed key, so a sealed key always has its digest.
+          sha384sum < "$plain" | cut -d ' ' -f 1 > ${sealedDigest}.new
+          sync ${sealedDigest}.new
+          mv ${sealedDigest}.new ${sealedDigest}
         ''
       else
         ''
@@ -65,13 +72,26 @@ let
   '';
 
   # Runs after the daemon reported ready, so the sealed key has loaded and matched the
-  # recorded fingerprint; only then is the plain copy deleted (decision 17).
+  # recorded fingerprint; only then is the plain copy deleted (decision 17), and only while it
+  # is the key that was sealed: `keyFile` may since name another key, which the TPM does not
+  # hold.
   removePlainKey = pkgs.writeShellScript "syncroh-remove-plain-key" ''
-    if [ -e ${lib.escapeShellArg cfg.keyFile} ]; then
-      ${pkgs.coreutils}/bin/rm -f -- ${lib.escapeShellArg cfg.keyFile} \
-        && echo "removed the plain device key ${cfg.keyFile}; the TPM-sealed copy is in use" \
-        || echo "warning: could not remove the plain device key ${cfg.keyFile}" >&2
+    PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+    plain=${lib.escapeShellArg cfg.keyFile}
+    if [ ! -e "$plain" ]; then
+      exit 0
     fi
+    sealed=$(cat ${sealedDigest} 2>/dev/null || true)
+    found=$(sha384sum < "$plain" | cut -d ' ' -f 1)
+    if [ -z "$sealed" ] || [ "$found" != "$sealed" ]; then
+      echo "warning: kept the plain device key $plain: it is not the key sealed in" \
+        "${sealedKey} (its SHA-384 does not match ${sealedDigest}); syncroh uses the sealed" \
+        "key. Delete $plain yourself if it is a copy you no longer need" >&2
+      exit 0
+    fi
+    rm -f -- "$plain" \
+      && echo "removed the plain device key $plain; the TPM-sealed copy is in use" \
+      || echo "warning: could not remove the plain device key $plain" >&2
   '';
 
   # `syncroh` for admins: the daemon only answers its own user, so run as that user with the

@@ -372,3 +372,173 @@ fn a_spec_change_during_a_fork_merges_the_other_head() {
     assert!(c.log.fork().is_none());
     assert_eq!(c.log.merge_target(), None);
 }
+
+/// A device that starts from a newer snapshot never goes back to an older one, also once the
+/// archive that named the older one is gone (a device that enrolled from the newer snapshot,
+/// or ran `store vacuum`).
+#[test]
+fn an_older_snapshot_is_never_adopted() {
+    let mut c = cluster();
+    let first = prune(&mut c);
+    let revoke = EntryBody::AdminRevoke { device: c.m.fp() };
+    c.log.append(revoke, &c.h.key).unwrap();
+    let second = prune(&mut c);
+    assert_eq!(c.log.current_spec().admins, set(&[&c.h]));
+    assert_eq!(c.log.accept(first.clone()).unwrap(), Accepted::AlreadyKnown);
+
+    let mut fresh = Log::verify_from_root(&fp(&c.root), std::slice::from_ref(&second)).unwrap();
+    assert_eq!(fresh.accept(first.clone()).unwrap(), Accepted::Unplaced);
+    assert_eq!(fresh.start_hash(), second.hash().unwrap());
+    assert_eq!(fresh.current_spec().admins, set(&[&c.h]));
+
+    // A device behind both takes the newer one after the older one, never the reverse.
+    let mut behind = Log::verify_from_root(&fp(&c.root), std::slice::from_ref(&first)).unwrap();
+    assert_eq!(behind.accept(second.clone()).unwrap(), Accepted::Extended);
+    assert_eq!(behind.accept(first).unwrap(), Accepted::AlreadyKnown);
+    assert_eq!(behind.current_spec().admins, set(&[&c.h]));
+}
+
+/// A holder of the leaked genesis root rotates to a root of its own and snapshots; the owner
+/// rotates and snapshots too. A device pinned to the genesis root that holds neither rotation
+/// freezes cluster changes once it has seen both snapshots, in either order. A device pinned
+/// to the owner's new root ignores the thief's snapshot.
+#[test]
+fn snapshots_carrying_competing_rotations_freeze_in_either_order() {
+    let c = cluster();
+    let base = all_entries(&c.log);
+    let rotated_snapshot = |new: &SigningKey| {
+        let mut log = Log::verify_from_root(&fp(&c.root), &base).unwrap();
+        log.accept(rotation(log.head(), &c.root, new)).unwrap();
+        log.append(cert(&c.d1), new).unwrap();
+        snapshot(&log, new)
+    };
+    let (r1, thief_root) = (key(20, "root"), key(30, "root"));
+    let owner = rotated_snapshot(&r1);
+    let thief = rotated_snapshot(&thief_root);
+    for (first, second) in [(&thief, &owner), (&owner, &thief)] {
+        let mut device = Log::verify_from_root(&fp(&c.root), &base).unwrap();
+        assert_eq!(device.accept(first.clone()).unwrap(), Accepted::Extended);
+        assert_eq!(device.accept(second.clone()).unwrap(), Accepted::Refused);
+        assert!(device.history_conflict());
+        let next = device.head_spec();
+        assert!(matches!(
+            device.apply(next, &c.h.key),
+            Err(LogError::PrunedHistoryConflict)
+        ));
+    }
+
+    let mut repinned = Log::verify_from_root(&fp(&r1), std::slice::from_ref(&owner)).unwrap();
+    assert_eq!(repinned.accept(thief).unwrap(), Accepted::Unplaced);
+    assert!(!repinned.history_conflict());
+    assert_eq!(repinned.head_root(), fp(&r1));
+}
+
+/// A device that holds the head a carried rotation builds on takes the rotation as an entry,
+/// so a rival rotation it holds competes with it as designed.
+#[test]
+fn a_carried_rotation_competes_with_a_held_one() {
+    let mut c = cluster();
+    let base = c.log.head();
+    let (r1, thief_root) = (key(20, "root"), key(30, "root"));
+    let mut thief = Log::verify_from_root(&fp(&c.root), &all_entries(&c.log)).unwrap();
+    thief.accept(rotation(base, &c.root, &thief_root)).unwrap();
+    thief.append(cert(&c.d1), &thief_root).unwrap();
+    let leaked = snapshot(&thief, &thief_root);
+
+    c.log.accept(rotation(base, &c.root, &r1)).unwrap();
+    assert_eq!(c.log.accept(leaked).unwrap(), Accepted::Unplaced);
+    assert!(c.log.competing_rotations());
+    assert!(c.log.fork().is_some());
+}
+
+/// Two admins revoke each other concurrently: both revocations count and neither is live, so
+/// the head stays at their parent. A root snapshot of that head, made where neither had
+/// arrived, must not bring either admin back, whatever the arrival order.
+#[test]
+fn mutual_revocations_survive_a_snapshot_of_their_parent() {
+    let c = cluster();
+    let base = all_entries(&c.log);
+    let parent = c.log.head();
+    let by_h = signed(
+        parent,
+        EntryBody::AdminRevoke { device: c.m.fp() },
+        &c.h.key,
+    );
+    let by_m = signed(
+        parent,
+        EntryBody::AdminRevoke { device: c.h.fp() },
+        &c.m.key,
+    );
+    let taken = snapshot(&c.log, &c.root);
+    let orders = [
+        [&by_h, &by_m, &taken],
+        [&taken, &by_h, &by_m],
+        [&by_h, &taken, &by_m],
+        [&by_m, &by_h, &taken],
+    ];
+    for (number, order) in orders.into_iter().enumerate() {
+        let mut device = Log::verify_from_root(&fp(&c.root), &base).unwrap();
+        for entry in order {
+            device.accept(entry.clone()).unwrap();
+        }
+        assert_eq!(device.current_spec().admins, set(&[]), "order {number}");
+        let restarted = Log::verify_from_root(&fp(&c.root), &all_entries(&device)).unwrap();
+        assert_eq!(restarted.current_spec().admins, set(&[]), "order {number}");
+    }
+
+    let mut holder = Log::verify_from_root(&fp(&c.root), &base).unwrap();
+    holder.accept(by_h).unwrap();
+    holder.accept(by_m).unwrap();
+    assert!(matches!(
+        holder.snapshot(),
+        Err(LogError::RevokedAdminInSnapshot(_))
+    ));
+}
+
+/// Only a merge that names a refused late entry lifts the freeze it caused.
+#[test]
+fn a_merge_naming_another_entry_keeps_the_freeze() {
+    let mut c = cluster();
+    let pruned_head = c.log.head();
+    prune(&mut c);
+    let grant = next_spec(&c, pruned_head, &[&c.h, &c.m], &[&c.d1, &c.d2, &c.d3, &c.h]);
+    let late = signed(pruned_head, EntryBody::SpecUpdate { spec: grant }, &c.h.key);
+    assert_eq!(c.log.accept(late.clone()).unwrap(), Accepted::Refused);
+
+    let unrelated = LogHash::from_bytes([7; 48]);
+    let merged = next_spec(&c, c.log.head(), &[&c.h, &c.m], &[&c.d1, &c.d2]);
+    let body = EntryBody::Merge {
+        other_parent: unrelated,
+        spec: merged,
+    };
+    c.log.append(body, &c.h.key).unwrap();
+    assert!(c.log.history_conflict());
+    assert_eq!(c.log.merge_target(), Some(late.hash().unwrap()));
+}
+
+/// A log from genesis that holds the owner's rotation refuses a snapshot carrying a rival
+/// rotation it cannot place, and a merge naming that snapshot lifts the freeze.
+#[test]
+fn a_merge_names_a_refused_snapshot_in_a_log_from_genesis() {
+    let mut c = cluster();
+    let mut thief = Log::verify_from_root(&fp(&c.root), &all_entries(&c.log)).unwrap();
+    thief.append(cert(&c.d1), &c.root).unwrap();
+    let thief_root = key(30, "root");
+    thief
+        .accept(rotation(thief.head(), &c.root, &thief_root))
+        .unwrap();
+    let leaked = snapshot(&thief, &thief_root);
+
+    c.log
+        .accept(rotation(c.log.head(), &c.root, &key(20, "root")))
+        .unwrap();
+    assert_eq!(c.log.accept(leaked.clone()).unwrap(), Accepted::Refused);
+    assert_eq!(c.log.merge_target(), Some(leaked.hash().unwrap()));
+    let merged = next_spec(&c, c.log.head(), &[&c.h, &c.m], &[&c.d1]);
+    let merge = c.log.spec_change(merged);
+    assert_eq!(
+        c.log.accept(signed(c.log.head(), merge, &c.h.key)).unwrap(),
+        Accepted::Extended
+    );
+    assert!(!c.log.history_conflict());
+}

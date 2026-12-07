@@ -97,3 +97,37 @@ fn roll_back_is_refused_once_the_log_starts_from_a_snapshot() {
     assert_eq!(store.log_entries().unwrap(), vec![snapshot]);
     assert_eq!(store.archived_log_hashes().unwrap().len(), 2);
 }
+
+/// Format version 1 cannot decode a log entry of version 2 (a root rotation, a raised minimum
+/// version, send-only folders), so the roll-back refuses while one is stored.
+#[test]
+fn roll_back_is_refused_while_a_newer_entry_version_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let mut entries = log_entries();
+    let mut newer = Entry::new(
+        entries[1].hash().unwrap(),
+        EntryBody::AdminRevoke {
+            device: fp(&key(1)),
+        },
+    );
+    newer.version = 2;
+    newer.sign(&key(50)).unwrap();
+    entries.push(newer);
+    store.put_log_entries(&entries).unwrap();
+    drop(store);
+
+    let refused = Store::roll_back(&path, MIGRATIONS, 1);
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::Migration { source, .. })
+                if matches!(**source, StoreError::LogEntryTooNew(1))
+        ),
+        "{refused:?}"
+    );
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.format_version(), 2);
+    assert_eq!(store.log_entries().unwrap(), entries);
+}

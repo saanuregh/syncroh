@@ -79,6 +79,12 @@ fn send_only_device_keeps_its_version_until_override() {
         "{status}"
     );
     assert!(status.contains("    new-on-b.txt"), "{status}");
+    // a never acknowledges what it holds, so b's compaction waits on it, and b says why.
+    wait_until("b names a as send-only in compaction waits", || {
+        sync(b);
+        b.ok(&["status", "-v"])
+            .contains("compaction waits on a (send-only: until it overrides or catches up)")
+    });
 
     let pushed = a.ok(&["folder", "override", "docs"]);
     assert!(
