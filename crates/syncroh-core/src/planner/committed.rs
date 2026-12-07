@@ -32,11 +32,7 @@ impl Planner {
             .iter()
             .flat_map(|(&author, epochs)| {
                 epochs.iter().map(move |(&epoch, &next)| {
-                    let first_uncommitted = self
-                        .uncommitted
-                        .get(&(author, epoch))
-                        .and_then(|sequences| sequences.keys().next().copied())
-                        .unwrap_or(next);
+                    let first_uncommitted = self.first_uncommitted(author, epoch).unwrap_or(next);
                     (author, epoch, next.min(first_uncommitted))
                 })
             })
@@ -49,6 +45,13 @@ impl Planner {
             progress.sort();
         }
         progress
+    }
+
+    /// The lowest sequence of `author` in `epoch` not yet committed to the index.
+    pub(super) fn first_uncommitted(&self, author: Fingerprint, epoch: u64) -> Option<u64> {
+        self.uncommitted
+            .get(&(author, epoch))
+            .and_then(|sequences| sequences.keys().next().copied())
     }
 
     /// The epoch this device signs and acknowledges in.

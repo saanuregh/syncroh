@@ -91,6 +91,7 @@ impl SignedAck {
     ) -> Result<SignedAck, AckError> {
         progress.sort();
         let acker_key = key.public();
+        let alg = acker_key.alg();
         let mut ack = SignedAck {
             cluster_id: *cluster_id,
             folder,
@@ -99,7 +100,7 @@ impl SignedAck {
             acker_epoch,
             issued_s,
             progress,
-            signature: Signature::from_bytes(key.public().alg(), Vec::new()),
+            signature: Signature::from_bytes(alg, Vec::new()),
         };
         ack.check_shape()?;
         ack.signature = key

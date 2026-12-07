@@ -129,11 +129,7 @@ impl Planner {
                 let Some(epoch) = base.replaced_epoch.checked_add(1) else {
                     return false;
                 };
-                let first_uncommitted = self
-                    .uncommitted
-                    .get(&(*author, epoch))
-                    .and_then(|sequences| sequences.keys().next().copied())
-                    .unwrap_or(u64::MAX);
+                let first_uncommitted = self.first_uncommitted(*author, epoch).unwrap_or(u64::MAX);
                 self.received_through(*author, epoch).min(first_uncommitted) >= end
             })
     }
@@ -143,9 +139,8 @@ impl Planner {
         counted.iter().all(|(_, progress)| {
             progress.iter().all(|acked| {
                 let replaced = self
-                    .bases
-                    .get(&acked.author)
-                    .is_some_and(|base| acked.epoch <= base.replaced_epoch);
+                    .replaced_through(&acked.author)
+                    .is_some_and(|through| acked.epoch <= through);
                 acked.author == self.me
                     || replaced
                     || self
