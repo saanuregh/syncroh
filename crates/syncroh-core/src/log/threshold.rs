@@ -121,8 +121,8 @@ impl Threshold {
 }
 
 /// Whether `after` differs from `before` only by removed devices, admins, folder members
-/// (direct `devices` entries) and whole folders, plus the `receive_only` entries those
-/// removals force out, and the raise to [`THRESHOLD_VERSION`] that [`Entry::with_approvals`]
+/// (direct `devices` entries) and whole folders, plus the `receive_only` and `send_only`
+/// entries those removals force out, and the raise to [`THRESHOLD_VERSION`] that [`Entry::with_approvals`]
 /// makes. Any other difference, even one that restricts, is not a removal.
 pub fn removals_only(before: &ClusterSpec, after: &ClusterSpec) -> bool {
     let same_settings = before.format == after.format
@@ -157,16 +157,14 @@ fn folder_removals_only(after: &ClusterSpec, old: &FolderEntry, new: &FolderEntr
                 .device(name)
                 .is_some_and(|device| device.groups.iter().any(|g| new.groups.contains(g)))
     };
+    let forced_out_only = |old: &[String], new: &[String]| {
+        new.iter().all(|name| old.contains(name))
+            && old.iter().all(|name| new.contains(name) || !member(name))
+    };
     old.groups == new.groups
         && new.devices.iter().all(|name| old.devices.contains(name))
-        && new
-            .receive_only
-            .iter()
-            .all(|name| old.receive_only.contains(name))
-        && old
-            .receive_only
-            .iter()
-            .all(|name| new.receive_only.contains(name) || !member(name))
+        && forced_out_only(&old.receive_only, &new.receive_only)
+        && forced_out_only(&old.send_only, &new.send_only)
 }
 
 impl Log {

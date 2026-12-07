@@ -128,6 +128,8 @@ pub enum NodeError {
     Log(#[from] LogError),
     #[error("folder {0:?} is not running")]
     NoFolder(String),
+    #[error("this device is not send-only for folder {0:?}; only a send-only device overrides")]
+    NotSendOnly(String),
     #[error("folder storage")]
     Storage(#[from] StorageError),
     #[error("the node has stopped")]
@@ -228,6 +230,8 @@ pub struct FolderStatus {
     /// Paths where an incoming conflicting edit waits until this device holds the file
     /// (decision 68).
     pub waiting_scan: Detail,
+    /// On a send-only device, paths whose incoming changes it did not apply (M2 decision 19).
+    pub out_of_sync: Detail,
 }
 
 /// How many paths are in some state, and the first [`Detail::SAMPLE`] of them.
@@ -470,6 +474,13 @@ impl Node {
         let folder = folder.to_owned();
         self.call(|reply| Control::GuardDecision(folder, Event::GuardRejected, reply))
             .await?
+    }
+
+    /// Pushes this send-only device's version of every out-of-sync path
+    /// (`syncroh folder override`).
+    pub async fn override_folder(&self, folder: &str) -> Result<(), NodeError> {
+        let folder = folder.to_owned();
+        self.call(|reply| Control::Override(folder, reply)).await?
     }
 
     pub async fn list_trash(&self, folder: &str) -> Result<Vec<TrashEntry>, NodeError> {

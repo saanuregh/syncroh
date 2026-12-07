@@ -79,7 +79,9 @@ impl Planner {
                     self.scan_unknown(now, file, resync, &mut plan, out)
                 }
                 Some(LocalState::NotStored | LocalState::Ignored) => {}
-                Some(LocalState::Present) | None => self.scan_known(now, file, &mut plan, out),
+                Some(LocalState::Present) | None => {
+                    self.scan_known(now, file, resync, &mut plan, out)
+                }
             }
         }
 
@@ -156,6 +158,9 @@ impl Planner {
             self.resume_copy_waits(out);
         }
         self.cancel_unwanted(cancelled, out);
+        if self.send_only {
+            self.recheck_out_of_sync(&scan);
+        }
         let pulling = self.pulling_after_reset();
         let resync_paths = &self.resync_paths;
         self.known_records
@@ -167,6 +172,7 @@ impl Planner {
         &mut self,
         now: Duration,
         file: ScannedFile,
+        resync: bool,
         plan: &mut ScanPlan,
         out: &mut Vec<Command>,
     ) {
@@ -180,6 +186,11 @@ impl Planner {
         }
         let record = self.index.get(&file.path).map(|entry| entry.record.clone());
         match record {
+            None if self.out_of_sync.contains_key(&file.path) => {
+                if let Some(file) = self.scanned_beside_held(file, resync) {
+                    self.push_new(now, file, None, &mut plan.changes, out);
+                }
+            }
             None => self.push_new(now, file, None, &mut plan.changes, out),
             Some(record) if record.deleted => {
                 self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
@@ -408,7 +419,7 @@ impl Planner {
         }
     }
 
-    fn scanned_record(&self, file: &ScannedFile, version: VersionVector) -> FileRecord {
+    pub(super) fn scanned_record(&self, file: &ScannedFile, version: VersionVector) -> FileRecord {
         FileRecord {
             path: file.path.clone(),
             kind: file.kind,

@@ -191,7 +191,8 @@ impl Engine {
                 // An empty index that keeps the clone stop and the cloned authors: a stopped
                 // folder stays stopped (the reset is then ignored), and refused authors stay
                 // refused until the spec changes, as across any restart. The guard's window,
-                // held deletes, refused batches and copy waits go with the index they belong to.
+                // held deletes, refused batches, copy waits and out-of-sync records go with the
+                // index they belong to.
                 let kept = PlannerState {
                     epoch,
                     next_seq: 1,
@@ -208,6 +209,7 @@ impl Engine {
                     resync_paths: Vec::new(),
                     refused_batches: Vec::new(),
                     copy_waits: Vec::new(),
+                    out_of_sync: Vec::new(),
                 };
                 let (planner, restored) = Planner::restore(planner_config, key, &self.spec, kept);
                 let paused: Vec<Command> = restored

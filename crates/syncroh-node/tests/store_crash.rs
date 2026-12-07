@@ -40,6 +40,7 @@ fn crash_state(k: u64) -> PlannerState {
         resync_paths: Vec::new(),
         refused_batches: Vec::new(),
         copy_waits: Vec::new(),
+        out_of_sync: Vec::new(),
     }
 }
 

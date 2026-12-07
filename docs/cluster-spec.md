@@ -48,7 +48,7 @@ receive_only = ["nas"]
 | `base` | for apply | The log head the spec was exported or diffed against. `apply` refuses the spec if the log has moved on since, or if `base` is missing. Export or diff again, then reapply your edits. `diff` keeps an old `base` when the spec would undo later changes, unless given `--rebase`. |
 | `admins` | no | Device names that may change the cluster. Each one also needs a root-signed admin certificate, so adding an admin asks for the 24 recovery words. |
 | `approvals` | no, default 1 | How many admins must approve a change, at least 1. Above 1, `apply` of a change one admin may not make alone becomes a proposal that other admins list with `syncroh cluster proposals` and approve with `syncroh cluster approve <id>`; it applies once enough have approved, and expires after 7 days or when another change lands first. Removing devices, folder members or whole folders needs one admin; removing or revoking admins needs `approvals` (at most all other admins) of the admins that stay; every other change needs `approvals`. The recovery words (`--words-file`) can make any change alone. With fewer admins than `approvals`, only the recovery words can make changes that need `approvals`; `config check` warns about it. The first such change raises `min_version` to 2. |
-| `min_version` | no, default 1 | The protocol version every member must run, at least 1. `apply` refuses to raise it while a member has not connected to this device with that version since its daemon started, and it can never be lowered. A root rotation raises it to 2 by itself. |
+| `min_version` | no, default 1 | The protocol version every member must run, at least 1. `apply` refuses to raise it while a member has not connected to this device with that version since its daemon started, and it can never be lowered. A root rotation or a folder's `send_only` raises it to 2 by itself. |
 
 Unknown fields are errors, so a misspelt field cannot be silently ignored.
 
@@ -71,6 +71,7 @@ A device that is not listed is refused at connect, and its updates are rejected.
 | `devices` | no | Device names that share the folder. |
 | `groups` | no | Groups whose devices share the folder. Each group must be listed by some device. |
 | `receive_only` | no | Members whose changes the other devices refuse. Each must be a member of the folder. |
+| `send_only` | no | Members that keep their own version: changes from other devices are not applied there, and `status` counts them as `out-of-sync`, until `syncroh folder override <id>` on that device pushes its version (its files replace the others' versions, and files it does not have are deleted under the delete guard). The other devices accept its changes as usual. Each must be a member of the folder and not receive-only. Using it raises `min_version` to 2. |
 
 Only devices listed for a folder, directly or through a group, may read or write it.
 

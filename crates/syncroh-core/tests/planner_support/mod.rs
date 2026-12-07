@@ -89,6 +89,7 @@ impl World {
                 fp(&self.desk),
             ]),
             receive_only: BTreeSet::from([fp(&self.nas)]),
+            send_only: BTreeSet::new(),
         };
         EffectiveSpec {
             devices,

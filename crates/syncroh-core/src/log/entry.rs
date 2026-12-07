@@ -208,16 +208,25 @@ impl EntryBody {
     }
 }
 
-/// A spec as version-1 entries encode it: [`ClusterSpec`] without `min_version`.
+/// A spec as version-1 entries encode it: [`ClusterSpec`] without `min_version`, and folders
+/// without `send_only`, which needs `min_version` 2 and so a version-2 entry.
 #[derive(Serialize, Deserialize)]
 struct SpecV1 {
     format: u32,
     base: Option<LogHash>,
     devices: Vec<DeviceEntry>,
     admins: Vec<String>,
-    folders: Vec<FolderEntry>,
+    folders: Vec<FolderV1>,
     approvals: u32,
     policies: Vec<PolicyFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FolderV1 {
+    id: String,
+    devices: Vec<String>,
+    groups: Vec<String>,
+    receive_only: Vec<String>,
 }
 
 impl From<ClusterSpec> for SpecV1 {
@@ -227,7 +236,16 @@ impl From<ClusterSpec> for SpecV1 {
             base: spec.base,
             devices: spec.devices,
             admins: spec.admins,
-            folders: spec.folders,
+            folders: spec
+                .folders
+                .into_iter()
+                .map(|folder| FolderV1 {
+                    id: folder.id,
+                    devices: folder.devices,
+                    groups: folder.groups,
+                    receive_only: folder.receive_only,
+                })
+                .collect(),
             approvals: spec.approvals,
             policies: spec.policies,
         }
@@ -241,7 +259,17 @@ impl From<SpecV1> for ClusterSpec {
             base: spec.base,
             devices: spec.devices,
             admins: spec.admins,
-            folders: spec.folders,
+            folders: spec
+                .folders
+                .into_iter()
+                .map(|folder| FolderEntry {
+                    id: folder.id,
+                    devices: folder.devices,
+                    groups: folder.groups,
+                    receive_only: folder.receive_only,
+                    send_only: Vec::new(),
+                })
+                .collect(),
             approvals: spec.approvals,
             policies: spec.policies,
             min_version: FIRST_VERSION,

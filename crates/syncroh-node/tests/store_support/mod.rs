@@ -30,6 +30,7 @@ pub const FOLDER_REFUSED: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_refused_batches");
 pub const FOLDER_COPY_WAITS: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_copy_waits");
+pub const OUT_OF_SYNC: TableDefinition<(&str, &[u8]), &[u8]> = TableDefinition::new("out_of_sync");
 pub const FOLDER_KNOWN: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("folder_known");
 pub const BATCHES: TableDefinition<(&str, &[u8; 48], u64, u64), &[u8]> =
@@ -135,6 +136,11 @@ pub fn sample_state() -> PlannerState {
             main: path("b.txt"),
             resolution: Some(entry("b.txt", 7)),
         }],
+        out_of_sync: vec![
+            record("held", 8, 6),
+            record("held", 9, 7),
+            record("y", 10, 8),
+        ],
     }
 }
 

@@ -73,6 +73,10 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
             node.reject_folder(&id).await.map_err(failed)?;
             Ok(Reply::Done)
         }
+        Command::FolderOverride { id } => {
+            node.override_folder(&id).await.map_err(failed)?;
+            Ok(Reply::Done)
+        }
         Command::ClusterExport { at: None } => Ok(Reply::Spec(log(node).await?.head_spec())),
         Command::ClusterExport { at: Some(at) } => log(node)
             .await?
@@ -245,6 +249,7 @@ async fn folder_rows_of(
                 held_deletes: path_sample(&folder.held_deletes),
                 unsent: path_sample(&folder.unsent),
                 waiting_scan: path_sample(&folder.waiting_scan),
+                out_of_sync: path_sample(&folder.out_of_sync),
             }
         })
         .collect())
@@ -346,6 +351,7 @@ async fn device_remove(node: &Node, name: &str) -> Answer {
     for folder in &mut spec.folders {
         folder.devices.retain(|device| device != name);
         folder.receive_only.retain(|device| device != name);
+        folder.send_only.retain(|device| device != name);
     }
     apply_checked(node, spec).await
 }
@@ -391,6 +397,7 @@ async fn folder_share(node: &Node, id: &str, devices: Vec<String>) -> Answer {
             devices: members,
             groups: Vec::new(),
             receive_only: Vec::new(),
+            send_only: Vec::new(),
         });
     }
     apply_checked(node, spec).await

@@ -102,6 +102,9 @@ pub struct Node {
     /// Author, epoch and sequence of every record in a batch this node refused as
     /// unauthorized; a spec change may rewind the author's progress to one of them.
     pub refused: BTreeSet<(Fingerprint, u64, u64)>,
+    /// An override left deletes to the delete guard, so what confirming it publishes is the
+    /// override's.
+    pub override_held: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +160,8 @@ pub struct Sim {
     pub(crate) next_pull: u64,
     /// Every record any node sent, in send order.
     pub published: Vec<FileRecord>,
+    /// The records overrides published (M2 decision 20), deletes the guard held included.
+    pub overrides: Vec<FileRecord>,
     /// Invariant breaks seen while running, such as a vector that went backwards.
     pub violations: Vec<String>,
     pub steps: u64,
@@ -194,6 +199,7 @@ impl Sim {
             pulls: BTreeMap::new(),
             next_pull: 1,
             published: Vec::new(),
+            overrides: Vec::new(),
             violations: Vec::new(),
             steps: 0,
             trace: std::env::var_os("SIM_TRACE").is_some(),
@@ -217,6 +223,7 @@ impl Sim {
                 spec_version: 0,
                 guard_hold: false,
                 refused: BTreeSet::new(),
+                override_held: false,
             });
         }
         for node in 0..sim.nodes.len() {
@@ -353,7 +360,27 @@ impl Sim {
             Event::RemoteBatch(batch) => Some((batch.author, batch.epoch, batch.records.clone())),
             _ => None,
         };
+        let overriding = matches!(event, Event::Override);
+        let by_override = overriding
+            || (matches!(event, Event::GuardConfirmed) && self.nodes[node].override_held);
+        if matches!(event, Event::GuardConfirmed | Event::GuardRejected) {
+            self.nodes[node].override_held = false;
+        }
         let commands = self.nodes[node].planner.handle(now, event);
+        if by_override {
+            self.overrides.extend(
+                commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        Command::SendBatch(batch) => Some(batch.records.iter().cloned()),
+                        _ => None,
+                    })
+                    .flatten(),
+            );
+        }
+        if overriding && self.nodes[node].planner.held_deletes().next().is_some() {
+            self.nodes[node].override_held = true;
+        }
         if let Some(event) = traced {
             println!("[{}] {} <- {event}", self.steps, self.nodes[node].name);
             for command in &commands {

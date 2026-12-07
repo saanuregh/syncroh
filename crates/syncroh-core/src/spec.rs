@@ -18,6 +18,9 @@ pub const POLICY_SUFFIX: &str = ".cedar";
 pub const FINGERPRINT_PREFIX: &str = "sha384:";
 const MAX_NAME_LEN: usize = 64;
 const ENDPOINT_ID_LEN: usize = 32;
+/// The protocol version a spec with send-only devices needs: version-1 log entries cannot
+/// carry `send_only`, and M1 devices would not hold back.
+pub const SEND_ONLY_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpecError {
@@ -47,6 +50,12 @@ pub enum SpecError {
     UnknownGroup { folder: String, group: String },
     #[error("folder {folder:?}: receive-only device {device:?} is not a member of the folder")]
     ReceiveOnlyNotMember { folder: String, device: String },
+    #[error("folder {folder:?}: send-only device {device:?} is not a member of the folder")]
+    SendOnlyNotMember { folder: String, device: String },
+    #[error("folder {folder:?}: device {device:?} cannot be both send-only and receive-only")]
+    SendAndReceiveOnly { folder: String, device: String },
+    #[error("send_only needs min_version {SEND_ONLY_VERSION} or above")]
+    SendOnlyNeedsVersion,
     #[error("approvals must be at least 1, got {0}")]
     InvalidApprovals(u32),
     #[error("min_version must be at least 1")]
@@ -98,6 +107,9 @@ pub struct FolderEntry {
     pub devices: Vec<String>,
     pub groups: Vec<String>,
     pub receive_only: Vec<String>,
+    /// Members that keep their own version: incoming changes are not applied there until
+    /// `folder override` (M2 decision 19). Only carried by version-2 log entries.
+    pub send_only: Vec<String>,
 }
 
 /// One `*.cedar` file, kept verbatim so the signed spec holds exactly what the admin wrote;
@@ -150,6 +162,8 @@ struct RawFolder {
     groups: Vec<String>,
     #[serde(default)]
     receive_only: Vec<String>,
+    #[serde(default)]
+    send_only: Vec<String>,
 }
 
 fn default_approvals() -> u32 {
@@ -200,7 +214,7 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
             })
         })
         .collect::<Result<_, SpecError>>()?;
-    let spec = ClusterSpec {
+    let mut spec = ClusterSpec {
         format: raw.format,
         base: raw.base.as_deref().map(str::parse).transpose()?,
         devices,
@@ -213,12 +227,22 @@ pub fn parse_spec_dir(files: &SpecFiles) -> Result<ClusterSpec, SpecError> {
                 devices: folder.devices,
                 groups: folder.groups,
                 receive_only: folder.receive_only,
+                send_only: folder.send_only,
             })
             .collect(),
         approvals: raw.approvals,
         policies,
         min_version: raw.min_version,
     };
+    // Version-1 log entries cannot carry `send_only`, so using it raises the version every
+    // member must run, as `diff` then shows.
+    if spec
+        .folders
+        .iter()
+        .any(|folder| !folder.send_only.is_empty())
+    {
+        spec.min_version = spec.min_version.max(SEND_ONLY_VERSION);
+    }
     spec.validate()?;
     Ok(spec)
 }
@@ -314,18 +338,38 @@ impl ClusterSpec {
                 }
                 unique(&mut folder_groups, "folder group", group)?;
             }
+            let is_member = |device: &DeviceEntry| {
+                members.contains(device.name.as_str())
+                    || device.groups.iter().any(|g| folder.groups.contains(g))
+            };
             let mut receive_only = BTreeSet::new();
             for name in &folder.receive_only {
-                let device = self.known_device(&context, name)?;
-                let member = members.contains(name.as_str())
-                    || device.groups.iter().any(|g| folder.groups.contains(g));
-                if !member {
+                if !is_member(self.known_device(&context, name)?) {
                     return Err(SpecError::ReceiveOnlyNotMember {
                         folder: folder.id.clone(),
                         device: name.clone(),
                     });
                 }
                 unique(&mut receive_only, "receive-only device", name)?;
+            }
+            let mut send_only = BTreeSet::new();
+            for name in &folder.send_only {
+                if !is_member(self.known_device(&context, name)?) {
+                    return Err(SpecError::SendOnlyNotMember {
+                        folder: folder.id.clone(),
+                        device: name.clone(),
+                    });
+                }
+                if receive_only.contains(name.as_str()) {
+                    return Err(SpecError::SendAndReceiveOnly {
+                        folder: folder.id.clone(),
+                        device: name.clone(),
+                    });
+                }
+                unique(&mut send_only, "send-only device", name)?;
+            }
+            if !send_only.is_empty() && self.min_version < SEND_ONLY_VERSION {
+                return Err(SpecError::SendOnlyNeedsVersion);
             }
         }
         if self.approvals == 0 {
@@ -412,6 +456,7 @@ pub struct EffectiveDevice {
 pub struct EffectiveFolder {
     pub members: BTreeSet<Fingerprint>,
     pub receive_only: BTreeSet<Fingerprint>,
+    pub send_only: BTreeSet<Fingerprint>,
 }
 
 impl EffectiveSpec {
@@ -450,6 +495,7 @@ impl EffectiveSpec {
                         .iter()
                         .filter_map(fingerprint_of)
                         .collect(),
+                    send_only: folder.send_only.iter().filter_map(fingerprint_of).collect(),
                 };
                 (folder.id.clone(), effective)
             })
@@ -498,15 +544,16 @@ impl EffectiveSpec {
                     .filter(|fingerprint| devices.contains_key(fingerprint))
                     .copied()
                     .collect();
-                let receive_only = mine
-                    .receive_only
-                    .union(&theirs.receive_only)
-                    .filter(|fingerprint| members.contains(fingerprint))
-                    .copied()
-                    .collect();
+                let restricted = |mine: &BTreeSet<Fingerprint>, theirs| {
+                    mine.union(theirs)
+                        .filter(|fingerprint| members.contains(fingerprint))
+                        .copied()
+                        .collect()
+                };
                 let folder = EffectiveFolder {
+                    receive_only: restricted(&mine.receive_only, &theirs.receive_only),
+                    send_only: restricted(&mine.send_only, &theirs.send_only),
                     members,
-                    receive_only,
                 };
                 Some((id.clone(), folder))
             })

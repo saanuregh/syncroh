@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Calls from the [`super::Node`] handle, answered by the event loop: status, index lookups,
-//! config reloads, applied specs, guard confirmations, folder rebinds, trash, sync and stop.
+//! config reloads, applied specs, guard confirmations, overrides, folder rebinds, trash, sync
+//! and stop.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +31,8 @@ pub(super) enum Control {
     SpecApplied(Box<EffectiveSpec>),
     /// `GuardConfirmed` or `GuardRejected` for a folder's held deletes.
     GuardDecision(String, Event, oneshot::Sender<Result<(), NodeError>>),
+    /// `folder override` on a send-only device.
+    Override(String, oneshot::Sender<Result<(), NodeError>>),
     ListTrash(String, oneshot::Sender<Result<Vec<TrashEntry>, NodeError>>),
     RestoreTrash(String, TrashId, oneshot::Sender<Result<NfcPath, NodeError>>),
     Conflicts(oneshot::Sender<Vec<(String, NfcPath)>>),
@@ -64,6 +67,24 @@ impl Engine {
                         runtime.clear_guard_pause();
                         self.pending.push_back((folder, decision));
                         Ok(())
+                    }
+                    _ => Err(NodeError::NoFolder(folder)),
+                };
+                let _ = reply.send(result);
+            }
+            Control::Override(folder, reply) => {
+                let send_only = self
+                    .spec
+                    .folders
+                    .get(&folder)
+                    .is_some_and(|spec| spec.send_only.contains(&self.me));
+                let result = match self.folders.get(&folder) {
+                    Some(runtime) if runtime.planner.is_some() && send_only => {
+                        self.pending.push_back((folder, Event::Override));
+                        Ok(())
+                    }
+                    Some(runtime) if runtime.planner.is_some() => {
+                        Err(NodeError::NotSendOnly(folder))
                     }
                     _ => Err(NodeError::NoFolder(folder)),
                 };

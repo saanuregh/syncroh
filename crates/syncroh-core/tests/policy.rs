@@ -322,3 +322,64 @@ fn removed_device_denied_everything() {
         Decision::Allow
     );
 }
+
+/// Plan M2 decision 19: `send_only` names folder members that are not receive-only, raises
+/// `min_version` to 2 (version-1 log entries cannot carry it) and adds no policy rule.
+#[test]
+fn send_only_rules() {
+    let mut s = setup();
+    let parse = |folder_lines: &str| {
+        let mut text = "format = 1\nadmins = [\"laptop\", \"desk\"]\n".to_owned();
+        for (device, groups) in [
+            (&s.laptop, ""),
+            (&s.desk, ""),
+            (&s.phone, "\"family\""),
+            (&s.nas, ""),
+        ] {
+            text += &device_toml(device, groups);
+        }
+        text += "\n[[folder]]\nid = \"photos\"\ndevices = [\"laptop\", \"nas\"]\n";
+        text += "groups = [\"family\"]\nreceive_only = [\"nas\"]\n";
+        text += folder_lines;
+        parse_spec_dir(&SpecFiles {
+            files: vec![SpecFile {
+                name: "cluster.toml".to_owned(),
+                contents: text,
+            }],
+        })
+    };
+    let spec = parse("send_only = [\"phone\"]\n").unwrap();
+    assert_eq!(spec.min_version, 2);
+    assert_eq!(spec.folders[0].send_only, ["phone"]);
+    let errors = [
+        ("send_only = [\"desk\"]\n", "not a member"),
+        ("send_only = [\"nas\"]\n", "both send-only and receive-only"),
+        ("send_only = [\"phone\", \"phone\"]\n", "duplicate"),
+    ];
+    for (lines, wanted) in errors {
+        let error = parse(lines).unwrap_err().to_string();
+        assert!(error.contains(wanted), "{lines}: {error}");
+    }
+    let mut lowered = spec.clone();
+    lowered.min_version = 1;
+    assert!(lowered.validate().is_err());
+
+    let mut next = s.spec(true, &[]);
+    next.folders[0].send_only = vec!["phone".to_owned()];
+    next.min_version = 2;
+    let entry = s.log.apply(next, &s.root).unwrap();
+    assert_eq!(entry.version, 2);
+    assert_eq!(
+        Entry::from_bytes(&entry.to_bytes().unwrap()).unwrap(),
+        entry
+    );
+    let effective = s.log.current_spec();
+    assert_eq!(effective.folders["photos"].send_only, set(&[&s.phone]));
+    let auth = s.authorizer();
+    for action in [Action::Read, Action::Write, Action::Delete] {
+        assert_eq!(
+            check(&auth, &s.phone, action, &photo("a.jpg")),
+            Decision::Allow
+        );
+    }
+}

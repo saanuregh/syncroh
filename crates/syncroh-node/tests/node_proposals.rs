@@ -38,6 +38,7 @@ fn with_folder(spec: &ClusterSpec, id: &str) -> ClusterSpec {
         devices: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
         groups: Vec::new(),
         receive_only: Vec::new(),
+        send_only: Vec::new(),
     });
     next
 }

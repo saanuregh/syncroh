@@ -29,13 +29,20 @@ pub(super) fn publishes(local: &FileRecord, remote: &FileRecord, resolution: &Re
 }
 
 impl Planner {
-    /// Merges admitted remote records; their deletes count for the guard.
+    /// Merges admitted remote records; their deletes count for the guard. A send-only device
+    /// holds them back instead.
     pub(super) fn merge_remote(
         &mut self,
         now: Duration,
         records: Vec<FileRecord>,
         out: &mut Vec<Command>,
     ) {
+        if self.send_only {
+            for remote in records {
+                self.hold_back(remote);
+            }
+            return;
+        }
         let running = self.phase == Phase::Running;
         let mut steps = Vec::new();
         let mut planned = BTreeSet::new();

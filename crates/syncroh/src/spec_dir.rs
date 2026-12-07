@@ -122,11 +122,12 @@ pub fn render(spec: &ClusterSpec) -> String {
 }
 
 /// A folder's name lists with their `cluster.toml` keys, in file order.
-fn folder_lists(folder: &FolderEntry) -> [(&'static str, &[String]); 3] {
+fn folder_lists(folder: &FolderEntry) -> [(&'static str, &[String]); 4] {
     [
         ("devices", &folder.devices),
         ("groups", &folder.groups),
         ("receive_only", &folder.receive_only),
+        ("send_only", &folder.send_only),
     ]
 }
 

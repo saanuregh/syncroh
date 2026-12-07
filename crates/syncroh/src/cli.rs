@@ -58,7 +58,7 @@ pub enum Command {
     Run,
     /// Show this device, its peers and folders
     Status {
-        /// Also list each folder's held deletes, unsent and waiting edits in detail
+        /// Also list each folder's held deletes, unsent, waiting and out-of-sync edits in detail
         #[arg(short, long)]
         verbose: bool,
     },
@@ -129,6 +129,10 @@ pub enum FolderCommand {
     /// Undo the deletes a folder's delete guard holds: files deleted here come back from peers,
     /// files deleted on other devices are kept and sent back to them
     Reject { id: String },
+    /// On a send-only device, push this device's version of every out-of-sync path: its files
+    /// replace the other devices' versions, and files it does not have are deleted there,
+    /// under the delete guard
+    Override { id: String },
     /// Bind a folder stopped by an identity mismatch to the directory at its path, keeping its
     /// saved index: files missing there are deleted on every device, under the delete guard
     Rebind {

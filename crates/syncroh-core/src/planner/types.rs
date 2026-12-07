@@ -123,6 +123,11 @@ pub enum Event {
     /// The user rejected held deletes (`syncroh folder reject`): files deleted here come back
     /// from peers, and files deleted elsewhere are kept and published again.
     GuardRejected,
+    /// The user of a send-only device pushes its version of every out-of-sync path
+    /// (`syncroh folder override`, M2 decision 20): a file it has is published again over
+    /// every version it holds back, and one it does not have is deleted, under the delete
+    /// guard. Before the first full scan it waits for that scan; a restart forgets it.
+    Override,
     SpecChanged(EffectiveSpec),
     /// The folder's ignore patterns changed (decision 52).
     IgnoreChanged(IgnoreMatcher),
@@ -457,6 +462,9 @@ pub struct PlannerState {
     /// restored planner fetches each again after its first full scan, unless the scan found
     /// the copy, so a restart never leaves a resolution unpublished.
     pub copy_waits: Vec<WaitingCopy>,
+    /// On a send-only device, the incoming records it did not apply, the newest per path,
+    /// sorted by path (M2 decision 19).
+    pub out_of_sync: Vec<FileRecord>,
 }
 
 /// A remote loser's conflict copy this device still has to fetch before it publishes the

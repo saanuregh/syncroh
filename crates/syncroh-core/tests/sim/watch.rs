@@ -19,14 +19,16 @@ impl Sim {
         let steps = self.steps;
         let mut broken = Vec::new();
         // What the node knows of a path: its index record merged with the records still
-        // pending there. First sync stores a local record concurrent with the cluster's one
-        // while that one waits in the step, so the index record alone may dip.
+        // pending or held out of sync there. First sync stores a local record concurrent with
+        // the cluster's one while that one waits in the step, so the index record alone may
+        // dip.
         let mut known: BTreeMap<NfcPath, VersionVector> = BTreeMap::new();
         for record in state
             .entries
             .iter()
             .map(|entry| &entry.record)
             .chain(&state.pending)
+            .chain(&state.out_of_sync)
         {
             let merged = known
                 .get(&record.path)

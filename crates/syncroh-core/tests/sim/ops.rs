@@ -91,6 +91,10 @@ pub enum Op {
         node: usize,
         content: u16,
     },
+    /// The user of `node` runs `syncroh folder override`; only a send-only node acts on it.
+    Override {
+        node: usize,
+    },
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
@@ -195,6 +199,7 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
         } else {
             Op::Write { node, name: name("b.txt"), content }
         }),
+        1 => (0..4usize).prop_map(|node| Op::Override { node }),
     ]
 }
 
@@ -202,6 +207,7 @@ fn spec_change() -> impl Strategy<Value = SpecChange> {
     prop_oneof![
         3 => (0..4usize).prop_map(|node| SpecChange::ReceiveOnly { node }),
         3 => (0..4usize).prop_map(|node| SpecChange::ForbidD { node }),
+        3 => (0..4usize).prop_map(|node| SpecChange::SendOnly { node }),
         1 => Just(SpecChange::Broken),
     ]
 }
@@ -220,7 +226,9 @@ pub fn small_guard() -> GuardSettings {
 }
 
 /// Builds the four-node cluster, applies `ops` with random work between them, then drains,
-/// with every node on the starting spec and every directory listable again.
+/// with every node on the starting spec (send-only nodes staying so) and every directory
+/// listable again. Then each send-only node overrides, as its user would to bring the
+/// cluster to its version (decision 20), and the cluster drains again.
 pub fn run(seed: u64, ops: &[Op]) -> (Sim, bool) {
     let mut sim = Sim::new(seed, small_guard(), Faults::DEFAULT, setups());
     sim.run_steps(20);
@@ -233,7 +241,17 @@ pub fn run(seed: u64, ops: &[Op]) -> (Sim, bool) {
     for node in &mut sim.nodes {
         node.fs.all_readable();
     }
-    let settled = sim.drain();
+    let mut settled = sim.drain();
+    for node in 0..sim.nodes.len() {
+        if sim
+            .spec_settings
+            .send_only
+            .contains(&sim.nodes[node].planner_me())
+        {
+            sim.handle(node, Event::Override);
+        }
+    }
+    settled &= sim.drain();
     (sim, settled)
 }
 
@@ -318,6 +336,9 @@ pub fn apply(sim: &mut Sim, op: &Op) {
                     sim.restart(node);
                 }
             }
+        }
+        Op::Override { node } => {
+            sim.handle(node, Event::Override);
         }
         Op::RejectPaused => {
             for node in 0..sim.nodes.len() {

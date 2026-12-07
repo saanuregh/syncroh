@@ -65,6 +65,18 @@ impl Planner {
             planner.held.insert(path, Held::LocalDelete);
         }
         planner.resync_paths = state.resync_paths.into_iter().collect();
+        for record in state.out_of_sync {
+            let path = record.path.clone();
+            if planner.send_only {
+                planner.out_of_sync.entry(path).or_default().push(record);
+            } else {
+                // The spec stopped making this device send-only while it was down.
+                planner.waiting.entry(path).or_default().push(record);
+            }
+        }
+        if planner.send_only {
+            planner.hold_waiting();
+        }
         planner.refused = state.refused_batches;
         planner.restore_copy_waits(state.copy_waits);
         if state.cloned_identity {
@@ -143,6 +155,7 @@ impl Planner {
             resync_paths: self.resync_paths.iter().cloned().collect(),
             refused_batches: self.refused.clone(),
             copy_waits: self.saved_copy_waits(),
+            out_of_sync: self.out_of_sync_records().cloned().collect(),
         }
     }
 }

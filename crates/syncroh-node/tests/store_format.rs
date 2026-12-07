@@ -247,8 +247,10 @@ fn format_2_up_down_keeps_m1_data() {
     let path = db_path(&dir);
     let store = Store::open_with(&path, &[]).unwrap();
     assert_eq!(store.format_version(), 1);
+    // M1 had no send-only folders.
     let state = PlannerState {
         epoch: store.epoch().unwrap(),
+        out_of_sync: Vec::new(),
         ..sample_state()
     };
     store.save_folder_state("photos", &state).unwrap();
@@ -363,7 +365,37 @@ fn vacuum_empties_the_archives() {
     assert_eq!(store.log_entries().unwrap(), entries);
 }
 
-/// Pins the stored bytes of the tables version 1 created, so a changed stored type (from
+/// Rolling back to format 1, which has no send-only folders, keeps a send-only device's
+/// out-of-sync records as pending records, which that build merges.
+#[test]
+fn rolling_back_keeps_out_of_sync_records_as_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let state = PlannerState {
+        epoch: store.epoch().unwrap(),
+        ..sample_state()
+    };
+    store.save_folder_state("photos", &state).unwrap();
+    assert_eq!(
+        store.load_folder_state("photos").unwrap(),
+        Some(state.clone())
+    );
+    drop(store);
+
+    Store::roll_back(&path, MIGRATIONS, 1).unwrap();
+    let store = Store::open_with(&path, &[]).unwrap();
+    let mut pending = state.pending.clone();
+    pending.extend(state.out_of_sync.iter().cloned());
+    let expected = PlannerState {
+        pending,
+        out_of_sync: Vec::new(),
+        ..state
+    };
+    assert_eq!(store.load_folder_state("photos").unwrap(), Some(expected));
+}
+
+/// Pins the stored bytes of the tables version 1 created, and of `out_of_sync` from version 2, so a changed stored type (from
 /// syncroh-core too) fails here unless it comes with a migration and a new format byte. Long
 /// rows are pinned by their SHA-384; signatures are fixed bytes, since ML-DSA signing is
 /// randomized.
@@ -438,6 +470,14 @@ fn stored_bytes_are_pinned() {
         .unwrap()
         .value()
         .to_vec();
+    let out_of_sync_row = txn
+        .open_table(OUT_OF_SYNC)
+        .unwrap()
+        .get(("photos", "held".as_bytes()))
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
     let batch_row = txn
         .open_table(BATCHES)
         .unwrap()
@@ -470,6 +510,10 @@ fn stored_bytes_are_pinned() {
     assert_eq!(
         hex(&sha384(&[&copy_wait_row])),
         "570c1f7409b09fec13b08cd2ecfdf2c4c3508deb850d93bdf54b7fe2dd8c03ce72623bb0b47ef4b0179cbc7ddecaa325"
+    );
+    assert_eq!(
+        hex(&sha384(&[&out_of_sync_row])),
+        "02420b643571aae5819681f3660f674761c9dd9c793f858d4f53f4fb66b158f66cbab0b523472376a9380faf5fa43416"
     );
     assert_eq!(
         hex(&sha384(&[&batch_row])),

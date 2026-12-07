@@ -213,15 +213,19 @@ impl Planner {
                 Held::Remote(step) if self.still_current(&step) => steps.push(*step),
                 Held::Remote(step) => self.waiting.entry(path).or_default().push(step.source),
                 Held::LocalDelete => {
-                    let Some(entry) = self.index.get(&path).cloned() else {
-                        continue;
+                    let own = self.index.get(&path).cloned().filter(|entry| {
+                        entry.local == LocalState::Present && !entry.record.deleted
+                    });
+                    // Not a file deleted here: an override's delete of a file never here.
+                    let tombstone = match own {
+                        Some(entry) => self
+                            .tombstone(now, &entry.record, out)
+                            .map(|tombstone| (tombstone, entry.disk_name)),
+                        None => self
+                            .override_tombstone(now, &path, out)
+                            .map(|tombstone| (tombstone, None)),
                     };
-                    if entry.local == LocalState::Present
-                        && !entry.record.deleted
-                        && let Some(tombstone) = self.tombstone(now, &entry.record, out)
-                    {
-                        changes.push((tombstone, entry.disk_name));
-                    }
+                    changes.extend(tombstone);
                 }
             }
         }

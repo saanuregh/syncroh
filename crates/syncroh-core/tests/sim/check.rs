@@ -27,9 +27,37 @@ use syncroh_core::index::{IndexEntry, LocalState, VectorOrder};
 /// publish its merged result (plan decisions 67 and 68, [`unpublishable_result`]), and
 /// vectors behind a batch gap no live store can fill (plan decision 69,
 /// [`behind_unfillable_gap`]).
+///
+/// A send-only node (M2 decision 19) keeps its own record at every path where it holds
+/// incoming records out of sync, so its record there is left out, and the other nodes must
+/// still agree. The run ends with an override on each send-only node ([`crate::ops::run`]),
+/// after which only records published after the override can be held there. Elsewhere its
+/// record may differ in mtime alone: it adopts records with its own content but keeps its
+/// disk's mtime. A node that is not send-only must hold nothing out of sync.
 pub fn converged(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     let states: Vec<PlannerState> = sim.nodes.iter().map(|node| node.planner.state()).collect();
+    let send_only =
+        |node: &crate::sim::Node| sim.spec_settings.send_only.contains(&node.planner_me());
+    let held_back: Vec<BTreeSet<&NfcPath>> = sim
+        .nodes
+        .iter()
+        .zip(&states)
+        .map(|(node, state)| {
+            let held: BTreeSet<&NfcPath> = state
+                .out_of_sync
+                .iter()
+                .map(|record| &record.path)
+                .collect();
+            if !held.is_empty() && !send_only(node) {
+                broken.push(format!(
+                    "{}: out of sync but not send-only: {held:?}",
+                    node.name
+                ));
+            }
+            held
+        })
+        .collect();
     let unavailable = |record: &FileRecord| {
         !record.deleted
             && record.kind == Kind::File
@@ -75,7 +103,23 @@ pub fn converged(sim: &Sim) -> Vec<String> {
                 merge_in_any_order(indexed.into_iter().chain(stuck).collect())
             })
             .collect();
-        if records.iter().any(|record| *record != records[0])
+        // Send-only nodes last, so the first record compared is one a node applied.
+        let mut compared: Vec<(bool, &Option<FileRecord>)> = records
+            .iter()
+            .zip(&held_back)
+            .zip(&sim.nodes)
+            .filter(|((_, held), _)| !held.contains(path))
+            .map(|((record, _), node)| (send_only(node), record))
+            .collect();
+        compared.sort_by_key(|(send_only, _)| *send_only);
+        let differs = compared.iter().any(|(send_only, record)| {
+            let agreed = compared[0].1;
+            match (send_only, record, agreed) {
+                (true, Some(record), Some(agreed)) => !same_but_mtime(record, agreed),
+                _ => *record != agreed,
+            }
+        });
+        if differs
             && !unpublishable_result(sim, &states, path, &records)
             && !behind_unfillable_gap(sim, &records)
         {
@@ -118,6 +162,13 @@ pub fn converged(sim: &Sim) -> Vec<String> {
         broken.extend(disk_matches_index(sim, node.name, &node.fs, state));
     }
     broken
+}
+
+fn same_but_mtime(a: &FileRecord, b: &FileRecord) -> bool {
+    FileRecord {
+        mtime_ns: b.mtime_ns,
+        ..a.clone()
+    } == *b
 }
 
 /// The record a node holds once `records` merged, whatever order they arrived in: records
@@ -235,6 +286,13 @@ fn disk_matches_index(
 ///
 /// Weak spot: once a user edits a path after a conflict, the edit includes the loser's
 /// vector, so a loser that was dropped instead of copied counts as replaced.
+///
+/// Send-only nodes need one exception. Their edits are concurrent with every version they did
+/// not apply, so peers keep both. An override is a content change (its content vector is its
+/// whole vector) over every version the node held back, so what it replaces at a path counts
+/// as replaced, as for any user's edit or delete. It also deletes the paths the node does not
+/// have, conflict copies included (decision 20), so content whose copy at another path an
+/// override replaced counts as replaced too ([`overridden`]).
 pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
     for record in &sim.published {
@@ -278,7 +336,7 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
                     .iter()
                     .any(|same| same.content_version.compare(&later.version) == VectorOrder::Lesser)
         });
-        if !in_a_folder && !superseded {
+        if !in_a_folder && !superseded && !overridden(sim, record) {
             broken.push(format!(
                 "content {:02x} of {} ({:?}) is in no folder and nothing replaced it",
                 content[0], record.path, record.version
@@ -286,6 +344,18 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
         }
     }
     broken
+}
+
+/// Whether an override replaced a published record with `record`'s bytes at some path.
+fn overridden(sim: &Sim, record: &FileRecord) -> bool {
+    sim.overrides.iter().any(|over| {
+        over.content_version == over.version
+            && sim.published.iter().any(|same| {
+                same.path == over.path
+                    && same.content == record.content
+                    && same.content_version.compare(&over.version) == VectorOrder::Lesser
+            })
+    })
 }
 
 /// Steps storage should never be given, such as a replace before its blocks arrived.

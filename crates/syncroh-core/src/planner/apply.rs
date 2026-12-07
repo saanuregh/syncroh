@@ -166,6 +166,9 @@ impl Planner {
         guard_source: Option<DeleteSource>,
         out: &mut Vec<Command>,
     ) {
+        if self.send_only {
+            steps = self.hold_back_remote_steps(steps);
+        }
         for step in &mut steps {
             self.protect_unsent(step);
         }

@@ -17,6 +17,7 @@ mod client;
 mod cluster;
 mod commands;
 mod daemon;
+mod folder;
 mod init;
 mod paths;
 mod proposals;
@@ -60,7 +61,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Status { verbose } => commands::status(&paths, verbose),
         Command::Sync => commands::sync(&paths),
         Command::Device(command) => commands::device(&paths, command),
-        Command::Folder(command) => commands::folder(&paths, command),
+        Command::Folder(command) => folder::folder(&paths, command),
         Command::Cluster(command) => cluster::cluster(&paths, command),
         Command::Admin(command) => commands::admin(&paths, command),
         Command::Root(command) => root::root(&paths, command),

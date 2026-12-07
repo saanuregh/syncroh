@@ -12,6 +12,8 @@ use crate::sim::{Sim, Work};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpecSettings {
     receive_only: BTreeSet<Fingerprint>,
+    /// Never a receive-only device: the spec forbids both.
+    pub(crate) send_only: BTreeSet<Fingerprint>,
     /// Devices a user policy forbids to write or delete paths starting with `d`.
     forbid_d: BTreeSet<Fingerprint>,
     /// A user policy file that does not parse, so devices deny everything (C10).
@@ -24,6 +26,7 @@ impl SpecSettings {
         let spec = world.spec(Vec::new());
         SpecSettings {
             receive_only: spec.folders[FOLDER].receive_only.clone(),
+            send_only: BTreeSet::new(),
             forbid_d: BTreeSet::new(),
             broken: false,
         }
@@ -50,14 +53,18 @@ impl SpecSettings {
         let mut spec = world.spec(policies);
         let folder = spec.folders.get_mut(FOLDER).unwrap();
         folder.receive_only = self.receive_only.clone();
+        folder.send_only = self.send_only.clone();
         spec
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum SpecChange {
-    /// The node becomes receive-only, or may write again.
+    /// The node becomes receive-only, or may write again; not while it is send-only.
     ReceiveOnly { node: usize },
+    /// The node becomes send-only, or applies incoming changes again; not while it is
+    /// receive-only.
+    SendOnly { node: usize },
     /// A user policy starts or stops forbidding the node to write paths starting with `d`.
     ForbidD { node: usize },
     /// A policy file that does not parse is added or fixed.
@@ -76,6 +83,9 @@ impl Sim {
         match change {
             SpecChange::ReceiveOnly { node } => {
                 let device = self.nodes[node].planner_me();
+                if settings.send_only.contains(&device) {
+                    return;
+                }
                 toggle(&mut settings.receive_only, device);
                 if settings.receive_only.contains(&device) {
                     self.lost_write.push((DeviceShort::of(&device), true));
@@ -87,6 +97,13 @@ impl Sim {
                 if settings.forbid_d.contains(&device) {
                     self.lost_write.push((DeviceShort::of(&device), false));
                 }
+            }
+            SpecChange::SendOnly { node } => {
+                let device = self.nodes[node].planner_me();
+                if settings.receive_only.contains(&device) {
+                    return;
+                }
+                toggle(&mut settings.send_only, device);
             }
             SpecChange::Broken => settings.broken = !settings.broken,
         }
@@ -101,9 +118,11 @@ impl Sim {
     /// batch under a spec that let its author write keeps it after a later spec takes that
     /// right away, while devices that learned the later spec first refuse it; that divergence
     /// is by design (decision 51 checks the author when a batch arrives), so the runs end on
-    /// a spec under which every batch once accepted is acceptable everywhere.
+    /// a spec under which every batch once accepted is acceptable everywhere. Send-only
+    /// devices stay send-only: no device refuses anything for it.
     pub fn end_spec_changes(&mut self) {
         let mut last = SpecSettings::base(&self.world);
+        last.send_only = self.spec_settings.send_only.clone();
         for spec in &self.specs {
             let receive_only = &spec.folders[FOLDER].receive_only;
             last.receive_only

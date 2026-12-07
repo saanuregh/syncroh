@@ -32,6 +32,7 @@ mod names;
 mod publish;
 mod receive;
 mod retry;
+mod send_only;
 mod state;
 mod tree;
 mod types;
@@ -149,6 +150,13 @@ pub struct Planner {
     gap_requests: BTreeMap<(Fingerprint, u64), u64>,
     /// Reports from building the planner, returned by the next [`Planner::handle`].
     queued_reports: Vec<Command>,
+    /// The spec makes this device send-only for the folder (M2 decision 19).
+    send_only: bool,
+    /// On a send-only device, incoming records not applied and not merged into the index,
+    /// newest per path; see [`send_only`].
+    out_of_sync: BTreeMap<NfcPath, Vec<FileRecord>>,
+    /// [`Event::Override`] arrived before the first full scan.
+    override_requested: bool,
 }
 
 /// How many of its own signed records a planner keeps to recognise a clone.
@@ -195,6 +203,9 @@ impl Planner {
             refused: Vec::new(),
             gap_requests: BTreeMap::new(),
             queued_reports: Vec::new(),
+            send_only: false,
+            out_of_sync: BTreeMap::new(),
+            override_requested: false,
         };
         let mut reports = Vec::new();
         planner.load_spec(spec, &mut reports);
@@ -240,6 +251,11 @@ impl Planner {
             Event::GuardRejected => self.on_guard_rejected(now, &mut out),
             Event::IndexReset { epoch } => self.reset(epoch, &mut out),
             Event::PullDone { answered } => self.pull_done(answered, &mut out),
+            Event::Override => self.override_requested = true,
+        }
+        if self.override_requested && self.phase == Phase::Running {
+            self.override_requested = false;
+            self.override_out_of_sync(now, &mut out);
         }
         self.lift_guard_if_released(scan_with_holds);
         // Resolutions are published before waiting records merge, so those merge against the
@@ -352,6 +368,10 @@ impl Planner {
     fn load_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
         self.devices = spec.devices.keys().copied().collect();
         self.members = folder_members(spec, &self.config.folder);
+        self.send_only = spec
+            .folders
+            .get(&self.config.folder)
+            .is_some_and(|folder| folder.send_only.contains(&self.me));
         self.cloned_authors.clear();
         self.authorizer = match Authorizer::new(spec) {
             Ok(authorizer) => Some(authorizer),
@@ -368,7 +388,9 @@ impl Planner {
     /// scan compares the disk with the index again and sends them; refused batches it allows
     /// are fetched again.
     fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
+        let was_send_only = self.send_only;
         self.load_spec(spec, out);
+        self.send_only_changed(was_send_only, out);
         let granted: Vec<NfcPath> = self
             .unsent
             .iter()
@@ -425,6 +447,7 @@ impl Planner {
         self.deferred_scans.clear();
         self.refused.clear();
         self.gap_requests.clear();
+        self.out_of_sync.clear();
         self.phase = Phase::Pulling;
         out.push(Command::RequestBatches(self.batch_request()));
     }
@@ -467,8 +490,10 @@ impl Planner {
 
     /// Stores a record that now describes the disk.
     fn commit(&mut self, entry: IndexEntry) {
-        self.unsent.remove(&entry.record.path);
-        self.index.insert(entry.record.path.clone(), entry);
+        let path = entry.record.path.clone();
+        self.unsent.remove(&path);
+        self.index.insert(path.clone(), entry);
+        self.prune_out_of_sync(&path);
     }
 
     /// The record the index holds for `path`, whatever its local state.

@@ -6,13 +6,15 @@
 //! scalars (with the delete guard's pause and window) in `folder_state`, and one row per index
 //! entry, unsent record, pending record, issued record, (author, epoch) progress, held local
 //! delete, path under the resync rules, refused batch and conflict copy a resolution waits
-//! for in the tables below.
+//! for in the tables below, and a send-only device's out-of-sync records per path in
+//! `out_of_sync` (store format 2).
 
 use std::collections::BTreeMap;
 
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use syncroh_core::guard::GuardState;
+use syncroh_core::index::FileRecord;
 use syncroh_core::planner::{ClonedAuthor, PlannerState};
 
 use super::StoreError;
@@ -42,6 +44,8 @@ const RESYNC_PATHS: &str = "folder_resync_paths";
 const REFUSED: &str = "folder_refused_batches";
 /// Row key: the conflict copy's path.
 const COPY_WAITS: &str = "folder_copy_waits";
+/// Row key: the path; the value is every out-of-sync record at it, in state order.
+pub(super) const OUT_OF_SYNC: &str = "out_of_sync";
 
 const ROW_TABLES: [&str; 9] = [
     ENTRIES,
@@ -91,6 +95,9 @@ pub(super) fn remove(
     for name in ROW_TABLES.iter().chain(extra) {
         replace_rows(txn, name, folder, Rows::new())?;
     }
+    if has_out_of_sync_table(txn)? {
+        replace_rows(txn, OUT_OF_SYNC, folder, Rows::new())?;
+    }
     Ok(())
 }
 
@@ -116,6 +123,7 @@ pub(super) fn save(
         resync_paths,
         refused_batches,
         copy_waits,
+        out_of_sync,
     } = state;
     let scalars = encode(&Scalars {
         epoch: *epoch,
@@ -180,7 +188,22 @@ pub(super) fn save(
         .iter()
         .map(|wait| Ok((path_key(wait.copy.path.as_str()), encode(wait)?)))
         .collect::<Result<Rows, StoreError>>()?;
-    replace_rows(txn, COPY_WAITS, folder, copy_rows)
+    replace_rows(txn, COPY_WAITS, folder, copy_rows)?;
+    if out_of_sync.is_empty() && !has_out_of_sync_table(txn)? {
+        return Ok(());
+    }
+    let mut by_path: BTreeMap<&str, Vec<&FileRecord>> = BTreeMap::new();
+    for record in out_of_sync {
+        by_path
+            .entry(record.path.as_str())
+            .or_default()
+            .push(record);
+    }
+    let out_of_sync_rows = by_path
+        .into_iter()
+        .map(|(path, records)| Ok((path_key(path), encode(&records)?)))
+        .collect::<Result<Rows, StoreError>>()?;
+    replace_rows(txn, OUT_OF_SYNC, folder, out_of_sync_rows)
 }
 
 /// The epoch of the folder's saved state, if any.
@@ -218,7 +241,58 @@ pub(super) fn load(
         resync_paths: decode_rows(txn, RESYNC_PATHS, folder)?,
         refused_batches: decode_rows(txn, REFUSED, folder)?,
         copy_waits: decode_rows(txn, COPY_WAITS, folder)?,
+        out_of_sync: load_out_of_sync(txn, folder)?,
     }))
+}
+
+/// For a roll back to format 1, which has no send-only folders: every out-of-sync record
+/// becomes a pending record of its folder, which that build merges as any device would. Does
+/// nothing once the table is gone.
+pub(super) fn out_of_sync_to_pending(txn: &WriteTransaction) -> Result<(), StoreError> {
+    if !has_out_of_sync_table(txn)? {
+        return Ok(());
+    }
+    let mut by_folder: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in txn.open_table(row_table(OUT_OF_SYNC))?.iter()? {
+        let (key, value) = row?;
+        let records = by_folder.entry(key.value().0.to_owned()).or_default();
+        for record in decode::<Vec<FileRecord>>(OUT_OF_SYNC, value.value())? {
+            records.push(encode(&record)?);
+        }
+    }
+    let mut pending = txn.open_table(row_table(PENDING))?;
+    for (folder, records) in by_folder {
+        let next = folder_rows(&pending, &folder)?
+            .keys()
+            .last()
+            .and_then(|key| <[u8; 8]>::try_from(key.as_slice()).ok())
+            .map_or(0, |key| u64::from_be_bytes(key) + 1);
+        for (position, record) in (next..).zip(records) {
+            let key = position.to_be_bytes();
+            pending.insert((folder.as_str(), key.as_slice()), record.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+/// Only a store of format 2 or later has the table; tests still open format 1 stores.
+fn has_out_of_sync_table(txn: &WriteTransaction) -> Result<bool, StoreError> {
+    Ok(txn
+        .list_tables()?
+        .any(|table| redb::TableHandle::name(&table) == OUT_OF_SYNC))
+}
+
+fn load_out_of_sync(txn: &ReadTransaction, folder: &str) -> Result<Vec<FileRecord>, StoreError> {
+    let table = match txn.open_table(row_table(OUT_OF_SYNC)) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut records = Vec::new();
+    for value in folder_rows(&table, folder)?.values() {
+        records.extend(decode::<Vec<FileRecord>>(OUT_OF_SYNC, value)?);
+    }
+    Ok(records)
 }
 
 fn path_key(path: &str) -> Vec<u8> {

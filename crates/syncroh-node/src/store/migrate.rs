@@ -12,7 +12,7 @@ use syncroh_core::crypto::FINGERPRINT_LEN;
 
 use super::archive::{BATCH_ARCHIVE, LOG_ARCHIVE};
 use super::envelope::encode;
-use super::folder::row_table;
+use super::folder::{OUT_OF_SYNC, row_table};
 use super::meta::{self, META, META_NAME, STORE_ID_KEY};
 use super::proposals::PROPOSALS;
 use super::{StoreError, StoreId};
@@ -55,9 +55,6 @@ type AckKey = (
 /// Signed tombstone acknowledgements: [`AckKey`] to the envelope of the highest
 /// acknowledgement stored for that key.
 const ACKS: TableDefinition<AckKey, &[u8]> = TableDefinition::new("acks");
-/// A send-only device's incoming records it did not apply: (folder, path) to the envelope of
-/// the newest records for that path.
-const OUT_OF_SYNC: &str = "out_of_sync";
 
 fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
     txn.open_table(LOG_ARCHIVE)?;
@@ -70,6 +67,7 @@ fn up_to_2(txn: &WriteTransaction) -> Result<(), StoreError> {
 
 /// Refused once the log starts from a snapshot: version 1 cannot read it, and putting the
 /// archived entries back would lose every entry after the snapshot, revocations included.
+/// A send-only device's out-of-sync records become pending records.
 fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
     if super::log::log_starts_from_snapshot(txn)? {
         return Err(StoreError::LogSnapshotTooNew(1));
@@ -78,6 +76,7 @@ fn down_to_1(txn: &WriteTransaction) -> Result<(), StoreError> {
     txn.delete_table(BATCH_ARCHIVE)?;
     txn.delete_table(ACKS)?;
     txn.delete_table(PROPOSALS)?;
+    super::folder::out_of_sync_to_pending(txn)?;
     txn.delete_table(row_table(OUT_OF_SYNC))?;
     Ok(())
 }

@@ -59,6 +59,7 @@ impl Sim {
         entry.parked_fetches.clear();
         entry.paused = None;
         entry.guard_hold = false;
+        entry.override_held = false;
         entry.refused.clear();
         // The lost database took its saved state with it.
         entry.saved = None;
