@@ -156,3 +156,54 @@ fn signature_list_requires_known_algorithm() {
         Err(CryptoError::BadSignature(_))
     ));
 }
+
+#[test]
+fn words_match_known_vectors() {
+    let trezor = Seed::from_bytes(&[0x7f; 32]);
+    assert_eq!(
+        seed_to_words(&trezor).join(" "),
+        "legal winner thank year wave sausage worth useful legal winner thank year wave sausage \
+         worth useful legal winner thank year wave sausage worth title"
+    );
+
+    let counting: [u8; 32] = std::array::from_fn(|index| index as u8);
+    let words = seed_to_words(&Seed::from_bytes(&counting));
+    assert_eq!(
+        words.join(" "),
+        "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math \
+         era live bid rhythm alien crouch range attend journey unaware"
+    );
+    assert_eq!(words_to_seed(&words).unwrap().as_bytes(), &counting);
+}
+
+#[test]
+fn derive_matches_known_vector() {
+    let derived = Seed::from_bytes(&[7u8; 32]).derive("root").unwrap();
+    assert_eq!(
+        derived.as_bytes(),
+        &hex32("7b993329e1b8e41f71b3da575ed246dbf5b7e75579d814ac8592258f1751251a")
+    );
+}
+
+fn hex32(text: &str) -> [u8; 32] {
+    std::array::from_fn(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
+}
+
+#[test]
+fn words_errors_keep_their_messages() {
+    let message = |words: &[&str]| words_to_seed(words).unwrap_err().to_string();
+    assert_eq!(
+        message(&zero_seed_words()[..12]),
+        "expected 24 recovery words, got 12"
+    );
+    let mut unknown = zero_seed_words();
+    unknown[3] = "notaword";
+    assert_eq!(
+        message(&unknown),
+        "recovery word 3 is not in the BIP39 English word list"
+    );
+    assert_eq!(
+        message(&["abandon"; 24]),
+        "recovery words have a bad checksum"
+    );
+}

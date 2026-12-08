@@ -15,18 +15,23 @@ use aws_lc_rs::signature::{
 };
 use zeroize::Zeroizing;
 
+use crate::invite::INVITE_WORD_COUNT;
+
 pub const SEED_LEN: usize = 32;
 pub const FINGERPRINT_LEN: usize = 48;
 pub const WORD_COUNT: usize = 24;
 
 const HKDF_SALT: &[u8] = b"syncroh/v1";
 const BITS_PER_WORD: usize = 11;
-const ENTROPY_AND_CHECKSUM_LEN: usize = SEED_LEN + 1;
+/// The longest entropy (a seed) plus one byte, enough for its checksum of at most 8 bits.
+const MAX_ENTROPY_AND_CHECKSUM_LEN: usize = SEED_LEN + 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     #[error("expected {WORD_COUNT} recovery words, got {0}")]
     WrongWordCount(usize),
+    #[error("expected {INVITE_WORD_COUNT} invite words, got {0}")]
+    WrongInviteWordCount(usize),
     #[error("recovery word {position} is not in the BIP39 English word list")]
     UnknownWord { position: usize },
     #[error("recovery words have a bad checksum")]
@@ -90,20 +95,26 @@ impl Seed {
         &self.0
     }
 
-    /// HKDF-SHA-384 with salt `syncroh/v1` and the label as info. The fixed salt satisfies the
-    /// FIPS rule against empty salts and keeps these keys apart from other HKDF uses of the seed.
+    /// See [`derive_key`].
     pub fn derive(&self, label: &str) -> Result<Seed, CryptoError> {
-        if label.is_empty() {
-            return Err(CryptoError::EmptyLabel);
-        }
-        let prk = Salt::new(HKDF_SHA384, HKDF_SALT).extract(self.as_bytes());
-        let info = [label.as_bytes()];
         let mut out = Zeroizing::new([0u8; SEED_LEN]);
-        prk.expand(&info, SeedLength)
-            .and_then(|okm| okm.fill(out.as_mut()))
-            .map_err(CryptoError::Derive)?;
+        derive_key(self.as_bytes(), label, out.as_mut())?;
         Ok(Seed(out))
     }
+}
+
+/// HKDF-SHA-384 with salt `syncroh/v1` and the label as info, filling `out`. The fixed salt
+/// satisfies the FIPS rule against empty salts and keeps these keys apart from other HKDF uses
+/// of the same input key.
+pub(crate) fn derive_key(input: &[u8], label: &str, out: &mut [u8]) -> Result<(), CryptoError> {
+    if label.is_empty() {
+        return Err(CryptoError::EmptyLabel);
+    }
+    let prk = Salt::new(HKDF_SHA384, HKDF_SALT).extract(input);
+    let info = [label.as_bytes()];
+    prk.expand(&info, OutputLength(out.len()))
+        .and_then(|okm| okm.fill(out))
+        .map_err(CryptoError::Derive)
 }
 
 impl fmt::Debug for Seed {
@@ -112,49 +123,79 @@ impl fmt::Debug for Seed {
     }
 }
 
-struct SeedLength;
+struct OutputLength(usize);
 
-impl KeyType for SeedLength {
+impl KeyType for OutputLength {
     fn len(&self) -> usize {
-        SEED_LEN
+        self.0
     }
 }
 
 /// Encodes the seed as 24 BIP39 English words: 256 bits of seed plus the first 8 bits of its
 /// SHA-256 as the checksum, split into 11-bit word indices.
 pub fn seed_to_words(seed: &Seed) -> [&'static str; WORD_COUNT] {
-    let word_list = bip39::Language::English.word_list();
-    let mut bits = Zeroizing::new([0u8; ENTROPY_AND_CHECKSUM_LEN]);
-    bits[..SEED_LEN].copy_from_slice(seed.as_bytes());
-    bits[SEED_LEN] = bip39_checksum(seed.as_bytes());
-    std::array::from_fn(|position| word_list[usize::from(read_word_index(&bits, position))])
+    entropy_to_words(seed.as_bytes())
 }
 
 pub fn words_to_seed(words: &[&str]) -> Result<Seed, CryptoError> {
-    if words.len() != WORD_COUNT {
-        return Err(CryptoError::WrongWordCount(words.len()));
+    words_to_entropy::<SEED_LEN, WORD_COUNT>(words, CryptoError::WrongWordCount).map(Seed)
+}
+
+/// Encodes `entropy` as BIP39 English words: the entropy followed by the first `ENTROPY / 4`
+/// bits of its SHA-256 as the checksum, split into 11-bit word indices. 16 bytes give 12 words
+/// (4-bit checksum), 32 bytes give 24 words (8-bit checksum).
+pub(crate) fn entropy_to_words<const ENTROPY: usize, const WORDS: usize>(
+    entropy: &[u8; ENTROPY],
+) -> [&'static str; WORDS] {
+    const { assert_bip39_lengths(ENTROPY, WORDS) };
+    let word_list = bip39::Language::English.word_list();
+    let mut buffer = Zeroizing::new([0u8; MAX_ENTROPY_AND_CHECKSUM_LEN]);
+    let bits = &mut buffer[..=ENTROPY];
+    bits[..ENTROPY].copy_from_slice(entropy);
+    bits[ENTROPY] = bip39_checksum(entropy);
+    std::array::from_fn(|position| word_list[usize::from(read_word_index(bits, position))])
+}
+
+/// Decodes words made by [`entropy_to_words`]. Checks, in order: the word count (reported
+/// through `wrong_count`), each word against the list, then the checksum.
+pub(crate) fn words_to_entropy<const ENTROPY: usize, const WORDS: usize>(
+    words: &[&str],
+    wrong_count: fn(usize) -> CryptoError,
+) -> Result<Zeroizing<[u8; ENTROPY]>, CryptoError> {
+    const { assert_bip39_lengths(ENTROPY, WORDS) };
+    if words.len() != WORDS {
+        return Err(wrong_count(words.len()));
     }
     let language = bip39::Language::English;
-    let mut bits = Zeroizing::new([0u8; ENTROPY_AND_CHECKSUM_LEN]);
+    let mut buffer = Zeroizing::new([0u8; MAX_ENTROPY_AND_CHECKSUM_LEN]);
+    let bits = &mut buffer[..=ENTROPY];
     for (position, word) in words.iter().enumerate() {
         let index = language
             .find_word(word)
             .ok_or(CryptoError::UnknownWord { position })?;
-        write_word_index(&mut bits, position, index);
+        write_word_index(bits, position, index);
     }
-    let mut seed = Zeroizing::new([0u8; SEED_LEN]);
-    seed.copy_from_slice(&bits[..SEED_LEN]);
-    if bits[SEED_LEN] != bip39_checksum(&seed) {
+    let mut entropy = Zeroizing::new([0u8; ENTROPY]);
+    entropy.copy_from_slice(&bits[..ENTROPY]);
+    if bits[ENTROPY] != bip39_checksum(entropy.as_ref()) {
         return Err(CryptoError::BadChecksum);
     }
-    Ok(Seed(seed))
+    Ok(entropy)
 }
 
-fn bip39_checksum(entropy: &[u8; SEED_LEN]) -> u8 {
-    digest::digest(&SHA256, entropy).as_ref()[0]
+/// BIP39 allows 16 to 32 bytes of entropy in steps of 4, each word holding 11 bits.
+const fn assert_bip39_lengths(entropy: usize, words: usize) {
+    assert!(entropy >= 16 && entropy <= SEED_LEN && entropy.is_multiple_of(4));
+    assert!(words * BITS_PER_WORD == entropy * 8 + entropy / 4);
 }
 
-fn read_word_index(bits: &[u8; ENTROPY_AND_CHECKSUM_LEN], position: usize) -> u16 {
+/// The first `entropy.len() / 4` bits of SHA-256(entropy), left-aligned, other bits zero.
+fn bip39_checksum(entropy: &[u8]) -> u8 {
+    let checksum_bits = entropy.len() / 4;
+    digest::digest(&SHA256, entropy).as_ref()[0] & (0xffu8 << (8 - checksum_bits))
+}
+
+fn read_word_index(bits: &[u8], position: usize) -> u16 {
     let start = position * BITS_PER_WORD;
     (start..start + BITS_PER_WORD).fold(0u16, |index, bit| {
         let value = (bits[bit / 8] >> (7 - bit % 8)) & 1;
@@ -162,7 +203,7 @@ fn read_word_index(bits: &[u8; ENTROPY_AND_CHECKSUM_LEN], position: usize) -> u1
     })
 }
 
-fn write_word_index(bits: &mut [u8; ENTROPY_AND_CHECKSUM_LEN], position: usize, index: u16) {
+fn write_word_index(bits: &mut [u8], position: usize, index: u16) {
     let start = position * BITS_PER_WORD;
     for offset in 0..BITS_PER_WORD {
         if (index >> (BITS_PER_WORD - 1 - offset)) & 1 == 1 {

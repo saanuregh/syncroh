@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod guard;
 pub mod ignore;
 pub mod index;
+pub mod invite;
 pub mod log;
 pub mod paths;
 pub mod planner;
