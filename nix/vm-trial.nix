@@ -92,6 +92,12 @@ pkgs.testers.runNixOSTest {
     def count(machine, pattern):
         return int(machine.succeed(f"ls /srv/shared | grep -c {shlex.quote(pattern)} || true").strip())
 
+    def delete_batch(machine):
+        # One rename is one watcher event, so a single scan counts all 150 deletes. A `rm -r`
+        # can reach the guard in two scans, and it lets a first part under its threshold
+        # through (decision 55), which the steps below do not expect.
+        machine.succeed("mv --no-copy /srv/shared/batch /srv/batch.deleted && rm -r /srv/batch.deleted")
+
     start_all()
     for machine in (node1, node2):
         machine.wait_for_unit("syncroh.service", timeout=120)
@@ -170,7 +176,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a mass delete pauses node1; folder reject brings the files back"):
         as_syncroh(node1, "mkdir -p /srv/shared/batch && for i in $(seq 1 150); do echo $i > /srv/shared/batch/f$i.txt; done")
         node2.wait_until_succeeds("test $(ls /srv/shared/batch | wc -l) -eq 150", timeout=180)
-        as_syncroh(node1, "rm -r /srv/shared/batch")
+        delete_batch(node1)
         node1.wait_until_succeeds("syncroh folder list | grep -q 'paused: the delete guard holds local deletes'", timeout=120)
         out = node1.fail("syncroh sync 2>&1")
         assert "not synced: folder shared paused" in out, out
@@ -181,7 +187,10 @@ pkgs.testers.runNixOSTest {
         node2.succeed("test $(ls /srv/shared/batch | wc -l) -eq 150")
 
     with subtest("a confirmed mass delete pauses node2; its folder reject sends the files back"):
-        as_syncroh(node1, "rm -r /srv/shared/batch")
+        # node1 scans the files the reject wrote back about a second after the last one; a
+        # delete during that scan would reach the guard in two parts.
+        node1.sleep(3)
+        delete_batch(node1)
         node1.wait_until_succeeds("syncroh folder list | grep -q paused", timeout=120)
         cli(node1, "folder resume shared")
         node2.wait_until_succeeds("syncroh folder list | grep -q 'paused: the delete guard holds incoming deletes'", timeout=120)
