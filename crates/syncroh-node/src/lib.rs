@@ -19,6 +19,7 @@ pub mod spec_rules;
 pub mod spec_text;
 pub mod storage;
 pub mod store;
+mod sync_util;
 pub mod text;
 pub mod transfer;
 pub mod transport;

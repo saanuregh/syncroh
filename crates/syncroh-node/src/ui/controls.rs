@@ -17,14 +17,14 @@ use crate::spec_text::{SpecChange, proposal_change_list};
 
 /// The folder's actions, in key order: send or apply held deletes (`r`), bring the files back
 /// or keep them (`x`), override (`o`) and share (`w`).
-pub(super) fn folder_controls(cx: &mut Cx<'_>, folder: &FolderRow) -> Vec<Control> {
+pub(super) fn folder_controls(context: &mut Cx<'_>, folder: &FolderRow) -> Vec<Control> {
     let mut controls = Vec::new();
     let id = &folder.id;
     let n = folder.held_deletes.count;
     let sample = &folder.held_deletes.sample;
     let more = n.saturating_sub(sample.len());
     let path = folder.path.display().to_string();
-    let token = cx.token;
+    let token = context.token;
     if let Some(held) = states::held(folder) {
         let shared = names_or(&folder.shared_with, "no other device");
         let (resume_text, resume_title, resume_verb, resume_facts) = match held {
@@ -96,7 +96,7 @@ pub(super) fn folder_controls(cx: &mut Cx<'_>, folder: &FolderRow) -> Vec<Contro
             ),
         };
         let resume_id = format!("t-resume-{id}");
-        cx.templates.add(&resume_id, || {
+        context.templates.add(&resume_id, || {
             Confirm {
                 title: resume_title,
                 note: None,
@@ -112,7 +112,7 @@ pub(super) fn folder_controls(cx: &mut Cx<'_>, folder: &FolderRow) -> Vec<Contro
             .to_string()
         });
         let reject_id = format!("t-reject-{id}");
-        cx.templates.add(&reject_id, || {
+        context.templates.add(&reject_id, || {
             Confirm {
                 title: reject_title,
                 note: None,
@@ -148,18 +148,18 @@ pub(super) fn folder_controls(cx: &mut Cx<'_>, folder: &FolderRow) -> Vec<Contro
             .tip(format!("syncroh folder reject {id}")),
         );
     }
-    controls.push(override_control(cx, folder));
-    controls.push(share_control(cx, folder));
+    controls.push(override_control(context, folder));
+    controls.push(share_control(context, folder));
     controls
 }
 
-fn override_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
+fn override_control(context: &mut Cx<'_>, folder: &FolderRow) -> Control {
     let id = &folder.id;
     let n = folder.out_of_sync.count;
     let label = format!("{id}: override…");
     if n == 0 {
-        let me = cx.snapshot.me().map(|me| me.name.as_str());
-        let send_only = cx.snapshot.spec.as_ref().is_some_and(|spec| {
+        let me = context.snapshot.me().map(|me| me.name.as_str());
+        let send_only = context.snapshot.spec.as_ref().is_some_and(|spec| {
             spec.folders.iter().any(|entry| {
                 entry.id == *id && me.is_some_and(|me| entry.send_only.iter().any(|d| d == me))
             })
@@ -173,8 +173,8 @@ fn override_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
     }
     let template = format!("t-override-{id}");
     let others = names_or(&folder.shared_with, "the other devices");
-    let token = cx.token;
-    cx.templates.add(&template, || {
+    let token = context.token;
+    context.templates.add(&template, || {
         Confirm {
             title: format!("Override {} in {id}?", count(n, "path")),
             note: None,
@@ -215,13 +215,13 @@ fn override_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
     .tip(format!("syncroh folder override {id}"))
 }
 
-fn share_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
+fn share_control(context: &mut Cx<'_>, folder: &FolderRow) -> Control {
     let id = &folder.id;
     let label = format!("{id}: share with…");
-    if let Err(why) = cx.snapshot.admin_only("share a folder") {
+    if let Err(why) = context.snapshot.admin_only("share a folder") {
         return Control::new("Share with…", 'w', label, Act::Disabled(why));
     }
-    let candidates: Vec<&DeviceRow> = cx
+    let candidates: Vec<&DeviceRow> = context
         .snapshot
         .devices
         .iter()
@@ -236,11 +236,11 @@ fn share_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
         );
     }
     let template = format!("t-share-{id}");
-    let approvals = cx.snapshot.approvals();
-    let others = cx.snapshot.other_admins();
-    let now_s = cx.snapshot.now_s;
-    let token = cx.token;
-    cx.templates.add(&template, || {
+    let approvals = context.snapshot.approvals();
+    let others = context.snapshot.other_admins();
+    let now_s = context.snapshot.now_s;
+    let token = context.token;
+    context.templates.add(&template, || {
         let mut out = format!(
             "<form method=\"post\" action=\"/folders/{}/share\">{}<header><h3 id=\"dlg-h\">Share \
              {} with…</h3></header><div class=\"body\"><fieldset class=\"checks\"><legend>Devices\
@@ -290,11 +290,11 @@ fn share_control(cx: &mut Cx<'_>, folder: &FolderRow) -> Control {
 }
 
 /// Approving a proposal (`a`), after a dialog that shows the whole change.
-pub(super) fn approve_control(cx: &mut Cx<'_>, row: &ProposalRow) -> Control {
+pub(super) fn approve_control(context: &mut Cx<'_>, row: &ProposalRow) -> Control {
     let id = row.id.to_string();
     let label = format!("Approve {}'s proposal…", row.proposer);
-    let me = cx.snapshot.me().map(|me| me.name.clone());
-    if let Err(why) = cx.snapshot.admin_only("approve") {
+    let me = context.snapshot.me().map(|me| me.name.clone());
+    if let Err(why) = context.snapshot.admin_only("approve") {
         return Control::new("Approve…", 'a', label, Act::Disabled(why));
     }
     let missing = row.required.saturating_sub(row.approvals);
@@ -310,7 +310,7 @@ pub(super) fn approve_control(cx: &mut Cx<'_>, row: &ProposalRow) -> Control {
         );
     }
     let template = format!("t-approve-{id}");
-    let changes: Vec<String> = cx
+    let changes: Vec<String> = context
         .snapshot
         .spec
         .as_ref()
@@ -321,9 +321,9 @@ pub(super) fn approve_control(cx: &mut Cx<'_>, row: &ProposalRow) -> Control {
                 .collect()
         })
         .unwrap_or_default();
-    let token = cx.token;
-    let left = row.expires_s.saturating_sub(cx.snapshot.now_s);
-    cx.templates.add(&template, || {
+    let token = context.token;
+    let left = row.expires_s.saturating_sub(context.snapshot.now_s);
+    context.templates.add(&template, || {
         Confirm {
             title: format!("Approve {}'s change?", row.proposer),
             note: None,
@@ -360,21 +360,21 @@ pub(super) fn approve_control(cx: &mut Cx<'_>, row: &ProposalRow) -> Control {
 }
 
 /// Removing a device from the cluster (`d`); none for this device.
-pub(super) fn remove_control(cx: &mut Cx<'_>, device: &DeviceRow) -> Option<Control> {
+pub(super) fn remove_control(context: &mut Cx<'_>, device: &DeviceRow) -> Option<Control> {
     if device.this_device {
         return None;
     }
     let name = &device.name;
     let label = format!("{name}: remove from the cluster…");
-    if let Err(why) = cx.snapshot.admin_only("remove a device") {
+    if let Err(why) = context.snapshot.admin_only("remove a device") {
         return Some(Control::new("Remove…", 'd', label, Act::Disabled(why)).class("tl"));
     }
     let template = format!("t-remove-{name}");
-    let folders = device_folders(cx.snapshot, device);
-    let approvals = cx.snapshot.approvals();
-    let others = cx.snapshot.other_admins();
-    let token = cx.token;
-    cx.templates.add(&template, || {
+    let folders = device_folders(context.snapshot, device);
+    let approvals = context.snapshot.approvals();
+    let others = context.snapshot.other_admins();
+    let token = context.token;
+    context.templates.add(&template, || {
         let mut happens = format!("{name} can no longer connect, and its changes are refused.");
         if !folders.is_empty() {
             let _ = write!(happens, " It stops sharing {}.", names_or(&folders, ""));

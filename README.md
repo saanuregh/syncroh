@@ -118,7 +118,9 @@ file; a `key_file` you manage is never moved or deleted.
 
 The daemon serves a web UI on this machine only, at `127.0.0.1:7317` by default. Run
 `syncroh ui` to open it: it asks the daemon for a one-time login link (one use, within 2
-minutes) and opens your browser. On a server, run `syncroh ui --print`, open an ssh tunnel to
+minutes) and opens your browser on a private file (owner-only, under `$XDG_RUNTIME_DIR/syncroh`)
+that redirects to the link, so the token never appears in a command line. Sessions end after 30
+minutes idle or 12 hours. On a server, run `syncroh ui --print`, open an ssh tunnel to
 the port (`ssh -L 7317:127.0.0.1:7317 host`) and open the printed link locally; for the NixOS
 system service use `sudo syncroh ui --print`. A daemon restart signs everyone out. Turn the UI
 off with `[ui] enable = false` (NixOS and Home Manager: `ui.enable`) or move it with
@@ -275,7 +277,10 @@ This runs `syncroh run` as a systemd user service with its config in
 `~/.config/syncroh/syncroh.toml`; run the CLI as yourself, without `--system`. For the daemon
 to start at boot without a login, turn on lingering (`users.users.<name>.linger = true` on
 NixOS). `keyBackend` defaults to `auto`, so the key goes to the keychain when one is reachable.
-A macOS launchd agent comes later.
+The user daemon serves its web UI on `127.0.0.1:7318` by default (the NixOS system service
+uses `7317`), so both can run on one machine; set `services.syncroh.ui.address` to choose
+another loopback port. If the port is taken, the daemon logs a warning and runs without the
+web UI. A macOS launchd agent comes later.
 
 ## Development
 

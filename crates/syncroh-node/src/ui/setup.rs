@@ -4,8 +4,9 @@
 
 //! Pairing in the UI: `/invite` on an admin device (link, 12 words and a QR code, M3
 //! decisions 11-13) and `/join` on a device in no cluster (link, or words then the root
-//! fingerprint to compare). The invite is kept in the session only until it expires, so a
-//! reload shows it again; it is never logged.
+//! fingerprint to compare). The link, words and QR code are only in the answer to the POST
+//! that makes the invite; the session keeps the device name and expiry, so `/invite` shows
+//! that an invite is open without showing its secret again. The secret is never logged.
 
 use std::fmt::Write as _;
 
@@ -68,18 +69,27 @@ pub(super) async fn invite_page(
         .flatten();
     let token = app.ui.form_token(session);
     let main = match shown {
-        Some(invite) => invite_view(&snapshot, &invite),
+        Some(invite) => invite_view(&snapshot, &invite, None),
         None => invite_form(&snapshot, &token),
     };
-    let page = Page {
+    finish(&app, session, &snapshot, invite_page_with(main))
+}
+
+fn invite_page_with(main: String) -> Page {
+    Page {
         nav: "devices",
         title: "Invite a device".to_owned(),
         path: "/invite".to_owned(),
         keys: String::new(),
         up: Some("/devices".to_owned()),
         main,
-    };
-    finish(&app, session, &snapshot, page)
+    }
+}
+
+/// What the new device needs, shown once.
+struct NewInviteSecret {
+    link: String,
+    words: Vec<String>,
 }
 
 fn invite_form(snapshot: &Snapshot, token: &str) -> String {
@@ -141,7 +151,12 @@ fn invite_form(snapshot: &Snapshot, token: &str) -> String {
     out
 }
 
-fn invite_view(snapshot: &Snapshot, invite: &ShownInvite) -> String {
+/// An open invite; its link, words and QR code only when `secret` is given.
+fn invite_view(
+    snapshot: &Snapshot,
+    invite: &ShownInvite,
+    secret: Option<&NewInviteSecret>,
+) -> String {
     let name = &invite.name;
     let shares = if invite.folders.is_empty() {
         "it will share no folder yet".to_owned()
@@ -151,35 +166,25 @@ fn invite_view(snapshot: &Snapshot, invite: &ShownInvite) -> String {
             super::rows::names_or(&invite.folders, "")
         )
     };
-    let qr = match qr_svg(&invite.link) {
-        Some(svg) => format!(
-            "<div class=\"qr\" role=\"img\" aria-label=\"QR code of the invite link\">{svg}</div>"
-        ),
-        None => "<div class=\"qr none\">The link is too long for a QR code; use the link or the \
-                 words.</div>"
-            .to_owned(),
-    };
     let mut out = format!(
         "<header class=\"top\"><h1>Invite {}</h1><span class=\"sum lo\">{}</span><div \
          class=\"acts\"><a class=\"btn\" href=\"/invite?new=1\">New invite</a><a class=\"btn\" \
-         href=\"/devices\">Close <kbd>Esc</kbd></a></div></header><div class=\"inv\">{qr}<div>\
-         <div class=\"lab\"><span>Link</span><button type=\"button\" class=\"btn\" \
-         data-copy=\"invite-link\" data-key=\"c\" data-label=\"Copy the invite link\">Copy link \
-         <kbd>c</kbd></button></div><div class=\"field mono\" id=\"invite-link\">{}</div><div \
-         class=\"lab gap\"><span>12 words</span><button type=\"button\" class=\"btn\" \
-         data-copy=\"invite-words\" data-key=\"w\" data-label=\"Copy the invite words\">Copy \
-         words <kbd>w</kbd></button></div><ol class=\"words mono\" id=\"invite-words\">",
+         href=\"/devices\">Close <kbd>Esc</kbd></a></div></header>",
         esc(name),
         esc(&shares),
-        esc(&invite.link)
     );
-    for word in &invite.words {
-        let _ = write!(out, "<li>{}</li>", esc(word));
+    match secret {
+        Some(secret) => out.push_str(&secret_view(secret)),
+        None => out.push_str(
+            "<div class=\"callout\"><div class=\"msg\">The link, the words and the QR code are \
+             shown only once, when the invite is made. If they are lost, make a new invite; this \
+             one stays open until it expires.</div></div>",
+        ),
     }
     let left = invite.expires_s.saturating_sub(snapshot.now_s);
     let _ = write!(
         out,
-        "</ol></div></div><div class=\"ttl\"><div class=\"bar\" aria-hidden=\"true\"><i></i></div>\
+        "<div class=\"ttl\"><div class=\"bar\" aria-hidden=\"true\"><i></i></div>\
          <span role=\"timer\" data-expires=\"{}\" data-lifetime=\"{}\">Expires in <b>{}:{:02}</b>\
          </span></div><p class=\"dim\">On {}, scan the code or open the link, or type the words \
          on its Join page. ",
@@ -201,11 +206,39 @@ fn invite_view(snapshot: &Snapshot, invite: &ShownInvite) -> String {
     }
     let _ = write!(
         out,
-        " Leaving this page keeps the invite open until it expires.</p><details><summary>Cluster \
+        " Leaving this page keeps the invite open until it expires, but does not show its link \
+         and words again.</p><details><summary>Cluster \
          fingerprint, to compare if {} typed the words</summary>{}</details>",
         esc(name),
         fingerprint_groups(&invite.root, "small")
     );
+    out
+}
+
+/// The QR code, link and words of a new invite.
+fn secret_view(secret: &NewInviteSecret) -> String {
+    let qr = match qr_svg(&secret.link) {
+        Some(svg) => format!(
+            "<div class=\"qr\" role=\"img\" aria-label=\"QR code of the invite link\">{svg}</div>"
+        ),
+        None => "<div class=\"qr none\">The link is too long for a QR code; use the link or the \
+                 words.</div>"
+            .to_owned(),
+    };
+    let mut out = format!(
+        "<div class=\"inv\">{qr}<div><div class=\"lab\"><span>Link</span><button type=\"button\" \
+         class=\"btn\" data-copy=\"invite-link\" data-key=\"c\" data-label=\"Copy the invite \
+         link\">Copy link <kbd>c</kbd></button></div><div class=\"field mono\" \
+         id=\"invite-link\">{}</div><div class=\"lab gap\"><span>12 words</span><button \
+         type=\"button\" class=\"btn\" data-copy=\"invite-words\" data-key=\"w\" \
+         data-label=\"Copy the invite words\">Copy words <kbd>w</kbd></button></div><ol \
+         class=\"words mono\" id=\"invite-words\">",
+        esc(&secret.link)
+    );
+    for word in &secret.words {
+        let _ = write!(out, "<li>{}</li>", esc(word));
+    }
+    out.push_str("</ol></div></div>");
     out
 }
 
@@ -231,17 +264,22 @@ pub(super) async fn invite(
             root,
             expires_s,
         }) => {
+            let shown = ShownInvite {
+                name,
+                folders,
+                root,
+                expires_s,
+            };
             app.ui.with_session(session, |session| {
-                session.invite = Some(ShownInvite {
-                    name,
-                    folders,
-                    link,
-                    words,
-                    root,
-                    expires_s,
-                });
+                session.invite = Some(shown.clone());
             });
-            Redirect::to("/invite").into_response()
+            let (_, snapshot) = match load(&app).await {
+                Ok(loaded) => loaded,
+                Err(response) => return response,
+            };
+            let secret = NewInviteSecret { link, words };
+            let main = invite_view(&snapshot, &shown, Some(&secret));
+            finish(&app, session, &snapshot, invite_page_with(main))
         }
         Ok(other) => done(
             &app,

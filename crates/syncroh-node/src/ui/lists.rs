@@ -66,10 +66,10 @@ pub(super) async fn devices(
 ) -> Response {
     let (_, snapshot) = loaded!(app);
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
+    let mut context = Cx::new(&snapshot, &token);
     let mut main = header("Devices", "in the cluster spec");
-    main.push_str(&rows::devices_block(&mut cx, "Devices", false));
-    main.push_str(&cx.templates.html());
+    main.push_str(&rows::devices_block(&mut context, "Devices", false));
+    main.push_str(&context.templates.html());
     let page = Page {
         nav: "devices",
         title: "Devices".to_owned(),
@@ -87,7 +87,7 @@ pub(super) async fn proposals(
 ) -> Response {
     let (_, snapshot) = loaded!(app);
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
+    let mut context = Cx::new(&snapshot, &token);
     let approvals = snapshot.approvals();
     let mut main = header(
         "Proposals",
@@ -102,7 +102,7 @@ pub(super) async fn proposals(
              </th><th class=\"lo\">Expires</th><th></th></tr></thead><tbody>",
         );
         for row in &snapshot.proposals {
-            let approve = super::controls::approve_control(&mut cx, row);
+            let approve = super::controls::approve_control(&mut context, row);
             let keys = approve
                 .key_hint()
                 .filter(|_| approve.enabled())
@@ -125,7 +125,7 @@ pub(super) async fn proposals(
         main.push_str("</tbody></table>");
     }
     main.push_str("</div>");
-    main.push_str(&cx.templates.html());
+    main.push_str(&context.templates.html());
     let page = Page {
         nav: "proposals",
         title: "Proposals".to_owned(),
@@ -256,7 +256,7 @@ pub(super) async fn trash(
         Err(error) => return error_page(error),
     };
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
+    let mut context = Cx::new(&snapshot, &token);
     let path = format!("/trash/{}", url_part(&folder));
     let mut main = format!(
         "<header class=\"top\"><h1><a href=\"/trash\">Trash</a> <span class=\"dim\">/</span> {}\
@@ -267,7 +267,7 @@ pub(super) async fn trash(
     if rows.is_empty() {
         main.push_str("<div class=\"empty\">The trash is empty.</div>");
     } else {
-        main.push_str(&rows::trash_table(&mut cx, &folder, &rows));
+        main.push_str(&rows::trash_table(&mut context, &folder, &rows));
         main.push_str(&next_link(&path, next));
     }
     main.push_str("</div>");

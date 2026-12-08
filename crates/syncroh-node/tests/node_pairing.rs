@@ -11,91 +11,20 @@
 
 mod node_support;
 
-use std::future::Future;
+mod pairing_support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iroh::RelayMode;
-use iroh::endpoint::{Endpoint, presets::Empty};
 use node_support::*;
 use syncroh_node::node::ApplyOutcome;
 use syncroh_node::pairing::messages::{JoinRequest, PairMessage, read_message, write_message};
-use syncroh_node::pairing::{
-    Invite, InviteLink, JoinOutcome, JoinRefused, JoinResult, PairingError,
-};
+use syncroh_node::pairing::{InviteLink, JoinOutcome, JoinRefused, JoinResult, PairingError};
 use syncroh_node::protocol::PAIR_ALPN;
 use syncroh_node::syncroh_core::invite::InviteSecret;
-use syncroh_node::transport::{crypto_provider, quic_transport_config};
+use syncroh_node::text::hex;
 
-/// The config of a device in these tests: relays and mDNS off, `root` pinned when given.
-fn config_text(device: &Device, root: Option<&Fingerprint>, folders: &[&str]) -> String {
-    let mut text = format!("[device]\nname = {:?}\n", device.name);
-    if let Some(root) = root {
-        text += &format!("\n[cluster]\nroot = \"sha384:{root}\"\n");
-    }
-    text += "\n[network]\nrelays = \"none\"\nlocal_discovery = false\n";
-    for id in folders {
-        text += &format!(
-            "\n[[folder]]\nid = {id:?}\npath = {:?}\n",
-            device.folder(id).to_str().unwrap()
-        );
-    }
-    text
-}
-
-fn write_config(device: &Device, root: Option<&Fingerprint>, folders: &[&str]) {
-    std::fs::write(device.config_path(), config_text(device, root, folders)).unwrap();
-}
-
-async fn eventually<F: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
-    let deadline = Instant::now() + WAIT;
-    while !check().await {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// A cluster whose only device, `a`, is its admin and holds folder `docs`.
-fn one_admin(a: &Device) -> Cluster {
-    Cluster::with_admins(1, &[a.member()], &[("docs", &["a"])], &[("a", a)])
-}
-
-/// [`one_admin`], running.
-async fn admin(a: &Device) -> (Cluster, Arc<Node>) {
-    let cluster = one_admin(a);
-    write_config(a, Some(&cluster.root_fp()), &["docs"]);
-    let node = a.start(&cluster).await.unwrap();
-    (cluster, Arc::new(node))
-}
-
-/// A device that is in no cluster yet, running.
-async fn newcomer(device: &Device, folders: &[&str]) -> Node {
-    write_config(device, None, folders);
-    device.launch().await.unwrap()
-}
-
-async fn invite(node: &Arc<Node>, name: &str, folders: &[&str]) -> Invite {
-    let folders: Vec<String> = folders.iter().map(|id| (*id).to_owned()).collect();
-    node.create_invite(name, &folders).await.unwrap()
-}
-
-async fn join_link(node: &Node, link: &str) -> Result<JoinResult, NodeError> {
-    let link = InviteLink::parse(link).unwrap();
-    node.join(link.secret, Some(link.root), Some(link.addr))
-        .await
-}
-
-async fn enrolled(node: &Node) -> bool {
-    node.status().await.unwrap().enrolled
-}
-
-async fn stop(node: Arc<Node>) {
-    Arc::into_inner(node)
-        .expect("only the test holds the node")
-        .stop()
-        .await
-        .unwrap();
-}
+use pairing_support::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_pairing_adds_the_device_which_enrolls_and_syncs() {
@@ -129,12 +58,7 @@ async fn link_pairing_adds_the_device_which_enrolls_and_syncs() {
         config.contains(&format!("root = \"sha384:{}\"", cluster.root_fp())),
         "{config}"
     );
-    let a_endpoint: String = node_a
-        .endpoint_id()
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let a_endpoint = hex(node_a.endpoint_id().as_bytes());
     assert!(config.contains(&a_endpoint), "{config}");
 
     eventually("b enrolls", || enrolled(&node_b)).await;
@@ -202,13 +126,7 @@ async fn wrong_secret_is_refused_and_the_invite_still_works() {
     let invite = invite(&node_a, "b", &["docs"]).await;
     let addr = InviteLink::parse(&invite.link).unwrap().addr;
 
-    let attacker = Endpoint::builder(Empty)
-        .crypto_provider(crypto_provider())
-        .transport_config(quic_transport_config())
-        .relay_mode(RelayMode::Disabled)
-        .bind()
-        .await
-        .unwrap();
+    let attacker = bare_endpoint().await;
     let key = SigningKey::from_seed(&Seed::from_bytes(&[66; 32]), "device").unwrap();
     let mut answered = Vec::new();
     for _ in 0..2 {
@@ -250,16 +168,7 @@ async fn wrong_secret_is_refused_and_the_invite_still_works() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_invite_is_refused() {
     let (a, b) = (Device::new("a", 11), Device::new("b", 12));
-    let cluster = one_admin(&a);
-    write_config(&a, Some(&cluster.root_fp()), &["docs"]);
-    let store = Store::open(a.state_dir().join("index.redb")).unwrap();
-    store.put_log_entries(&cluster.entries()).unwrap();
-    drop(store);
-    let node_a = Arc::new(
-        a.launch_with(|options| options.invite_lifetime = Duration::from_secs(1))
-            .await
-            .unwrap(),
-    );
+    let node_a = admin_with_lifetime(&a, Duration::from_secs(1)).await;
     let node_b = newcomer(&b, &["docs"]).await;
 
     let invite = invite(&node_a, "b", &["docs"]).await;
@@ -487,6 +396,109 @@ async fn a_device_in_a_cluster_does_not_join() {
         ),
         "{refused:?}"
     );
+    node_b.stop().await.unwrap();
+    stop(node_a).await;
+}
+
+/// A connection that never sends its request is closed 5 s after the offer, and when every
+/// slot is taken the oldest such connection makes room, so idle connections cannot block an
+/// invite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_connections_do_not_block_an_invite() {
+    let (a, b) = (Device::new("a", 11), Device::new("b", 12));
+    let (_cluster, node_a) = admin(&a).await;
+    let node_b = newcomer(&b, &["docs"]).await;
+    let invite = invite(&node_a, "b", &["docs"]).await;
+    let addr = InviteLink::parse(&invite.link).unwrap().addr;
+    let idle = bare_endpoint().await;
+
+    let (conn, _send, _recv) = idle_connection(&idle, &addr).await;
+    let offered = Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+    assert!(closed.is_ok(), "an idle connection stayed open");
+    assert!(
+        offered.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        offered.elapsed()
+    );
+
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(idle_connection(&idle, &addr).await);
+    }
+    let joined = tokio::time::timeout(Duration::from_secs(4), join_link(&node_b, &invite.link));
+    let joined = joined.await;
+    assert!(
+        matches!(joined, Ok(Ok(JoinResult::Joined { .. }))),
+        "{joined:?}"
+    );
+    drop(held);
+    idle.close().await;
+    node_b.stop().await.unwrap();
+    stop(node_a).await;
+}
+
+/// Once the inviter accepts a joiner's proof, the joiner gets its reply although the invite
+/// expires and another connection ends while the reply is on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_joiner_gets_its_reply_whatever_ends_meanwhile() {
+    let (a, b) = (Device::new("a", 11), Device::new("b", 12));
+    let node_a = admin_with_lifetime(&a, Duration::from_secs(3)).await;
+    node_a.delay_pairing_replies(Duration::from_secs(4));
+    let node_b = Arc::new(newcomer(&b, &["docs"]).await);
+    let invite = invite(&node_a, "b", &["docs"]).await;
+    let addr = InviteLink::parse(&invite.link).unwrap().addr;
+    let other = bare_endpoint().await;
+    let (conn, _send, _recv) = idle_connection(&other, &addr).await;
+
+    let (joiner, link) = (node_b.clone(), invite.link.clone());
+    let join = tokio::spawn(async move { join_link(&joiner, &link).await });
+    eventually("a adds b to the spec", || {
+        let node_a = node_a.clone();
+        async move {
+            node_a
+                .log()
+                .await
+                .unwrap()
+                .head_spec()
+                .device("b")
+                .is_some()
+        }
+    })
+    .await;
+    conn.close(0u32.into(), b"");
+    let joined = join.await.unwrap();
+    assert!(
+        matches!(joined, Ok(JoinResult::Joined { .. })),
+        "{joined:?}"
+    );
+    other.close().await;
+    stop(node_b).await;
+    stop(node_a).await;
+}
+
+/// A join writes the inviter's addresses to the config in the order the file keeps them, and
+/// the running node takes in exactly that, so a reload finds nothing that needs a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_after_a_join_needs_no_restart() {
+    let (a, b) = (Device::new("a", 11), Device::new("b", 12));
+    let (_cluster, node_a) = admin(&a).await;
+    // Listed after the inviter in the file, which orders entries by EndpointId.
+    let later = (13..)
+        .map(|seed| Device::new("c", seed))
+        .find(|device| device.endpoint_id() > a.endpoint_id())
+        .unwrap();
+    let config = config_text(&b, None, &[])
+        + &format!(
+            "\n[network.addresses]\n{:?} = [\"127.0.0.1:9\"]\n",
+            hex(&later.endpoint_id())
+        );
+    std::fs::write(b.config_path(), config).unwrap();
+    let node_b = b.launch().await.unwrap();
+    let invite = invite(&node_a, "b", &[]).await;
+    join_link(&node_b, &invite.link).await.unwrap();
+    let reloaded = node_b.reload().await.unwrap();
+    assert!(reloaded.needs_restart.is_empty(), "{reloaded:?}");
     node_b.stop().await.unwrap();
     stop(node_a).await;
 }

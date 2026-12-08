@@ -136,10 +136,13 @@ impl Engine {
     fn joined(&mut self, cluster: ClusterIdentity, inviter: EndpointAddr) {
         self.config.cluster_root = Some(cluster.root);
         self.config.cluster_id = (cluster.id != cluster.root).then_some(cluster.id);
-        let addresses = &mut self.config.network.addresses;
-        addresses.retain(|addr| addr.id != inviter.id);
-        // The config lists IP addresses only; this keeps the relay URL for the dials too.
-        addresses.push(inviter);
+        if let Some(recorded) = crate::pairing::recorded_inviter_address(&inviter) {
+            let addresses = &mut self.config.network.addresses;
+            addresses.retain(|addr| addr.id != inviter.id);
+            addresses.push(recorded);
+            // As the file lists them: by EndpointId, the lowercase hex keys of one table.
+            addresses.sort_by_key(|addr| *addr.id.as_bytes());
+        }
         info!(root = %cluster.root, "joined a cluster; dialing the inviter to be enrolled");
         self.events.cluster();
         if !self.enrolled {

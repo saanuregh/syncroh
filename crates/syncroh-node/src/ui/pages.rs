@@ -256,8 +256,8 @@ pub(super) async fn overview(
         return response;
     }
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
-    let main = overview_main(&mut cx);
+    let mut context = Cx::new(&snapshot, &token);
+    let main = overview_main(&mut context);
     let page = Page {
         nav: "overview",
         title: "Overview".to_owned(),
@@ -269,9 +269,9 @@ pub(super) async fn overview(
     finish(&app, session, &snapshot, page)
 }
 
-fn overview_main(cx: &mut Cx<'_>) -> String {
-    let snapshot = cx.snapshot;
-    let needs = needs_rows(cx);
+fn overview_main(context: &mut Cx<'_>) -> String {
+    let snapshot = context.snapshot;
+    let needs = needs_rows(context);
     let (online, others) = snapshot.online();
     let overall = states::overall(&states::Overall {
         folders: &snapshot.status.folders,
@@ -325,16 +325,16 @@ fn overview_main(cx: &mut Cx<'_>) -> String {
             needs.concat()
         );
     }
-    out.push_str(&folders_block(cx));
-    out.push_str(&rows::devices_block(cx, "Devices", true));
-    out.push_str(&cx.templates.html());
+    out.push_str(&folders_block(context));
+    out.push_str(&rows::devices_block(context, "Devices", true));
+    out.push_str(&context.templates.html());
     out
 }
 
 /// The "Needs you" rows, worst first: stopped folders, held deletes, out-of-sync paths,
 /// conflicts, proposals.
-fn needs_rows(cx: &mut Cx<'_>) -> Vec<String> {
-    let snapshot = cx.snapshot;
+fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
+    let snapshot = context.snapshot;
     let mut rows = Vec::new();
     for folder in snapshot.status.folders.iter().filter(|f| states::broken(f)) {
         rows.push(rows::need_row(
@@ -368,7 +368,7 @@ fn needs_rows(cx: &mut Cx<'_>) -> Vec<String> {
         } else {
             continue;
         };
-        let controls = super::controls::folder_controls(cx, folder)
+        let controls = super::controls::folder_controls(context, folder)
             .into_iter()
             .filter(|control| control.enabled() && control.key != Some('w'))
             .collect();
@@ -408,7 +408,7 @@ fn needs_rows(cx: &mut Cx<'_>) -> Vec<String> {
             proposal.required,
             span(proposal.expires_s.saturating_sub(snapshot.now_s))
         );
-        let approve = super::controls::approve_control(cx, proposal).hidden();
+        let approve = super::controls::approve_control(context, proposal).hidden();
         rows.push(rows::need_row(
             "Proposal",
             "/proposals",
@@ -419,8 +419,8 @@ fn needs_rows(cx: &mut Cx<'_>) -> Vec<String> {
     rows
 }
 
-fn folders_block(cx: &mut Cx<'_>) -> String {
-    let snapshot = cx.snapshot;
+fn folders_block(context: &mut Cx<'_>) -> String {
+    let snapshot = context.snapshot;
     let mut out = format!(
         "<div data-block=\"folders\"><div class=\"sec\"><h2>Folders</h2><span \
          class=\"n\">{}</span></div>",
@@ -438,7 +438,7 @@ fn folders_block(cx: &mut Cx<'_>) -> String {
          class=\"lo\">Path</th><th>Shared with</th><th>Notes</th></tr></thead><tbody>",
     );
     for folder in &snapshot.status.folders {
-        out.push_str(&rows::folder_row(cx, folder));
+        out.push_str(&rows::folder_row(context, folder));
     }
     out.push_str("</tbody></table></div>");
     out
@@ -456,13 +456,13 @@ pub(super) async fn folders(
         return response;
     }
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
+    let mut context = Cx::new(&snapshot, &token);
     let mut main = format!(
         "<header class=\"top\"><h1>Folders</h1><span class=\"sum lo\">on this device</span><div \
          class=\"acts\">{PALETTE_BUTTON}</div></header>"
     );
-    main.push_str(&folders_block(&mut cx));
-    main.push_str(&cx.templates.html());
+    main.push_str(&folders_block(&mut context));
+    main.push_str(&context.templates.html());
     let page = Page {
         nav: "folders",
         title: "Folders".to_owned(),

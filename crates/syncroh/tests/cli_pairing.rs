@@ -11,6 +11,8 @@
 mod cli_support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use cli_support::*;
 
@@ -83,4 +85,52 @@ fn join_checks_its_input_before_asking_the_daemon() {
     assert!(refused.contains("terminal"), "{refused}");
     let refused = b.fails(&["device", "join"]);
     assert!(refused.contains("--words"), "{refused}");
+}
+
+/// `syncroh ui` hands the browser an owner-only file that redirects to the login link, so the
+/// token is in no process's arguments; the next run replaces the file, and `--print` still
+/// prints the link itself.
+#[test]
+fn ui_opens_a_private_redirect_file_instead_of_the_link() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    let config = fs::read_to_string(a.config_path()).unwrap().replace(
+        "[ui]\nenable = false\n",
+        "[ui]\naddress = \"127.0.0.1:0\"\n",
+    );
+    fs::write(a.config_path(), config).unwrap();
+    let _daemon = a.start();
+    let printed = a.ok(&["ui", "--print"]);
+    assert!(printed.contains("/login?t="), "{printed}");
+
+    let (bin, argv) = (a.path("bin"), a.path("opener-argv"));
+    fs::create_dir_all(&bin).unwrap();
+    for opener in ["xdg-open", "open"] {
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", argv.display());
+        fs::write(bin.join(opener), script).unwrap();
+        fs::set_permissions(bin.join(opener), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut opened_files = Vec::new();
+    for _ in 0..2 {
+        let opened = a.command(&["ui"]).env("PATH", &path).output().unwrap();
+        assert!(opened.status.success(), "{opened:?}");
+        let args = fs::read_to_string(&argv).unwrap();
+        assert!(
+            !args.contains("t="),
+            "the token is in the opener's arguments: {args}"
+        );
+        let file = PathBuf::from(args.trim());
+        assert!(file.starts_with(a.path("home/run")), "{args}");
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        let html = fs::read_to_string(&file).unwrap();
+        assert!(html.contains("/login?t="), "{html}");
+        opened_files.push((file, html));
+    }
+    assert_eq!(opened_files[0].0, opened_files[1].0, "one file, replaced");
+    assert_ne!(
+        opened_files[0].1, opened_files[1].1,
+        "each run writes a new link"
+    );
 }

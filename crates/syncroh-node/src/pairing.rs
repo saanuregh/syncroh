@@ -34,14 +34,17 @@ pub mod messages;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use iroh::EndpointAddr;
 use iroh::endpoint::Endpoint;
 use syncroh_core::crypto::{CryptoError, Fingerprint};
 use syncroh_core::invite::{INVITE_WORD_COUNT, InviteSecret};
 use tokio::task::JoinHandle;
 
+use crate::sync_util::lock;
 use crate::transport::{BindEndpointError, SessionError};
 
 pub use link::{InviteLink, LinkError, MAX_LINK_LEN};
@@ -153,9 +156,6 @@ pub enum PairingError {
 pub fn parse_invite_words(text: &str) -> Result<InviteSecret, PairingError> {
     let lower = zeroize::Zeroizing::new(text.to_lowercase());
     let words: Vec<&str> = lower.split_whitespace().collect();
-    if words.len() != INVITE_WORD_COUNT {
-        return Err(PairingError::WordCount(words.len()));
-    }
     InviteSecret::from_words(&words).map_err(|error| match error {
         CryptoError::UnknownWord { position } => PairingError::UnknownWord(position + 1),
         CryptoError::BadChecksum => PairingError::BadChecksum,
@@ -164,9 +164,21 @@ pub fn parse_invite_words(text: &str) -> Result<InviteSecret, PairingError> {
     })
 }
 
+/// What a join lists for the inviter under `[network.addresses]`, in the file and in the
+/// running config alike: its IP addresses only, since the file holds no relay URL; `None`
+/// when it has none. The endpoint's address lookup keeps the full address for dialing.
+pub(crate) fn recorded_inviter_address(inviter: &EndpointAddr) -> Option<EndpointAddr> {
+    let mut ips = inviter.ip_addrs().copied().peekable();
+    ips.peek()?;
+    Some(ips.fold(EndpointAddr::new(inviter.id), EndpointAddr::with_ip_addr))
+}
+
 /// A node's open invites and its unconfirmed join.
 pub(crate) struct Pairing {
     lifetime: Duration,
+    /// A pause before each reply, in milliseconds; set by tests only
+    /// ([`crate::Node::delay_pairing_replies`]).
+    reply_delay_ms: AtomicU64,
     invites: Arc<Mutex<Invites>>,
     /// A words join waiting for [`crate::Node::confirm_join`]; also held while any join runs.
     joining: tokio::sync::Mutex<Option<joiner::Unconfirmed>>,
@@ -187,6 +199,7 @@ impl Pairing {
     pub(crate) fn new(lifetime: Duration) -> Pairing {
         Pairing {
             lifetime,
+            reply_delay_ms: AtomicU64::new(0),
             invites: Arc::default(),
             joining: tokio::sync::Mutex::new(None),
         }
@@ -210,15 +223,25 @@ impl Drop for Pairing {
     }
 }
 
-fn lock(invites: &Mutex<Invites>) -> std::sync::MutexGuard<'_, Invites> {
-    invites
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_records_the_inviters_ip_addresses_only() {
+        let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let relay: iroh::RelayUrl = "https://relay.example".parse().unwrap();
+        let ip = "192.0.2.1:7000".parse().unwrap();
+        let both = EndpointAddr::new(id)
+            .with_relay_url(relay.clone())
+            .with_ip_addr(ip);
+        assert_eq!(
+            recorded_inviter_address(&both),
+            Some(EndpointAddr::new(id).with_ip_addr(ip))
+        );
+        let relay_only = EndpointAddr::new(id).with_relay_url(relay);
+        assert_eq!(recorded_inviter_address(&relay_only), None);
+    }
 
     #[test]
     fn invite_word_errors_name_invite_words() {

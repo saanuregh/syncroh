@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::backend::{Backend, FileRead, FileWrite, FsError, Rename};
 use super::{EntryKind, FolderHandle, FolderSettings, Meta, Storage, StorageError};
+use crate::sync_util::lock;
 
 const DEV: u64 = 1;
 
@@ -374,12 +375,6 @@ impl Storage for MemFs {
         };
         FolderHandle::open(root, Arc::new(backend), settings)
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn into_io(error: FsError) -> io::Error {

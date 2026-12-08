@@ -8,7 +8,8 @@
 //!   ([`UiState::login_url`]): a random 128-bit token, valid [`LOGIN_LIFETIME`] and once.
 //! - `GET /login?t=<token>` swaps it for a session: a random 128-bit id in the cookie
 //!   [`SESSION_COOKIE`] (HttpOnly, SameSite=Strict, Path=/). Sessions live in memory only, so
-//!   a daemon restart signs everyone out.
+//!   a daemon restart signs everyone out, and end after [`SESSION_IDLE`] without a request or
+//!   [`SESSION_LIFETIME`] after the login.
 //! - Every request must name the UI's own address in `Host` (or `localhost:<port>`), against
 //!   DNS rebinding, and another site's `Origin` is refused (our own pages send `null`, under
 //!   `Referrer-Policy: no-referrer`). Every page but the login and the
@@ -29,9 +30,11 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use data_encoding::HEXLOWER;
+use tracing::warn;
 
 use super::AppState;
 use crate::config::UiSettings;
+use crate::sync_util::lock;
 
 /// How long a login link works.
 pub(super) const LOGIN_LIFETIME: Duration = Duration::from_secs(2 * 60);
@@ -41,6 +44,10 @@ pub(super) const SESSION_COOKIE: &str = "syncroh_session";
 pub(super) const FORM_TOKEN_FIELD: &str = "form_token";
 /// Unused login links kept at once; the oldest goes first.
 const MAX_LOGINS: usize = 8;
+/// A session ends after this long without a request.
+pub(super) const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+/// A session ends this long after its login, however busy.
+pub(super) const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// Sessions kept at once; the oldest is signed out first.
 const MAX_SESSIONS: usize = 16;
 /// The largest POST body read.
@@ -76,9 +83,11 @@ struct Login {
 /// A signed-in browser, and what its next page shows once.
 pub(super) struct Session {
     id: [u8; SECRET_LEN],
+    opened: Instant,
+    last_used: Instant,
     /// A notice for the next page, after an action redirects.
     pub flash: Option<Flash>,
-    /// The invite this session made, shown on `/invite` until it expires.
+    /// The invite this session made, listed on `/invite` until it expires.
     pub invite: Option<ShownInvite>,
     /// A words join waiting for the user to compare the root.
     pub join: Option<PendingJoin>,
@@ -90,12 +99,11 @@ pub(super) struct Flash {
     pub text: String,
 }
 
+/// An open invite without its secret: the link and words are only in the answer that made it.
 #[derive(Clone)]
 pub(super) struct ShownInvite {
     pub name: String,
     pub folders: Vec<String>,
-    pub link: String,
-    pub words: Vec<String>,
     pub root: String,
     pub expires_s: u64,
 }
@@ -153,12 +161,6 @@ impl UiState {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     pub(crate) fn settings(&self) -> &UiSettings {
         &self.settings
     }
@@ -167,7 +169,7 @@ impl UiState {
     pub(super) fn set_listening(&self, address: SocketAddr) -> Result<(), String> {
         let mut key = [0u8; 48];
         aws_lc_rs::rand::fill(&mut key).map_err(|_| "the system random source failed")?;
-        let mut inner = self.lock();
+        let mut inner = lock(&self.inner);
         inner.listening = Listening::At {
             address,
             form_key: Box::new(hmac::Key::new(hmac::HMAC_SHA384, &key)),
@@ -176,12 +178,12 @@ impl UiState {
     }
 
     pub(super) fn set_failed(&self, reason: String) {
-        self.lock().listening = Listening::Failed(reason);
+        lock(&self.inner).listening = Listening::Failed(reason);
     }
 
     /// Stops handing out links and drops every session.
     pub(super) fn set_off(&self) {
-        let mut inner = self.lock();
+        let mut inner = lock(&self.inner);
         inner.listening = Listening::Off;
         inner.logins.clear();
         inner.sessions.clear();
@@ -189,7 +191,7 @@ impl UiState {
 
     /// Why the UI is not served although it is enabled.
     pub(crate) fn warning(&self) -> Option<String> {
-        match &self.lock().listening {
+        match &lock(&self.inner).listening {
             Listening::Failed(reason) => Some(reason.clone()),
             _ => None,
         }
@@ -198,7 +200,7 @@ impl UiState {
     /// A new one-time login link (`Command::UiLogin`).
     pub(crate) fn login_url(&self) -> Result<String, String> {
         let token = random()?;
-        let mut inner = self.lock();
+        let mut inner = lock(&self.inner);
         let address = match &inner.listening {
             Listening::At { address, .. } => *address,
             Listening::Failed(reason) => return Err(reason.clone()),
@@ -225,8 +227,14 @@ impl UiState {
     /// Uses up a login token and opens a session; `None` for an unknown, used or expired one.
     pub(super) fn redeem(&self, token: &str) -> Option<SessionId> {
         let token = decode(token)?;
-        let id = random().ok()?;
-        let mut inner = self.lock();
+        let id = match random() {
+            Ok(id) => id,
+            Err(error) => {
+                warn!(%error, "could not open a web UI session");
+                return None;
+            }
+        };
+        let mut inner = lock(&self.inner);
         let now = Instant::now();
         inner.logins.retain(|login| login.expires > now);
         // Every entry is compared, so the time taken does not tell which one matched.
@@ -247,6 +255,8 @@ impl UiState {
         }
         inner.sessions.push(Session {
             id,
+            opened: now,
+            last_used: now,
             flash: None,
             invite: None,
             join: None,
@@ -255,15 +265,26 @@ impl UiState {
     }
 
     fn session(&self, cookie: &str) -> Option<SessionId> {
+        self.session_at(cookie, Instant::now())
+    }
+
+    /// The open session `cookie` names at `now`, which counts as a use of it. Ended sessions
+    /// are dropped first.
+    fn session_at(&self, cookie: &str, now: Instant) -> Option<SessionId> {
         let id = decode(cookie)?;
-        let inner = self.lock();
+        let mut inner = lock(&self.inner);
+        inner.sessions.retain(|session| {
+            now < session.last_used + SESSION_IDLE && now < session.opened + SESSION_LIFETIME
+        });
         // Every entry is compared, so the time taken does not tell how far one matched.
-        let found = inner
-            .sessions
-            .iter()
-            .filter(|session| same(&session.id, &id))
-            .count();
-        (found > 0).then_some(SessionId(id))
+        let mut found = false;
+        for session in &mut inner.sessions {
+            if same(&session.id, &id) {
+                session.last_used = now;
+                found = true;
+            }
+        }
+        found.then_some(SessionId(id))
     }
 
     /// Runs `change` on the session, if it is still open.
@@ -272,7 +293,7 @@ impl UiState {
         id: SessionId,
         change: impl FnOnce(&mut Session) -> T,
     ) -> Option<T> {
-        let mut inner = self.lock();
+        let mut inner = lock(&self.inner);
         inner
             .sessions
             .iter_mut()
@@ -282,7 +303,7 @@ impl UiState {
 
     /// The form token every POST of this session must carry.
     pub(super) fn form_token(&self, id: SessionId) -> String {
-        match &self.lock().listening {
+        match &lock(&self.inner).listening {
             Listening::At { form_key, .. } => HEXLOWER.encode(hmac::sign(form_key, &id.0).as_ref()),
             _ => String::new(),
         }
@@ -292,7 +313,7 @@ impl UiState {
         let Some(given) = HEXLOWER.decode(given.as_bytes()).ok() else {
             return false;
         };
-        match &self.lock().listening {
+        match &lock(&self.inner).listening {
             Listening::At { form_key, .. } => hmac::verify(form_key, &id.0, &given).is_ok(),
             _ => false,
         }
@@ -300,7 +321,7 @@ impl UiState {
 
     /// Whether `host` names this UI: its address, or `localhost` with its port.
     fn host_ok(&self, host: &str) -> bool {
-        match &self.lock().listening {
+        match &lock(&self.inner).listening {
             Listening::At { address, .. } => {
                 host == address.to_string()
                     || host.eq_ignore_ascii_case(&format!("localhost:{}", address.port()))
@@ -463,10 +484,36 @@ mod tests {
     fn an_expired_login_token_is_refused() {
         let state = listening();
         let url = state.login_url().unwrap();
-        for login in &mut state.lock().logins {
+        for login in &mut lock(&state.inner).logins {
             login.expires = Instant::now() - Duration::from_secs(1);
         }
         assert!(state.redeem(token_of(&url)).is_none());
+    }
+
+    #[test]
+    fn sessions_end_when_idle_or_old() {
+        let state = listening();
+        let cookie = |state: &UiState| {
+            let id = state.redeem(token_of(&state.login_url().unwrap())).unwrap();
+            HEXLOWER.encode(&id.0)
+        };
+        let (idle, busy) = (cookie(&state), cookie(&state));
+        let start = Instant::now();
+        let mut now = start;
+        while now + SESSION_IDLE / 2 < start + SESSION_LIFETIME {
+            now += SESSION_IDLE / 2;
+            assert!(
+                state.session_at(&busy, now).is_some(),
+                "used within the idle time"
+            );
+        }
+        assert!(state.session_at(&idle, now).is_none(), "idle too long");
+        let ended = start + SESSION_LIFETIME;
+        assert!(state.session_at(&busy, ended).is_none(), "open too long");
+        assert!(
+            lock(&state.inner).sessions.is_empty(),
+            "ended sessions are dropped"
+        );
     }
 
     #[test]

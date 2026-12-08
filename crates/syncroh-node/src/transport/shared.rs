@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
@@ -28,6 +28,7 @@ use super::{
 use crate::protocol::{Message, Role};
 use crate::storage::FolderHandle;
 use crate::store::{Store, StoreError};
+use crate::sync_util::lock;
 use crate::transfer::{OutboardCache, Transfers};
 
 use super::trust::{Trust, deny_all, unenrolled_trust};
@@ -82,10 +83,6 @@ pub(crate) struct Shared {
     /// dialed; at most [`MAX_ENROLLMENT_SETUPS`] at once.
     pub(crate) enrollments: tokio::sync::Semaphore,
     events: mpsc::Sender<SessionEvent>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().expect("transport state lock poisoned")
 }
 
 impl Shared {

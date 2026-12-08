@@ -21,6 +21,7 @@ use rustix::termios::{
 };
 use syncroh_node::keys;
 use syncroh_node::syncroh_core::crypto::{Seed, WORD_COUNT, seed_to_words, words_to_seed};
+#[cfg(unix)]
 use syncroh_node::syncroh_core::invite::INVITE_WORD_COUNT;
 #[cfg(unix)]
 use zeroize::Zeroize;
@@ -71,6 +72,7 @@ pub fn recovery_seed(words_file: Option<&Path>, why: &str) -> Result<Seed> {
 }
 
 /// The invite words of `syncroh device join --words`, typed at the terminal and not shown.
+#[cfg(unix)]
 pub fn read_invite_words() -> Result<Zeroizing<String>> {
     if !io::stdin().is_terminal() {
         bail!("type the invite words in a terminal (they are not shown), or join with the link");
@@ -78,6 +80,15 @@ pub fn read_invite_words() -> Result<Zeroizing<String>> {
     eprint!("Type the {INVITE_WORD_COUNT} invite words, separated by spaces (not shown): ");
     io::stderr().flush()?;
     read_hidden_line()
+}
+
+/// Without a hidden prompt, `device join` takes the link only; it has no words file.
+#[cfg(not(unix))]
+pub fn read_invite_words() -> Result<Zeroizing<String>> {
+    bail!(
+        "typing the invite words without showing them is not supported on this platform yet; \
+         join with the invite link"
+    )
 }
 
 /// Reads one line from the terminal with echo off. Backspace and Ctrl-U edit, Enter ends,

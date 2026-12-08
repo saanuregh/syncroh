@@ -157,8 +157,10 @@ two versions of the same signed sequence refuse that author until the spec chang
   confirms, so a declined confirm leaves an entry to `device remove`.
 - Invites are admin-only. With `approvals` above 1 an invite opens a proposal and the device
   enrolls only once enough admins approve.
-- Residual risk: anyone who learns the temporary endpoint can hold its 4 connection slots and
-  delay the real joiner until the invite expires (denial of service only).
+- A connection must send its join request within 5 s of the offer, and when the 4 slots are
+  full the oldest connection still waiting for its request is dropped, so idle connections
+  cannot block an invite. Once a proof is accepted, the joiner gets its reply (within 10 s)
+  even if the invite expires meanwhile.
 
 ### The local web UI
 
@@ -166,14 +168,20 @@ two versions of the same signed sequence refuse that author until the spec chang
   at start. Other local users can reach the port but cannot sign in.
 - Trust comes from the owner-only API socket: only the daemon's own user can get a login link,
   a random 128-bit token valid for 2 minutes and one use. The link sets an HttpOnly,
-  SameSite=Strict session cookie holding a random 128-bit id, kept in memory only.
+  SameSite=Strict session cookie holding a random 128-bit id, kept in memory only. Sessions end
+  after 30 minutes without a request and 12 hours after login. Browsers send cookies to every
+  port of a host, so any other server on 127.0.0.1 run by a local user receives the session
+  cookie; HttpOnly and SameSite=Strict do not prevent that, and expiry limits how long a
+  captured cookie stays useful.
 - Every request must name the UI's address or `localhost:<port>` in `Host` (else 421), which
   blocks DNS rebinding; another site's `Origin` is refused; every POST carries
   HMAC-SHA-384(per-process key, session id), checked in constant time. No CORS headers are
   sent. Pages send a strict CSP with no inline script or style, `nosniff`, `no-referrer`,
   `frame-ancestors 'none'` and `no-store`, and all dynamic text is HTML-escaped.
-- Tokens and session ids are never logged. Invite links and words appear only on the invite
-  page of the session that made them, until the invite expires.
+- Tokens and session ids are never logged. `syncroh ui` opens the browser on an owner-only file
+  that redirects to the login link, so the token never appears in a command line. An invite's
+  link, words and QR code appear once, in the answer to the request that makes it; later visits
+  show the device name and expiry only.
 
 ### Other users on the same machine
 

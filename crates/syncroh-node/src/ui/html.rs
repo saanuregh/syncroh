@@ -52,16 +52,20 @@ pub(super) fn url_part(text: &str) -> String {
 }
 
 /// A state shown as a glyph and a word; only exceptions (`warn`, `bad`, `wait`) are pills.
-pub(super) struct St {
+pub(super) struct StateLabel {
     pub class: &'static str,
     pub glyph: &'static str,
     pub word: String,
     pub tip: Option<String>,
 }
 
-impl St {
-    pub(super) fn new(class: &'static str, glyph: &'static str, word: impl Into<String>) -> St {
-        St {
+impl StateLabel {
+    pub(super) fn new(
+        class: &'static str,
+        glyph: &'static str,
+        word: impl Into<String>,
+    ) -> StateLabel {
+        StateLabel {
             class,
             glyph,
             word: word.into(),
@@ -69,7 +73,7 @@ impl St {
         }
     }
 
-    pub(super) fn tip(mut self, tip: impl Into<String>) -> St {
+    pub(super) fn tip(mut self, tip: impl Into<String>) -> StateLabel {
         self.tip = Some(tip.into());
         self
     }
@@ -97,7 +101,7 @@ impl St {
     }
 }
 
-impl fmt::Display for St {
+impl fmt::Display for StateLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.render(false))
     }

@@ -132,10 +132,10 @@ pub fn prepare_joined_cluster(
             None => {}
         }
         cluster.insert("root", value(format!("sha384:{root}")));
-        let addresses: toml_edit::Array = inviter.ip_addrs().map(ToString::to_string).collect();
-        if addresses.is_empty() {
+        let Some(recorded) = crate::pairing::recorded_inviter_address(inviter) else {
             return Ok(());
-        }
+        };
+        let addresses: toml_edit::Array = recorded.ip_addrs().map(ToString::to_string).collect();
         let network = doc
             .entry("network")
             .or_insert(Item::Table(Table::new()))

@@ -95,9 +95,9 @@ pub(super) fn need_row(name: &str, href: &str, text: &str, controls: Vec<Control
     )
 }
 
-pub(super) fn folder_row(cx: &mut Cx<'_>, folder: &FolderRow) -> String {
+pub(super) fn folder_row(context: &mut Cx<'_>, folder: &FolderRow) -> String {
     let href = format!("/folders/{}", url_part(&folder.id));
-    let controls = folder_controls(cx, folder);
+    let controls = folder_controls(context, folder);
     let mut notes = Vec::new();
     if folder.conflicts > 0 {
         notes.push(count(folder.conflicts, "conflict"));
@@ -128,8 +128,8 @@ pub(super) fn folder_row(cx: &mut Cx<'_>, folder: &FolderRow) -> String {
 
 /// The devices table, with the invite button; on the devices page (`on_page`) each row shows
 /// its remove button, on the overview only its key.
-pub(super) fn devices_block(cx: &mut Cx<'_>, title: &str, overview: bool) -> String {
-    let snapshot = cx.snapshot;
+pub(super) fn devices_block(context: &mut Cx<'_>, title: &str, overview: bool) -> String {
+    let snapshot = context.snapshot;
     let invite = Control::new(
         "Invite a device",
         'i',
@@ -156,7 +156,7 @@ pub(super) fn devices_block(cx: &mut Cx<'_>, title: &str, overview: bool) -> Str
          </th><th>Folders</th><th class=\"lo\">Fingerprint</th><th></th></tr></thead><tbody>",
     );
     for device in &snapshot.devices {
-        let remove = remove_control(cx, device);
+        let remove = remove_control(context, device);
         let controls: Vec<Control> = remove.into_iter().collect();
         let row_keys = keys(if overview { "↵ Open" } else { "" }, &controls);
         let row_keys = row_keys.trim_start_matches('|');
@@ -192,8 +192,8 @@ pub(super) fn devices_block(cx: &mut Cx<'_>, title: &str, overview: bool) -> Str
 }
 
 /// The devices that share a folder, with when each last acknowledged it.
-pub(super) fn members_block(cx: &mut Cx<'_>, folder: &FolderRow) -> String {
-    let snapshot = cx.snapshot;
+pub(super) fn members_block(context: &mut Cx<'_>, folder: &FolderRow) -> String {
+    let snapshot = context.snapshot;
     let mut out = format!(
         "<div class=\"sec\" id=\"members\"><h2>Members</h2><span class=\"n\">{}</span></div>",
         folder.acks.len()
@@ -235,8 +235,8 @@ pub(super) fn members_block(cx: &mut Cx<'_>, folder: &FolderRow) -> String {
 }
 
 /// Trash rows, each with its restore button (`u`).
-pub(super) fn trash_table(cx: &mut Cx<'_>, folder: &str, rows: &[TrashRow]) -> String {
-    let now_s = cx.snapshot.now_s;
+pub(super) fn trash_table(context: &mut Cx<'_>, folder: &str, rows: &[TrashRow]) -> String {
+    let now_s = context.snapshot.now_s;
     let mut out = String::from(
         "<table><thead><tr><th>Path</th><th>Why</th><th class=\"r lo\">Size</th><th \
          class=\"lo\">When</th><th></th></tr></thead><tbody>",
@@ -260,7 +260,7 @@ pub(super) fn trash_table(cx: &mut Cx<'_>, folder: &str, rows: &[TrashRow]) -> S
             },
             span(now_s.saturating_sub(row.trashed_at_s)),
             url_part(folder),
-            token_field(cx.token),
+            token_field(context.token),
             esc(&row.id),
             esc(&format!("{folder}: restore {}", row.path)),
         );

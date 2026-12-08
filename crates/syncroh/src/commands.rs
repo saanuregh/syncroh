@@ -99,11 +99,10 @@ pub fn sync(paths: &Paths) -> Result<()> {
     bail!("{}\nsee `syncroh status -v`", stalled.join("\n"))
 }
 
-/// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
-/// without ever creating one. A TPM-sealed key is readable only inside the service, so then it
-/// asks for the daemon instead.
 /// `syncroh ui`: asks the daemon for a one-time login link and opens it with the desktop's
-/// opener (`xdg-open`, or `open` on macOS); with `print`, only prints it.
+/// opener (`xdg-open`, or `open` on macOS); with `print`, only prints it. The opener gets a
+/// private file that redirects to the link ([`login_redirect_file`]), so the token is in no
+/// process's arguments, which other local users can read.
 pub fn ui(paths: &Paths, print: bool) -> Result<()> {
     let url = match request(paths, Command::UiLogin)? {
         Reply::UiLogin { url } => url,
@@ -113,16 +112,24 @@ pub fn ui(paths: &Paths, print: bool) -> Result<()> {
         out!("{url}");
         return Ok(());
     }
-    if cfg!(windows) {
-        bail!("syncroh ui opens a browser only on Linux and macOS; use --print");
-    }
+    open_in_browser(&url)
+}
+
+#[cfg(windows)]
+fn open_in_browser(_url: &str) -> Result<()> {
+    bail!("syncroh ui opens a browser only on Linux and macOS; use --print");
+}
+
+#[cfg(unix)]
+fn open_in_browser(url: &str) -> Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
+    let file = login_redirect_file(url)?;
     let opened = std::process::Command::new(opener)
-        .arg(&url)
+        .arg(&file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -133,14 +140,77 @@ pub fn ui(paths: &Paths, print: bool) -> Result<()> {
             Ok(())
         }
         Ok(status) => bail!(
-            "{opener} failed ({status}); run `syncroh ui --print` and open the link within 2              minutes"
+            "{opener} failed ({status}); run `syncroh ui --print` and open the link within 2 \
+             minutes"
         ),
         Err(error) => bail!(
-            "could not run {opener}: {error}; run `syncroh ui --print` and open the link              within 2 minutes"
+            "could not run {opener}: {error}; run `syncroh ui --print` and open the link within \
+             2 minutes"
         ),
     }
 }
 
+/// Writes an owner-only HTML file that sends the browser on to `url`, replacing the one the
+/// last run wrote, and returns its path. It lives in `syncroh` under `$XDG_RUNTIME_DIR`, or
+/// under the temporary directory (per user on macOS); that folder must be this user's and
+/// closed to others. The link in it works once and for 2 minutes only.
+#[cfg(unix)]
+fn login_redirect_file(url: &str) -> Result<std::path::PathBuf> {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("syncroh");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let file = dir.join("ui-login.html");
+    match fs::remove_file(&file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", file.display()));
+        }
+        _ => {}
+    }
+    let mut written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .with_context(|| format!("creating {}", file.display()))?;
+    let folder =
+        fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
+    let mine = written.metadata()?.uid();
+    if !folder.is_dir() || folder.uid() != mine || folder.mode() & 0o077 != 0 {
+        let _ = fs::remove_file(&file);
+        bail!(
+            "{} is not a folder that only you can open; remove it, or run `syncroh ui --print`",
+            dir.display()
+        );
+    }
+    let url = url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    let page = format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"referrer\" \
+         content=\"no-referrer\">\n<meta http-equiv=\"refresh\" content=\"0; url={url}\">\n\
+         <title>syncroh</title>\n<p><a href=\"{url}\">Open the syncroh web UI</a></p>\n"
+    );
+    written
+        .write_all(page.as_bytes())
+        .with_context(|| format!("writing {}", file.display()))?;
+    Ok(file)
+}
+
+/// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
+/// without ever creating one. A TPM-sealed key is readable only inside the service, so then it
+/// asks for the daemon instead.
 fn device_key(paths: &Paths) -> Result<()> {
     if let Some(reply) = try_request(paths, Command::DeviceKey)? {
         let Reply::DeviceKey(key) = reply else {

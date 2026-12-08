@@ -393,18 +393,26 @@ async fn each_action_calls_the_node_and_redirects() {
     );
     assert!(node.log().await.unwrap().head_spec().device("c").is_none());
 
-    // invite d
+    // invite d: the answer to the post shows the secret once; the page shows only what is open
     let answer = client
         .act("/invite", "/invite", &[("name", "d"), ("folder", "photos")])
         .await;
-    assert_eq!(
-        (answer.status, answer.header("location")),
-        (303, Some("/invite"))
-    );
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(answer.body.contains("syncroh://join?"), "{}", answer.body);
+    assert!(answer.body.contains("<svg"), "the QR code is inline SVG");
+    assert!(answer.body.contains("id=\"invite-words\""));
+    assert!(answer.body.contains("data-expires=\""));
     let page = client.get("/invite").await;
-    assert!(page.body.contains("syncroh://join?"), "{}", page.body);
-    assert!(page.body.contains("<svg"), "the QR code is inline SVG");
-    assert!(page.body.contains("data-expires=\""));
+    assert!(!page.body.contains("syncroh://join?"), "{}", page.body);
+    assert!(!page.body.contains("<svg"), "{}", page.body);
+    assert!(!page.body.contains("id=\"invite-words\""), "{}", page.body);
+    assert!(page.body.contains("Invite d"), "{}", page.body);
+    assert!(page.body.contains("data-expires=\""), "{}", page.body);
+    assert!(
+        page.body.contains("href=\"/invite?new=1\""),
+        "{}",
+        page.body
+    );
     drop(node);
     node_b.stop().await.unwrap();
     served.stop().await;

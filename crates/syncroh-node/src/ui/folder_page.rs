@@ -58,8 +58,8 @@ pub(super) async fn folder(
         Err(error) => return error_page(error),
     };
     let token = app.ui.form_token(session);
-    let mut cx = Cx::new(&snapshot, &token);
-    let main = folder_main(&mut cx, folder, &conflicts, trash, more_trash);
+    let mut context = Cx::new(&snapshot, &token);
+    let main = folder_main(&mut context, folder, &conflicts, trash, more_trash);
     let page = Page {
         nav: "folders",
         title: folder.id.clone(),
@@ -72,13 +72,13 @@ pub(super) async fn folder(
 }
 
 fn folder_main(
-    cx: &mut Cx<'_>,
+    context: &mut Cx<'_>,
     folder: &FolderRow,
     conflicts: &[ConflictRow],
     mut trash: Vec<TrashRow>,
     more_trash: bool,
 ) -> String {
-    let controls = super::controls::folder_controls(cx, folder);
+    let controls = super::controls::folder_controls(context, folder);
     let find = |key: char| controls.iter().find(|control| control.key == Some(key));
     let mut out = format!(
         "<header class=\"top\"><h1><a href=\"/folders\">Folders</a> <span class=\"dim\">/</span> \
@@ -219,11 +219,11 @@ fn folder_main(
         }
     );
     if !newest.is_empty() {
-        out.push_str(&rows::trash_table(cx, &folder.id, &newest));
+        out.push_str(&rows::trash_table(context, &folder.id, &newest));
     }
-    out.push_str(&rows::members_block(cx, folder));
+    out.push_str(&rows::members_block(context, folder));
     out.push_str("</div>");
-    out.push_str(&cx.templates.html());
+    out.push_str(&context.templates.html());
     out
 }
 

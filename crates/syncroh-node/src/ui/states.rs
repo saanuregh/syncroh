@@ -7,7 +7,7 @@
 //! are pills: ✓ synced, ↻ syncing, ↓ fetching, ● connected, ○ offline, ! held or needs you,
 //! ‖ paused, ■ stopped, ✕ failed, … waiting.
 
-use super::html::{St, count, span};
+use super::html::{StateLabel, count, span};
 use crate::api::folder_rows::{HELD_INCOMING, HELD_LOCAL, MARKER_MISSING, RUNNING};
 use crate::api::{DeviceRow, FolderRow};
 
@@ -39,66 +39,71 @@ pub(super) fn reason(folder: &FolderRow) -> &str {
         .map_or(folder.state.as_str(), |(_, reason)| reason)
 }
 
-pub(super) fn folder(folder: &FolderRow) -> St {
+pub(super) fn folder(folder: &FolderRow) -> StateLabel {
     let n = folder.held_deletes.count;
     match folder.state.as_str() {
-        HELD_LOCAL => St::new("warn", "!", format!("held · {n} deletes")).tip(format!(
+        HELD_LOCAL => StateLabel::new("warn", "!", format!("held · {n} deletes")).tip(format!(
             "The delete guard holds {} on this device. Send them or bring the files back.",
             count(n, "delete")
         )),
-        HELD_INCOMING => St::new("warn", "!", format!("held · {n} incoming")).tip(format!(
+        HELD_INCOMING => StateLabel::new("warn", "!", format!("held · {n} incoming")).tip(format!(
             "The delete guard holds {} from other devices. Apply them or keep the files.",
             count(n, "delete")
         )),
-        MARKER_MISSING => St::new("warn", "‖", "paused · no marker")
+        MARKER_MISSING => StateLabel::new("warn", "‖", "paused · no marker")
             .tip("The .syncroh marker is missing. Is the disk mounted?"),
         RUNNING => running(folder),
-        state if state.starts_with("paused:") => St::new("warn", "‖", "paused").tip(reason(folder)),
+        state if state.starts_with("paused:") => {
+            StateLabel::new("warn", "‖", "paused").tip(reason(folder))
+        }
         state if state.starts_with("stopped: .syncroh/identity") => {
-            St::new("bad", "■", "stopped · wrong folder").tip(reason(folder))
+            StateLabel::new("bad", "■", "stopped · wrong folder").tip(reason(folder))
         }
         state if state.starts_with("stopped:") => {
-            St::new("bad", "■", "stopped").tip(reason(folder))
+            StateLabel::new("bad", "■", "stopped").tip(reason(folder))
         }
-        _ => St::new("bad", "✕", "failed").tip(reason(folder)),
+        _ => StateLabel::new("bad", "✕", "failed").tip(reason(folder)),
     }
 }
 
-fn running(folder: &FolderRow) -> St {
+fn running(folder: &FolderRow) -> StateLabel {
     let out_of_sync = folder.out_of_sync.count;
     if out_of_sync > 0 {
-        return St::new("warn", "!", format!("{out_of_sync} out of sync")).tip(format!(
+        return StateLabel::new("warn", "!", format!("{out_of_sync} out of sync")).tip(format!(
             "Send-only: {} differ from the cluster. Override pushes this device's version.",
             count(out_of_sync, "path")
         ));
     }
     if folder.pending_fetches > 0 {
-        return St::new("busy", "↓", format!("fetching {}", folder.pending_fetches)).tip(format!(
-            "{} still to fetch from other devices.",
-            count(folder.pending_fetches, "file")
-        ));
+        return StateLabel::new("busy", "↓", format!("fetching {}", folder.pending_fetches)).tip(
+            format!(
+                "{} still to fetch from other devices.",
+                count(folder.pending_fetches, "file")
+            ),
+        );
     }
     if folder.busy {
-        return St::new("busy", "↻", "syncing").tip("Scanning, applying or pulling changes.");
+        return StateLabel::new("busy", "↻", "syncing")
+            .tip("Scanning, applying or pulling changes.");
     }
-    St::new("ok", "✓", "synced").tip("Nothing to send or fetch.")
+    StateLabel::new("ok", "✓", "synced").tip("Nothing to send or fetch.")
 }
 
-pub(super) fn device(device: &DeviceRow, now_s: u64) -> St {
+pub(super) fn device(device: &DeviceRow, now_s: u64) -> StateLabel {
     if device.this_device {
-        return St::new("ok", "●", "this device").tip("The device this page runs on.");
+        return StateLabel::new("ok", "●", "this device").tip("The device this page runs on.");
     }
     if device.connected {
-        return St::new("ok", "●", "connected").tip("Connected right now.");
+        return StateLabel::new("ok", "●", "connected").tip("Connected right now.");
     }
     match device.heard_s {
         Some(at) => {
             let ago = span(now_s.saturating_sub(at));
-            St::new("off", "○", format!("offline · {ago}")).tip(format!(
+            StateLabel::new("off", "○", format!("offline · {ago}")).tip(format!(
                 "Last heard {ago} ago: its newest folder acknowledgement this device holds."
             ))
         }
-        None => St::new("off", "○", "never seen")
+        None => StateLabel::new("off", "○", "never seen")
             .tip("In the spec, but no folder acknowledgement from it has reached this device yet."),
     }
 }
@@ -113,7 +118,7 @@ pub(super) struct Overall<'a> {
     pub others: usize,
 }
 
-pub(super) fn overall(state: &Overall<'_>) -> St {
+pub(super) fn overall(state: &Overall<'_>) -> StateLabel {
     let broken: Vec<&str> = state
         .folders
         .iter()
@@ -126,7 +131,7 @@ pub(super) fn overall(state: &Overall<'_>) -> St {
             .iter()
             .any(|folder| folder.state.starts_with("failed:"));
         let word = if failed { "failed" } else { "stopped" };
-        return St::new(
+        return StateLabel::new(
             "bad",
             "✕",
             format!("{} {word}", count(broken.len(), "folder")),
@@ -134,11 +139,11 @@ pub(super) fn overall(state: &Overall<'_>) -> St {
         .tip(format!("Not syncing until fixed: {}.", broken.join(", ")));
     }
     if state.needs > 0 {
-        return St::new("warn", "!", format!("{} need you", state.needs))
+        return StateLabel::new("warn", "!", format!("{} need you", state.needs))
             .tip("Held deletes, conflicts or proposals wait for a decision. See Needs you.");
     }
     if !state.enrolled {
-        return St::new("wait", "…", "waiting to be added").tip(
+        return StateLabel::new("wait", "…", "waiting to be added").tip(
             "This device pinned its cluster and waits for a member to bring it the cluster's log.",
         );
     }
@@ -148,7 +153,7 @@ pub(super) fn overall(state: &Overall<'_>) -> St {
         .map(|folder| folder.pending_fetches)
         .sum();
     if fetching > 0 {
-        return St::new(
+        return StateLabel::new(
             "busy",
             "↓",
             format!("syncing · {}", count(fetching, "file")),
@@ -156,11 +161,11 @@ pub(super) fn overall(state: &Overall<'_>) -> St {
         .tip("Work in progress, nothing to decide.");
     }
     if state.folders.iter().any(|folder| folder.busy) {
-        return St::new("busy", "↻", "syncing").tip("Work in progress, nothing to decide.");
+        return StateLabel::new("busy", "↻", "syncing").tip("Work in progress, nothing to decide.");
     }
     if state.others > 0 && state.connected == 0 {
-        return St::new("off", "○", "no device online")
+        return StateLabel::new("off", "○", "no device online")
             .tip("Up to date as far as this device knows.");
     }
-    St::new("ok", "✓", "all synced").tip("Every folder is synced and nothing waits.")
+    StateLabel::new("ok", "✓", "all synced").tip("Every folder is synced and nothing waits.")
 }
