@@ -23,6 +23,13 @@ impl Planner {
         self.guard.gathered_due_at()
     }
 
+    /// Whether the driver should send [`super::Event::Tick`] at `now`: the gathered local
+    /// deletes are due, or the wall clock went back before the last of them. Other ticks
+    /// change nothing.
+    pub fn tick_due(&self, now: Duration) -> bool {
+        self.phase != Phase::Stopped && self.guard.tick_due(now)
+    }
+
     /// Deletes a scan found that this device may send: gathered to be judged together, or
     /// held at once while the guard is paused.
     pub(super) fn gather_local_deletes(

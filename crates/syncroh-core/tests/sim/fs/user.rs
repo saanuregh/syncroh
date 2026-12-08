@@ -4,7 +4,7 @@
 
 //! What a device's user does to the fake folder directly: write, rename, delete and chmod.
 
-use super::{FakeFs, Node, parent};
+use super::{FakeFs, Node, UserMove, parent};
 use crate::planner_support::*;
 
 impl FakeFs {
@@ -39,7 +39,14 @@ impl FakeFs {
     /// A user moves the file at `from` to the free name `to`, as a scanner sees it: `from` is
     /// gone and `to` is new, with the same content, and nothing is destroyed. Returns the NFC
     /// paths gone and written, or `None` (changing nothing) when the move cannot happen.
-    pub fn user_rename(&mut self, from: &str, to: &str, now_ns: i64) -> Option<(NfcPath, NfcPath)> {
+    /// `published_before` is the length of `Sim::published` at the move.
+    pub fn user_rename(
+        &mut self,
+        from: &str,
+        to: &str,
+        now_ns: i64,
+        published_before: usize,
+    ) -> Option<(NfcPath, NfcPath)> {
         let Some(Node::File { .. }) = self.file(from) else {
             return None;
         };
@@ -59,8 +66,12 @@ impl FakeFs {
         self.insert(to, node, now_ns);
         let written = self.actual_path(to)?;
         if let Some(content) = moved {
-            self.user_moved
-                .push((gone.clone(), written.clone(), content));
+            self.user_moved.push(UserMove {
+                from: gone.clone(),
+                to: written.clone(),
+                content,
+                published_before,
+            });
         }
         Some((gone, written))
     }

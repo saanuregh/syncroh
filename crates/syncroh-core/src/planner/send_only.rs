@@ -127,7 +127,6 @@ impl Planner {
         if self.phase != Phase::Running
             || !self.settled(path)
             || self.held.contains_key(path)
-            || self.guard.is_gathered(path)
             || self.unsent.contains_key(path)
         {
             return false;
@@ -280,7 +279,6 @@ impl Planner {
             .filter(|(path, records)| {
                 self.settled(path)
                     && !self.held.contains_key(*path)
-                    && !self.guard.is_gathered(path)
                     && !self.ignored_at(path, records)
             })
             .map(|(path, _)| path.clone())

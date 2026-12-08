@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use super::open::Opened;
-use super::run::{Engine, Internal, RescanKind};
+use super::run::{Engine, Internal, RescanKind, now};
 use super::scans::KnownMap;
 use super::{Detail, FolderState, FolderStatus};
 use crate::config::FolderConfig;
@@ -312,13 +312,19 @@ impl FolderRuntime {
 }
 
 impl Engine {
-    /// Queues [`Event::Tick`] for every folder whose planner waits to be woken, so local
-    /// deletes it gathered are judged once due; called from the event loop's one-second tick.
-    /// Every second rather than at [`Planner::wake_at`] only, because the planner also judges
-    /// at once after the wall clock was set back.
+    /// Queues [`Event::Tick`] for every folder whose planner wants one now
+    /// ([`Planner::tick_due`]), so local deletes it gathered are judged once due; called from
+    /// the event loop's one-second tick. Checked every second rather than timed to
+    /// [`Planner::wake_at`], because a wall clock set back restarts the gathering. Only due
+    /// ticks are sent: each marks the folder to be saved.
     pub(super) fn wake_planners(&mut self) {
+        let now = now();
         for (id, runtime) in &self.folders {
-            if runtime.deletes_gathered() {
+            let due = runtime
+                .planner
+                .as_ref()
+                .is_some_and(|planner| planner.tick_due(now));
+            if due {
                 self.pending.push_back((id.clone(), Event::Tick));
             }
         }

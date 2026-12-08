@@ -24,8 +24,9 @@ pub struct Heard {
     pub progress: BTreeMap<(Fingerprint, u64), u64>,
 }
 
-/// A tombstone some node published, and the nodes whose index held it or a newer record. A
-/// node that loses its index leaves `committed`; after settling, nodes are only removed.
+/// A tombstone some node published, and the nodes whose index holds it or a newer record. A
+/// node that loses its index leaves `committed` and joins again once its index covers the
+/// tombstone again, also after settling, so an empty `committed` means every holder lost it.
 #[derive(Clone, Debug)]
 pub struct Tombstone {
     pub record: FileRecord,
@@ -223,14 +224,14 @@ impl Sim {
             .filter(|index| !self.history.absent_now.contains(index))
             .collect();
         for tombstone in &mut self.history.tombstones {
-            if tombstone.settled {
-                continue;
-            }
             let covered = planner
                 .entry(&tombstone.record.path)
                 .is_some_and(|entry| tombstone.record.version.seen_by(&entry.record.version));
             if covered {
                 tombstone.committed.insert(node);
+            }
+            if tombstone.settled {
+                continue;
             }
             tombstone.settled = counted
                 .iter()

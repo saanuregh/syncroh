@@ -323,7 +323,7 @@ fn disk_matches_index(
 /// at the record's path or its copy's.
 pub fn no_content_lost(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
-    for record in &sim.published {
+    for (published_at, record) in sim.published.iter().enumerate() {
         if record.deleted || record.kind != Kind::File {
             continue;
         }
@@ -369,16 +369,17 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
         };
         let superseded = superseded_at(&record.path) || superseded_at(&copy_name);
         // A version its user renamed moved with its bytes: what replaced them at the new name
-        // replaced it too.
+        // replaced it too. Only a version published before the move can have moved.
         let replaced_after_move = sim.nodes.iter().any(|node| {
-            node.fs.user_moved.iter().any(|(from, to, moved)| {
+            node.fs.user_moved.iter().any(|moved| {
                 let at_new_name = FileRecord {
-                    path: to.clone(),
+                    path: moved.to.clone(),
                     ..record.clone()
                 };
-                *moved == content
-                    && node.fs.same_name(from.as_str(), record.path.as_str())
-                    && (superseded_at(to) || overridden(sim, &at_new_name))
+                moved.content == content
+                    && published_at < moved.published_before
+                    && node.fs.same_name(moved.from.as_str(), record.path.as_str())
+                    && (superseded_at(&moved.to) || overridden(sim, &at_new_name))
             })
         });
         if !in_a_folder && !superseded && !replaced_after_move && !overridden(sim, record) {

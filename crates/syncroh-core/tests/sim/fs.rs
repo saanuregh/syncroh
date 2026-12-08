@@ -57,14 +57,25 @@ pub struct FakeFs {
     pub tmp: BTreeSet<[u8; 32]>,
     /// Content a user overwrote or deleted directly, once per copy destroyed.
     pub user_lost: Vec<[u8; 32]>,
-    /// Files a user renamed: from, to, and the content that moved.
-    pub user_moved: Vec<(NfcPath, NfcPath, [u8; 32])>,
+    /// Files a user renamed.
+    pub user_moved: Vec<UserMove>,
     /// Every content this folder ever held.
     pub ever_held: BTreeSet<[u8; 32]>,
     /// Steps the planner should never have issued, such as a replace before its blocks.
     pub anomalies: Vec<String>,
     /// Lookup keys of directories a scan cannot list, as after a permission change.
     unreadable: BTreeSet<String>,
+}
+
+/// A file a user renamed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserMove {
+    pub from: NfcPath,
+    pub to: NfcPath,
+    pub content: [u8; 32],
+    /// How many records were published (`Sim::published`) when it moved: only those can be
+    /// the version that moved.
+    pub published_before: usize,
 }
 
 const TWO_SECONDS: i64 = 2 * SECOND;
@@ -223,6 +234,13 @@ impl FakeFs {
         };
         self.entries.insert(key, (spelling, node));
         self.touch_parent(path, now_ns);
+    }
+
+    /// A faulty step trashes `path` with no record behind it, for tests of the checks.
+    pub fn fault_trash(&mut self, path: &str, now_ns: i64) {
+        if let Some(entry) = self.remove(path, now_ns) {
+            self.trash.push(entry);
+        }
     }
 
     fn remove(&mut self, path: &str, now_ns: i64) -> Option<(String, Node)> {

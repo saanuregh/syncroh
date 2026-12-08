@@ -166,6 +166,7 @@ impl DeleteGuard {
         if paths.is_empty() {
             return;
         }
+        self.restart_if_clock_went_back(now);
         let gathered = self.gathered.get_or_insert_with(|| Gathered {
             paths: BTreeSet::new(),
             first_at: now,
@@ -174,6 +175,19 @@ impl DeleteGuard {
         });
         gathered.paths.extend(paths);
         gathered.last_at = now;
+    }
+
+    /// The wall clock went back before the last gathered delete: the gathering starts again
+    /// at `now`, so the quiet period and the longest wait both count from there. Judging at
+    /// once would send a first part of one `rm -r` alone. A clock that jumps forward cannot be
+    /// told apart from time passing, so it may still end a gathering early.
+    fn restart_if_clock_went_back(&mut self, now: Duration) {
+        if let Some(gathered) = &mut self.gathered
+            && now < gathered.last_at
+        {
+            gathered.first_at = now;
+            gathered.last_at = now;
+        }
     }
 
     pub fn is_gathered(&self, path: &NfcPath) -> bool {
@@ -207,14 +221,21 @@ impl DeleteGuard {
         Some((gathered.last_at + GATHER_QUIET).min(gathered.first_at + GATHER_LONGEST))
     }
 
+    /// Whether the driver should wake the planner at `now`: the gathered deletes are due, or
+    /// the wall clock went back before the last of them, which restarts the gathering.
+    pub fn tick_due(&self, now: Duration) -> bool {
+        self.gathered.as_ref().is_some_and(|gathered| {
+            now < gathered.last_at || self.gathered_due_at().is_some_and(|due| now >= due)
+        })
+    }
+
     /// Takes the gathered deletes once they are due at `now`, with the folder's live file count
-    /// before the first of them, for [`DeleteGuard::check`]. The wall clock may jump: a
-    /// gathering dated in the future is due as well, so a clock set back never keeps deletes
-    /// unsent.
+    /// before the first of them, for [`DeleteGuard::check`]. After the wall clock went back the
+    /// gathering restarts at `now` instead, so a clock set back never keeps deletes unsent for
+    /// longer than [`GATHER_LONGEST`] from then.
     pub fn take_due(&mut self, now: Duration) -> Option<(Vec<NfcPath>, u64)> {
-        let gathered = self.gathered.as_ref()?;
-        let due = self.gathered_due_at().is_some_and(|due| now >= due) || now < gathered.last_at;
-        if !due {
+        self.restart_if_clock_went_back(now);
+        if !self.gathered_due_at().is_some_and(|due| now >= due) {
             return None;
         }
         let gathered = self.gathered.take()?;

@@ -119,9 +119,10 @@ fn gathered_deletes_are_due_after_the_quiet_period_or_the_longest_wait() {
     assert_eq!(guard.gathered_due_at(), Some(at(10) + GATHER_LONGEST));
 }
 
-/// The last gathered delete released ends the gathering; a clock set back makes it due.
+/// The last gathered delete released ends the gathering; a clock set back restarts it at the
+/// new time, so it is due a quiet period later.
 #[test]
-fn gathering_ends_when_released_and_is_due_when_the_clock_jumps_back() {
+fn gathering_ends_when_released_and_restarts_when_the_clock_jumps_back() {
     let mut guard = DeleteGuard::new(GuardSettings::default());
     guard.gather(at(100), paths(&["a"]), 10);
     guard.release_gathered(&paths(&["a"])[0]);
@@ -130,5 +131,21 @@ fn gathering_ends_when_released_and_is_due_when_the_clock_jumps_back() {
 
     guard.gather(at(100), paths(&["b"]), 10);
     assert!(guard.is_gathered(&paths(&["b"])[0]));
-    assert_eq!(guard.take_due(at(50)), Some((paths(&["b"]), 10)));
+    assert!(guard.tick_due(at(50)));
+    assert_eq!(guard.take_due(at(50)), None);
+    assert_eq!(guard.gathered_due_at(), Some(at(50) + GATHER_QUIET));
+    assert!(!guard.tick_due(at(51)));
+    assert_eq!(guard.take_due(at(52)), Some((paths(&["b"]), 10)));
+}
+
+/// After a clock set back, the longest wait counts from the restart, not from the first
+/// gather before it.
+#[test]
+fn longest_wait_counts_from_a_clock_restart() {
+    let mut guard = DeleteGuard::new(GuardSettings::default());
+    guard.gather(at(100), paths(&["a"]), 10);
+    for second in 0..10 {
+        guard.gather(at(50 + second), paths(&[&format!("f{second}")]), 10);
+    }
+    assert_eq!(guard.gathered_due_at(), Some(at(50) + GATHER_LONGEST));
 }

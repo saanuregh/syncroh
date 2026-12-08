@@ -317,3 +317,49 @@ fn concurrent_remote_delete_keeps_the_held_delete() {
     assert!(entry.record.deleted);
     assert!(peer_delete.version.seen_by(&entry.record.version));
 }
+
+/// Review finding: the wall clock set back 300 ms while the first part of a split `rm -r` is
+/// gathered. The next tick restarts the gathering at the new time instead of judging the first
+/// part alone, so the second part still joins it and the guard pauses holding all 150.
+#[test]
+fn clock_set_back_restarts_the_gathering() {
+    let world = World::new();
+    let all = names(200);
+    let mut planner = synced(&world, &all);
+
+    let first = planner.handle(millis(60, 500), gone(&all[..50]));
+    assert_eq!(sent_deletes(&first), 0, "{first:?}");
+    let tick = planner.handle(millis(60, 200), Event::Tick);
+    assert_eq!(sent_deletes(&tick), 0, "{tick:?}");
+    assert!(!tick.contains(&LOCAL_PAUSE), "{tick:?}");
+    assert_eq!(planner.wake_at(), Some(millis(62, 200)));
+    let second = planner.handle(at(61), gone(&all[50..150]));
+    assert_eq!(sent_deletes(&second), 0, "{second:?}");
+
+    let quiet = planner.handle(at(63), Event::Tick);
+    assert!(quiet.contains(&LOCAL_PAUSE), "{quiet:?}");
+    assert_eq!(sent_deletes(&quiet), 0, "{quiet:?}");
+    assert_eq!(planner.held_deletes().count(), 150);
+}
+
+/// Review finding: the node ticked every folder with gathered deletes each second and saved
+/// its whole state after every tick, though most ticks changed nothing. A tick is due only when
+/// the gathered deletes are, or once the wall clock went back before the last of them.
+#[test]
+fn tick_is_due_only_when_the_gathered_deletes_are_or_the_clock_went_back() {
+    let world = World::new();
+    let all = names(200);
+    let mut planner = synced(&world, &all);
+    assert!(!planner.tick_due(at(60)));
+
+    planner.handle(at(60), gone(&all[..5]));
+    assert!(!planner.tick_due(millis(60, 1)));
+    assert!(!planner.tick_due(millis(61, 999)));
+    assert!(planner.tick_due(at(62)));
+    assert!(planner.tick_due(millis(59, 900)));
+
+    let back = planner.handle(millis(59, 900), Event::Tick);
+    assert_eq!(sent_deletes(&back), 0, "{back:?}");
+    assert!(!planner.tick_due(at(60)));
+    assert!(planner.tick_due(millis(61, 900)));
+}

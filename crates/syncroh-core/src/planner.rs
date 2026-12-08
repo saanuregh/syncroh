@@ -526,7 +526,7 @@ impl Planner {
     /// The live version believed to be on disk: a refused local change, else the index
     /// record of a present path. A delete the guard holds or gathers is already gone from disk.
     fn on_disk_record(&self, path: &NfcPath) -> Option<&FileRecord> {
-        if matches!(self.held.get(path), Some(Held::LocalDelete)) || self.guard.is_gathered(path) {
+        if self.local_delete_pending(path) {
             return None;
         }
         let record = match self.unsent.get(path) {

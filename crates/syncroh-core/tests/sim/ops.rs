@@ -312,9 +312,10 @@ pub fn apply(sim: &mut Sim, op: &Op) {
             watch(sim, node, gone);
         }
         Op::Rename { node, from, to } => {
+            let published = sim.published.len();
             let moved = sim.nodes[node]
                 .fs
-                .user_rename(NAMES[from], NAMES[to], now_ns);
+                .user_rename(NAMES[from], NAMES[to], now_ns, published);
             if let Some((gone, written)) = moved {
                 watch(sim, node, Some(gone));
                 watch(sim, node, Some(written));
