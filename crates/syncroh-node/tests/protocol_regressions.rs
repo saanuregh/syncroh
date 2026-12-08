@@ -315,6 +315,12 @@ async fn cancelled_fetch_drops_its_progress_and_part_file() {
     }
     std::fs::write(&on_disk, &bytes).unwrap();
     let fetched = session.request_blocks("photos", &request).await.unwrap();
-    assert_eq!(fetched, Fetched { resumed_from: 0 });
+    assert_eq!(
+        fetched,
+        Fetched {
+            resumed_from: 0,
+            reused: 0
+        }
+    );
     assert!(node_b.folder.has_content(&request.content).unwrap());
 }

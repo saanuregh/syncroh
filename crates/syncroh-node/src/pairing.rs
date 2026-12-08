@@ -4,7 +4,7 @@
 
 //! Pairing (M3 decisions 10-14): an admin invites a device by name, and the new device joins
 //! with the invite link or its 12 words, then enrolls through the usual path (`transport::
-//! enroll`). The `syncroh/2` hello is not involved.
+//! enroll`). The device protocol's hello (`protocol::hello`) is not involved.
 //!
 //! 1. The inviter ([`crate::Node::create_invite`], `inviter.rs`) makes an [`InviteSecret`] and
 //!    starts a temporary endpoint whose key derives from it (`invite-address`), with the

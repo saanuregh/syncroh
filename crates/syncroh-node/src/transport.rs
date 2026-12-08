@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! iroh transport: the post-quantum TLS provider, the per-connection key-exchange check, and
-//! [`Transport`], which opens and accepts authenticated `syncroh/2` sessions between enrolled
-//! devices.
+//! [`Transport`], which opens and accepts authenticated `syncroh/3` or `syncroh/2` sessions
+//! between enrolled devices.
 //!
 //! [`Transport`] does no planning: it verifies what peers send (membership, hello, log entries,
 //! batch signatures, block hashes), stores verified log entries and batches, and hands them to
@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{
-    ConnectError, ConnectingError, Connection, ConnectionError, Endpoint,
+    ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, Endpoint,
     ExportKeyingMaterialError, QuicTransportConfig, VarInt,
 };
 use iroh::{EndpointAddr, EndpointId, KeyParsingError};
@@ -53,7 +53,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, error::Elapsed};
 
 use crate::proposals::ProposalError;
-use crate::protocol::{ALPN, FrameError, HelloError, Role};
+use crate::protocol::{FrameError, HelloError, Role, Version};
 use crate::storage::FolderHandle;
 use crate::store::{BatchOutcome, Store, StoreError};
 
@@ -232,6 +232,8 @@ pub enum SessionError {
     Accept(#[source] ConnectingError),
     #[error("connection")]
     Connection(#[from] ConnectionError),
+    #[error("the connection negotiated an ALPN this device does not speak")]
+    UnknownAlpn,
     #[error("deriving the hello exporter: {0:?}")]
     Exporter(ExportKeyingMaterialError),
     #[error("peer hello")]
@@ -315,7 +317,8 @@ pub struct ClusterIdentity {
     pub id: Fingerprint,
 }
 
-/// An iroh endpoint that speaks `syncroh/2` with the devices of one cluster. Cloning shares it.
+/// An iroh endpoint that speaks `syncroh/3`, or `syncroh/2` with devices that speak only that,
+/// with the devices of one cluster. Cloning shares it.
 #[derive(Clone)]
 pub struct Transport {
     shared: Arc<Shared>,
@@ -323,9 +326,9 @@ pub struct Transport {
 
 impl Transport {
     /// Wraps `endpoint`, which must use [`crypto_provider`], [`quic_transport_config`] and
-    /// accept [`ALPN`] (see [`bind_endpoint`]). Loads and verifies the membership log from
-    /// `store`, which blocks. Events from every session arrive on the returned receiver; see
-    /// the module docs for the driver contract.
+    /// accept the ALPNs of [`Version::CURRENT`] (see [`bind_endpoint`]). Loads and verifies
+    /// the membership log from `store`, which blocks. Events from every session arrive on the
+    /// returned receiver; see the module docs for the driver contract.
     pub fn new(
         endpoint: Endpoint,
         identity: SigningKey,
@@ -454,6 +457,13 @@ impl Transport {
         self.shared.peer_protocols()
     }
 
+    /// Offers and accepts only `newest` and the version before it, from the next connection
+    /// on; for tests and embedders that stand in for a device from before a newer version.
+    /// Sets the endpoint's accepted ALPNs too.
+    pub fn set_newest_protocol(&self, newest: Version) {
+        self.shared.set_newest_protocol(newest);
+    }
+
     /// Makes `folder` servable and fetchable under `id`, replacing an earlier handle.
     pub fn add_folder(&self, id: &str, folder: FolderHandle) {
         self.shared.add_folder(id, folder);
@@ -515,14 +525,22 @@ impl Transport {
         self.dial(addr, None).await
     }
 
-    /// Connects to `addr` and runs the dialer's setup, all within one [`SETUP_TIMEOUT`].
+    /// Connects to `addr`, offering every version this device speaks, and runs the dialer's
+    /// setup, all within one [`SETUP_TIMEOUT`].
     async fn dial(
         &self,
         addr: EndpointAddr,
         expected: Option<Fingerprint>,
     ) -> Result<Session, SessionError> {
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let dial = self.shared.endpoint.connect(addr, ALPN);
+        let mut alpns = self.shared.newest_protocol().alpns().into_iter();
+        let newest = alpns.next().unwrap_or_default();
+        let options = ConnectOptions::new().with_additional_alpns(alpns.collect());
+        let endpoint = &self.shared.endpoint;
+        let dial = async {
+            let connecting = endpoint.connect_with_opts(addr, &newest, options).await?;
+            Ok::<_, ConnectError>(connecting.await?)
+        };
         let conn = tokio::time::timeout_at(deadline, dial)
             .await
             .map_err(SessionError::Timeout)?

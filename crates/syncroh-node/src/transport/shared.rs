@@ -25,7 +25,7 @@ use super::session::Link;
 use super::{
     ClusterIdentity, ContentLocator, Located, SessionError, SessionEvent, Transport, close_code,
 };
-use crate::protocol::{Message, Role};
+use crate::protocol::{Message, Role, Version};
 use crate::storage::FolderHandle;
 use crate::store::{Store, StoreError};
 use crate::sync_util::lock;
@@ -78,6 +78,9 @@ pub(crate) struct Shared {
     /// The protocol version each peer announced in its last verified hello, kept after it
     /// disconnects, for the version gate of cluster changes.
     peer_protocols: Mutex<BTreeMap<Fingerprint, u16>>,
+    /// The newest protocol version this device offers and accepts
+    /// ([`super::Transport::set_newest_protocol`]).
+    newest_protocol: Mutex<Version>,
     next_link: AtomicU64,
     /// Setups of enrollment sessions, which an unenrolled device runs before it knows who
     /// dialed; at most [`MAX_ENROLLMENT_SETUPS`] at once.
@@ -142,6 +145,7 @@ impl Shared {
             sessions: Mutex::default(),
             peer_heads: Mutex::default(),
             peer_protocols: Mutex::default(),
+            newest_protocol: Mutex::new(Version::CURRENT),
             next_link: AtomicU64::new(0),
             enrollments: tokio::sync::Semaphore::new(MAX_ENROLLMENT_SETUPS),
             events,
@@ -234,6 +238,15 @@ impl Shared {
 
     pub(crate) fn peer_protocols(&self) -> BTreeMap<Fingerprint, u16> {
         lock(&self.peer_protocols).clone()
+    }
+
+    pub(crate) fn newest_protocol(&self) -> Version {
+        *lock(&self.newest_protocol)
+    }
+
+    pub(crate) fn set_newest_protocol(&self, newest: Version) {
+        *lock(&self.newest_protocol) = newest;
+        self.endpoint.set_alpns(newest.alpns());
     }
 
     /// Stores the public key of a device whose hello verified, so an admin can later certify

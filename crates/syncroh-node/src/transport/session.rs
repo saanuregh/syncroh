@@ -7,12 +7,12 @@
 //! 1. Key exchange: refuse unless the handshake negotiated ML-KEM-1024.
 //! 2. Membership: the peer's EndpointId must belong to a device in the current spec (and, when
 //!    dialing, to the device asked for).
-//! 3. Hello: the dialer opens the control stream and sends its hello; the acceptor verifies it
-//!    and answers with its own, so it reveals nothing to an unproven peer. Each side checks
-//!    the hello key against the spec fingerprint and the transcript signature. An acceptor
-//!    whose check of a listed dialer's signature fails tries the enrolling dialer's variant
-//!    transcript (`protocol::hello`); the setup then goes on unchanged, and the dialer, which
-//!    has no log, asks for all of it (`enroll.rs`).
+//! 3. Hello, in the version the ALPN negotiated: the dialer opens the control stream and sends
+//!    its hello; the acceptor verifies it and answers with its own, so it reveals nothing to an
+//!    unproven peer. Each side checks the hello key against the spec fingerprint and the
+//!    transcript signature. An acceptor whose check of a listed dialer's signature fails tries
+//!    the enrolling dialer's variant transcript (`protocol::hello`); the setup then goes on
+//!    unchanged, and the dialer, which has no log, asks for all of it (`enroll.rs`).
 //! 4. Log: heads, then missing entries, verified and stored before anything else
 //!    (`log_sync.rs`); then the session is registered, which checks membership again against
 //!    the updated spec and replaces an older session with the same device.
@@ -40,7 +40,7 @@ use tokio::time::Instant;
 use super::log_sync;
 use super::{SessionError, SessionEvent, Shared, close_code};
 use crate::protocol::{
-    EXPORTER_LABEL, FrameError, Hello, HelloError, Message, Party, Role, Transcript, read_frame,
+    FrameError, Hello, HelloError, Message, Party, Role, Transcript, Version, read_frame,
     sign_hello, verify_enrolling_hello, verify_hello, write_frame,
 };
 use crate::transfer::{self, Fetched, TransferError};
@@ -68,6 +68,8 @@ pub(crate) struct Link {
     pub(crate) peer: Fingerprint,
     pub(crate) endpoint_id: EndpointId,
     pub(crate) role: Role,
+    /// The protocol version the connection negotiated.
+    pub(crate) version: Version,
     control: mpsc::Sender<Message>,
     relay: mpsc::Sender<Message>,
     pub(crate) bulk: mpsc::Sender<Outgoing>,
@@ -146,6 +148,11 @@ impl Session {
         self.link.peer
     }
 
+    /// The protocol version the connection negotiated.
+    pub fn protocol(&self) -> Version {
+        self.link.version
+    }
+
     /// Queues a batch (`Command::SendBatch`) without waiting. Refused when the peer may not
     /// read the batch's folder.
     pub fn send_batch(&self, batch: SignedBatch) -> Result<(), SessionError> {
@@ -187,14 +194,22 @@ impl Session {
     }
 
     /// Fetches content into the `.syncroh/tmp` of the folder registered as `folder_id`
-    /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified. On
-    /// success the content is verified and complete there.
+    /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified and, from a
+    /// `syncroh/3` peer, keeping what the file at the request's path already holds
+    /// (`transfer::delta`). On success the content is verified and complete there.
     pub async fn request_blocks(
         &self,
         folder_id: &str,
         request: &BlockRequest,
     ) -> Result<Fetched, TransferError> {
-        transfer::fetch(&self.shared, &self.link.conn, folder_id, request).await
+        transfer::fetch(
+            &self.shared,
+            &self.link.conn,
+            self.link.version,
+            folder_id,
+            request,
+        )
+        .await
     }
 
     pub fn close(&self) {
@@ -274,7 +289,8 @@ async fn setup(
         });
     }
 
-    let exporter = exporter(conn)?;
+    let version = negotiated(conn)?;
+    let exporter = exporter(conn, version)?;
     let me = Party {
         endpoint_id: *shared.endpoint.id().as_bytes(),
         device: shared.device,
@@ -293,7 +309,8 @@ async fn setup(
         acceptor,
         cluster_id: shared.cluster_id(),
     };
-    let hello = sign_hello(&shared.identity, &transcript, role).map_err(SessionError::Sign)?;
+    let hello =
+        sign_hello(&shared.identity, &transcript, role, version).map_err(SessionError::Sign)?;
 
     let (mut send, mut recv) = match role {
         Role::Dialer => conn.open_bi().await?,
@@ -303,12 +320,12 @@ async fn setup(
         write_frame(&mut send, &Message::Hello(hello.clone())).await?;
     }
     let theirs = read_hello(&mut recv).await?;
-    let peer_key = match verify_hello(&theirs, &transcript, role.other()) {
+    let peer_key = match verify_hello(&theirs, &transcript, role.other(), version) {
         Ok(key) => key,
         // The dialer may be a listed device that holds no log yet (`enroll.rs`). `peer` came
         // from the spec, so the spec lists its fingerprint with this EndpointId.
         Err(error @ HelloError::BadSignature(_)) if role == Role::Acceptor => {
-            verify_enrolling_hello(&theirs, &transcript).map_err(|_| error)?
+            verify_enrolling_hello(&theirs, &transcript, version).map_err(|_| error)?
         }
         Err(error) => return Err(error.into()),
     };
@@ -318,14 +335,19 @@ async fn setup(
     shared.note_peer_protocol(peer, theirs.protocol);
     shared.remember_key(peer_key).await;
 
-    let link = start_link(shared, conn, peer, role, send);
+    let link = start_link(shared, conn, peer, role, version, send);
     log_sync::exchange(shared, &link, &mut recv).await?;
     go_live(shared, link, recv).await
 }
 
-/// The TLS exporter secret every hello transcript binds.
-pub(super) fn exporter(conn: &Connection) -> Result<[u8; 32], SessionError> {
-    exporter_with(conn, EXPORTER_LABEL)
+/// The protocol version the connection's ALPN names.
+pub(super) fn negotiated(conn: &Connection) -> Result<Version, SessionError> {
+    Version::from_alpn(conn.alpn()).ok_or(SessionError::UnknownAlpn)
+}
+
+/// The TLS exporter secret every hello transcript binds; its label is the version's ALPN.
+pub(super) fn exporter(conn: &Connection, version: Version) -> Result<[u8; 32], SessionError> {
+    exporter_with(conn, version.alpn())
 }
 
 /// The connection's 32-byte TLS exporter secret for `label`, with an empty context.
@@ -360,6 +382,7 @@ pub(super) fn start_link(
     conn: &Connection,
     peer: Fingerprint,
     role: Role,
+    version: Version,
     send: SendStream,
 ) -> Arc<Link> {
     let (control, relay, bulk) = spawn_writer(conn.clone(), send);
@@ -369,6 +392,7 @@ pub(super) fn start_link(
         peer,
         endpoint_id: conn.remote_id(),
         role,
+        version,
         control,
         relay,
         bulk,

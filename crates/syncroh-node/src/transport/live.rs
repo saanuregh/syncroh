@@ -4,7 +4,8 @@
 
 //! Step 5 of a session (see `session.rs`): reading the control stream once the session is
 //! live (log heads and entries, batch requests and batches, proposals, acknowledgements),
-//! answering batch requests from the store, and serving block requests on their own streams.
+//! answering batch requests from the store, and serving block and outboard requests on their
+//! own streams.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -147,10 +148,14 @@ async fn handle(
         }
         Message::Proposal(proposal) => shared.receive_proposal(link.peer, *proposal).await,
         Message::Ack(ack) => shared.receive_ack(link.peer, *ack).await,
-        Message::Hello(_) | Message::GetBlocks { .. } => Err(SessionError::Unexpected(
-            "hello or block request on the control stream after setup",
-        )),
-        Message::Blocks { .. } | Message::BlocksEnd | Message::BlocksRefused(_) => {
+        Message::Hello(_) | Message::GetBlocks { .. } | Message::GetOutboard { .. } => Err(
+            SessionError::Unexpected("hello or block request on the control stream after setup"),
+        ),
+        Message::Blocks { .. }
+        | Message::BlocksEnd
+        | Message::BlocksRefused(_)
+        | Message::Outboard { .. }
+        | Message::OutboardRefused { .. } => {
             Err(SessionError::Unexpected("block data on the control stream"))
         }
     }
@@ -291,9 +296,9 @@ pub(super) async fn accept_block_streams(shared: Arc<Shared>, link: Arc<Link>) {
             close_with(&link.conn, &SessionError::ZeroRtt);
             return;
         }
-        let (shared, peer) = (shared.clone(), link.peer);
+        let (shared, peer, version) = (shared.clone(), link.peer, link.version);
         tokio::spawn(async move {
-            transfer::serve(shared, peer, send, recv).await;
+            transfer::serve(shared, peer, version, send, recv).await;
             drop(permit);
         });
     }

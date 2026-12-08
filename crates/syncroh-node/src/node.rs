@@ -19,6 +19,7 @@ mod acks;
 mod admin;
 mod commands;
 mod control;
+mod dispatch;
 mod error;
 mod events;
 mod fetches;
@@ -56,6 +57,7 @@ use tokio::task::JoinHandle;
 use crate::config::{self, Config, ConfigError, FolderConfig, NetworkSettings};
 use crate::keys::{KeyBackend, Keychain};
 use crate::pairing::{INVITE_LIFETIME, Pairing};
+use crate::protocol::Version;
 use crate::scan::WatchSettings;
 use crate::storage::{TrashEntry, TrashId};
 use crate::store::Store;
@@ -88,7 +90,7 @@ pub struct NodeOptions {
     /// The index store and, with the file backend, the device key. Created with mode 0700.
     pub state_dir: PathBuf,
     /// Binds the endpoint instead of `[network]`, for tests and embedders. It gets the
-    /// device's routing key and must use the syncroh provider, QUIC limits and ALPN (see
+    /// device's routing key and must use the syncroh provider, QUIC limits and ALPNs (see
     /// `transport::bind_endpoint`).
     pub bind: Option<EndpointBinder>,
     pub watch: WatchSettings,
@@ -97,6 +99,9 @@ pub struct NodeOptions {
     pub keychain: Arc<Keychain>,
     /// How long an invite stays open; [`INVITE_LIFETIME`] unless a test shortens it.
     pub invite_lifetime: std::time::Duration,
+    /// The newest protocol version the node speaks; [`Version::CURRENT`] unless a test stands
+    /// in for a device from before it ([`Transport::set_newest_protocol`]).
+    pub newest_protocol: Version,
 }
 
 impl NodeOptions {
@@ -108,6 +113,7 @@ impl NodeOptions {
             watch: WatchSettings::default(),
             keychain: Arc::new(Keychain::none()),
             invite_lifetime: INVITE_LIFETIME,
+            newest_protocol: Version::CURRENT,
         }
     }
 }
@@ -184,6 +190,7 @@ impl Node {
             watch,
             keychain,
             invite_lifetime,
+            newest_protocol,
         } = options;
         let (config, store, keys) = {
             let (config_path, state_dir, keychain) =
@@ -225,6 +232,9 @@ impl Node {
             })
             .await?
         };
+        if newest_protocol != Version::CURRENT {
+            transport.set_newest_protocol(newest_protocol);
+        }
         let (control, control_rx) = mpsc::unbounded_channel();
         let (events_sender, _) = broadcast::channel(EVENT_CAPACITY);
         let engine = Engine::new(run::EngineParts {

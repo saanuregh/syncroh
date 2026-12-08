@@ -120,7 +120,7 @@ mod tests {
         let all = BTreeMap::from([
             (fingerprint(2), 2),
             (fingerprint(3), 2),
-            (fingerprint(4), 3),
+            (fingerprint(4), PROTOCOL_VERSION + 1),
             (fingerprint(5), 2),
         ]);
         assert!(members_below(&members, &fingerprint(1), &all, 2).is_empty());

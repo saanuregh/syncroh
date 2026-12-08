@@ -55,7 +55,9 @@ use syncroh_core::crypto::{Fingerprint, PublicKey};
 use syncroh_core::log::{Entry, Log, LogError, LogHash};
 
 use super::log_sync::{Intake, read_heads};
-use super::session::{Session, accept_stream, exporter, go_live, read_hello, start_link};
+use super::session::{
+    Session, accept_stream, exporter, go_live, negotiated, read_hello, start_link,
+};
 use super::{ClusterIdentity, SessionError, Shared, blocking};
 use crate::protocol::{
     Message, Party, Role, Transcript, read_frame, sign_enrolling_hello, sign_hello, verify_hello,
@@ -69,7 +71,8 @@ pub(super) async fn accept(
     let cluster = pinned(shared)?;
     let peer_id = conn.remote_id();
     let own_id = *shared.endpoint.id().as_bytes();
-    let exporter = exporter(conn)?;
+    let version = negotiated(conn)?;
+    let exporter = exporter(conn, version)?;
 
     let (mut send, mut recv) = accept_stream(conn).await?;
     let theirs = read_hello(&mut recv).await?;
@@ -86,9 +89,9 @@ pub(super) async fn accept(
         },
         cluster_id: cluster.id,
     };
-    let dialer_key = verify_hello(&theirs, &transcript, Role::Dialer)?;
-    let hello =
-        sign_hello(&shared.identity, &transcript, Role::Acceptor).map_err(SessionError::Sign)?;
+    let dialer_key = verify_hello(&theirs, &transcript, Role::Dialer, version)?;
+    let hello = sign_hello(&shared.identity, &transcript, Role::Acceptor, version)
+        .map_err(SessionError::Sign)?;
     write_frame(&mut send, &Message::Hello(hello)).await?;
     let peer = Peer {
         party: dialer,
@@ -103,7 +106,8 @@ pub(super) async fn accept(
 /// docs.
 pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Session, SessionError> {
     let cluster = pinned(shared)?;
-    let exporter = exporter(conn)?;
+    let version = negotiated(conn)?;
+    let exporter = exporter(conn, version)?;
     let mut transcript = Transcript {
         exporter,
         dialer: Party {
@@ -118,11 +122,12 @@ pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Sess
         cluster_id: cluster.id,
     };
     let (mut send, mut recv) = conn.open_bi().await?;
-    let hello = sign_enrolling_hello(&shared.identity, &transcript).map_err(SessionError::Sign)?;
+    let hello =
+        sign_enrolling_hello(&shared.identity, &transcript, version).map_err(SessionError::Sign)?;
     write_frame(&mut send, &Message::Hello(hello)).await?;
     let theirs = read_hello(&mut recv).await?;
     transcript.acceptor.device = theirs.device_key.fingerprint();
-    let acceptor_key = verify_hello(&theirs, &transcript, Role::Acceptor)?;
+    let acceptor_key = verify_hello(&theirs, &transcript, Role::Acceptor, version)?;
     let peer = Peer {
         party: transcript.acceptor,
         key: acceptor_key,
@@ -204,7 +209,14 @@ async fn receive_log(
     shared.note_peer_protocol(peer.party.device, peer.protocol);
     shared.remember_key(peer.key).await;
     let own_role = peer.role.other();
-    let link = start_link(shared, conn, peer.party.device, own_role, send);
+    let link = start_link(
+        shared,
+        conn,
+        peer.party.device,
+        own_role,
+        negotiated(conn)?,
+        send,
+    );
     go_live(shared, link, recv).await
 }
 

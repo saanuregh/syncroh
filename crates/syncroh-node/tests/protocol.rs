@@ -2,11 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `syncroh/2` behaviour between in-process nodes: the plan's task 11 tests.
+//! Protocol behaviour between in-process nodes: the plan's task 11 tests, and version
+//! negotiation and the outboard messages of `syncroh/3` (M4 task 4).
 
 mod protocol_support;
 
 use protocol_support::*;
+use syncroh_node::protocol::FrameError;
 
 #[tokio::test]
 async fn connection_requires_enrolled_device() {
@@ -84,24 +86,24 @@ async fn hello_rejects_reflected_transcript() {
         },
         cluster_id: root,
     };
-    let hello = sign_hello(&b.key, &transcript, Role::Acceptor).unwrap();
-    verify_hello(&hello, &transcript, Role::Acceptor).unwrap();
+    let hello = sign_hello(&b.key, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
+    verify_hello(&hello, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
     // Taken as the dialer's (the role flipped) or with the endpoints swapped, it fails.
     assert!(matches!(
-        verify_hello(&hello, &transcript, Role::Dialer),
+        verify_hello(&hello, &transcript, Role::Dialer, Version::CURRENT),
         Err(HelloError::WrongDevice { .. })
     ));
     let mut b_as_dialer = transcript;
     std::mem::swap(&mut b_as_dialer.dialer, &mut b_as_dialer.acceptor);
     assert!(matches!(
-        verify_hello(&hello, &b_as_dialer, Role::Dialer),
+        verify_hello(&hello, &b_as_dialer, Role::Dialer, Version::CURRENT),
         Err(HelloError::BadSignature(_))
     ));
     let mut swapped_ids = transcript;
     swapped_ids.dialer.endpoint_id = b.endpoint_id();
     swapped_ids.acceptor.endpoint_id = a.endpoint_id();
     assert!(matches!(
-        verify_hello(&hello, &swapped_ids, Role::Acceptor),
+        verify_hello(&hello, &swapped_ids, Role::Acceptor, Version::CURRENT),
         Err(HelloError::BadSignature(_))
     ));
 
@@ -254,7 +256,8 @@ async fn transfer_resumes_after_disconnect() {
     assert_eq!(
         fetched,
         Fetched {
-            resumed_from: 2 * MIB as u64
+            resumed_from: 2 * MIB as u64,
+            reused: 0,
         }
     );
     assert!(node_b.folder.has_content(&request.content).unwrap());
@@ -297,7 +300,7 @@ async fn oversized_frame_rejected() {
     let authenticated = async {
         let conn = raw.connect(to_a.clone(), ALPN).await.unwrap();
         let mut exporter = [0u8; 32];
-        conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+        conn.export_keying_material(&mut exporter, ALPN, b"")
             .unwrap();
         let transcript = Transcript {
             exporter,
@@ -311,7 +314,7 @@ async fn oversized_frame_rejected() {
             },
             cluster_id: root,
         };
-        let hello = sign_hello(&b.key, &transcript, Role::Dialer).unwrap();
+        let hello = sign_hello(&b.key, &transcript, Role::Dialer, Version::CURRENT).unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         write_frame(&mut send, &Message::Hello(hello))
             .await
@@ -319,7 +322,7 @@ async fn oversized_frame_rejected() {
         let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
             panic!("expected a hello");
         };
-        verify_hello(&theirs, &transcript, Role::Acceptor).unwrap();
+        verify_hello(&theirs, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
         send.write_all(&too_large).await.unwrap();
         send.write_all(&[0; 64]).await.unwrap();
         closed_code(&conn).await
@@ -401,4 +404,95 @@ async fn cluster_id_separate_from_pin() {
         close_code_of(&dial.unwrap_err()),
         Some(close_code::HELLO_REJECTED)
     );
+}
+
+/// The outboard messages keep to their limits: the outboard of the largest file that may ask
+/// for one fits a frame, one more hash pair does not, and the request and refusal are small.
+#[test]
+fn outboard_frames_have_their_limits() {
+    let pairs = (MAX_OUTBOARD_FILE / (64 * 1024) - 1) as usize;
+    let largest = Message::Outboard {
+        size: MAX_OUTBOARD_FILE,
+        bytes: vec![0; pairs * 64],
+    };
+    assert!(encode_frame(&largest).is_ok());
+    let over = Message::Outboard {
+        size: MAX_OUTBOARD_FILE + 64 * 1024,
+        bytes: vec![0; (pairs + 1) * 64],
+    };
+    assert!(matches!(
+        encode_frame(&over),
+        Err(FrameError::TooLarge {
+            limit: MAX_FRAME,
+            ..
+        })
+    ));
+
+    let request = |folder: String| Message::GetOutboard {
+        folder,
+        content: [0; 32],
+    };
+    assert!(encode_frame(&request("photos".to_owned())).is_ok());
+    assert!(matches!(
+        encode_frame(&request("x".repeat(SMALL_FRAME))),
+        Err(FrameError::TooLarge {
+            limit: SMALL_FRAME,
+            ..
+        })
+    ));
+    let refused = Message::OutboardRefused {
+        reason: BlocksRefusal::Fetching,
+    };
+    assert!(encode_frame(&refused).unwrap().len() < 16);
+}
+
+/// Each connection runs the newest version both devices speak, whoever dials: `syncroh/3`
+/// between current devices, `syncroh/2` with a device that speaks only that, whose hellos then
+/// announce 2. Over `syncroh/2` a fetch never asks for an outboard, so it reuses nothing of an
+/// older file at the path; over `syncroh/3` it does.
+#[tokio::test]
+async fn sessions_run_the_newest_shared_version() {
+    let (a, b, c) = (
+        Device::new("a", 2),
+        Device::new("b", 3),
+        Device::new("c", 4),
+    );
+    let cluster = Cluster::new(&[&a, &b, &c], &[("photos", &[&a, &b, &c])]);
+    let (root, entries) = (cluster.root_fp(), cluster.entries());
+    let node_a = node(&a, root, &entries).await;
+    let node_b = node(&b, root, &entries).await;
+    let node_c = node(&c, root, &entries).await;
+    node_c.transport.set_newest_protocol(Version::V2);
+
+    let (dial, accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
+    let b_to_a = dial.unwrap();
+    assert_eq!(b_to_a.protocol(), Version::V3);
+    assert_eq!(accept.unwrap().protocol(), Version::V3);
+    assert_eq!(node_a.transport.peer_protocols().get(&b.fp()), Some(&3));
+
+    let (dial, accept) = tokio::join!(node_a.connect(&c, &node_c), node_c.accept_one());
+    assert_eq!(dial.unwrap().protocol(), Version::V2);
+    assert_eq!(accept.unwrap().protocol(), Version::V2);
+    let (dial, accept) = tokio::join!(node_c.connect(&a, &node_a), node_a.accept_one());
+    let c_to_a = dial.unwrap();
+    assert_eq!(c_to_a.protocol(), Version::V2);
+    assert_eq!(accept.unwrap().protocol(), Version::V2);
+    assert_eq!(node_a.transport.peer_protocols().get(&c.fp()), Some(&2));
+    assert_eq!(node_c.transport.peer_protocols().get(&a.fp()), Some(&2));
+
+    let old: Vec<u8> = (0..MIB as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    let mut new = old.clone();
+    new[100_000] ^= 0xff;
+    let request = node_a.share("video.mp4", &new);
+    for holder in [&node_b, &node_c] {
+        std::fs::write(holder.folder.root().join("video.mp4"), &old).unwrap();
+    }
+    let fetched = c_to_a.request_blocks("photos", &request).await.unwrap();
+    assert_eq!(fetched.reused, 0);
+    assert!(node_c.folder.has_content(&request.content).unwrap());
+    let fetched = b_to_a.request_blocks("photos", &request).await.unwrap();
+    assert_eq!(fetched.reused, (MIB - 64 * 1024) as u64);
+    assert!(node_b.folder.has_content(&request.content).unwrap());
 }

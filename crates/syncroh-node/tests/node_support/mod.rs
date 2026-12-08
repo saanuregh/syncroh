@@ -17,7 +17,7 @@ use iroh::endpoint::{Endpoint, presets::Empty};
 pub use syncroh_node::config::{ConfigError, FolderConfig};
 pub use syncroh_node::keys::{self, DeviceKeys, KeyBackend, KeyError};
 pub use syncroh_node::node::{FolderState, Node, NodeError, NodeOptions, ReloadOutcome};
-use syncroh_node::protocol::ALPN;
+use syncroh_node::protocol::Version;
 pub use syncroh_node::scan::WatchSettings;
 pub use syncroh_node::store::Store;
 pub use syncroh_node::syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
@@ -143,7 +143,7 @@ impl Device {
                     .crypto_provider(crypto_provider())
                     .transport_config(quic_transport_config())
                     .secret_key(secret)
-                    .alpns(vec![ALPN.to_vec()])
+                    .alpns(Version::CURRENT.alpns())
                     .relay_mode(RelayMode::Disabled)
                     .address_lookup(lookup)
                     .bind()

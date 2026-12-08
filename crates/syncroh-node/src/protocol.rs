@@ -2,18 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `syncroh/2` wire protocol: messages and their framing (decisions 12, 43).
+//! The syncroh wire protocol: messages and their framing (decisions 12, 43).
+//!
+//! Devices negotiate the version by ALPN: each offers and accepts the current version and the
+//! previous one ([`Version`]), and a connection runs the newest both speak. `syncroh/3` adds
+//! the outboard messages ([`Message::GetOutboard`] and its answers, M4 decision 4); a
+//! `syncroh/2` session never carries them, and is otherwise byte for byte what it was.
 //!
 //! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
 //! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
 //! requests, [`MEDIUM_FRAME`] for log and batch requests and acknowledgements, and
-//! [`MAX_FRAME`] only for log entries, batches, block data and proposals. The reader checks
-//! the limit from the length and the message's first byte (postcard's variant index) before it
-//! reads the rest.
+//! [`MAX_FRAME`] only for log entries, batches, block data, proposals and outboards. The reader
+//! checks the limit from the length and the message's first byte (postcard's variant index)
+//! before it reads the rest.
 //!
 //! A connection carries one control stream, opened by the dialer, for the hello, the membership
-//! log, index batches and acknowledgements, and one bidirectional stream per block request, opened by the
-//! requester. See `transport::session` for the state machine.
+//! log, index batches and acknowledgements, and one bidirectional stream per block or outboard
+//! request, opened by the requester. See `transport::session` for the state machine.
 
 mod hello;
 
@@ -32,21 +37,79 @@ pub use hello::{
     verify_hello,
 };
 
-/// The ALPN of this protocol version.
-pub const ALPN: &[u8] = b"syncroh/2";
+/// The ALPN of the current protocol version, [`Version::V3`].
+pub const ALPN: &[u8] = b"syncroh/3";
+/// The ALPN of the previous version, [`Version::V2`], still offered and accepted.
+pub const PREVIOUS_ALPN: &[u8] = b"syncroh/2";
 /// The ALPN of pairing (`crate::pairing`), which only an inviter's temporary endpoint accepts.
 pub const PAIR_ALPN: &[u8] = b"syncroh/pair/1";
-/// The version carried in [`Hello`]; each device remembers what its peers announced, so a
-/// cluster change that needs a newer version waits until every member runs one.
-pub const PROTOCOL_VERSION: u16 = 2;
-/// The largest frame body of any message: log entries, batches and block data.
+/// The version a hello carries on a connection that negotiated the current version; each
+/// device remembers what its peers announced, so a cluster change that needs a newer version
+/// waits until every member runs one.
+pub const PROTOCOL_VERSION: u16 = Version::CURRENT.number();
+/// The largest frame body of any message: log entries, batches, block data and outboards.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Log and batch requests and acknowledgements, which list hashes or per-author progress.
 pub const MEDIUM_FRAME: usize = 1024 * 1024;
 /// Every other message, including the hello (about 7.3 KB) and block requests.
 pub const SMALL_FRAME: usize = 32 * 1024;
-/// The exporter label of the hello transcript.
-pub const EXPORTER_LABEL: &[u8] = b"syncroh/2";
+/// The largest file whose outboard one [`Message::Outboard`] carries: 16 GiB. The outboard
+/// holds a 64-byte hash pair per 64 KiB chunk group but one, so this file's is 64 bytes under
+/// [`MAX_FRAME`], which leaves room for the message's own few bytes. Files are not limited
+/// otherwise; a larger one is always fetched whole.
+pub const MAX_OUTBOARD_FILE: u64 = (MAX_FRAME as u64 / HASH_PAIR_BYTES) * CHUNK_GROUP_BYTES;
+const HASH_PAIR_BYTES: u64 = 64;
+const CHUNK_GROUP_BYTES: u64 = 64 * 1024;
+
+/// A protocol version a connection can run, oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Version {
+    /// `syncroh/2`.
+    V2,
+    /// `syncroh/3`: `syncroh/2` and the outboard messages.
+    V3,
+}
+
+impl Version {
+    pub const CURRENT: Version = Version::V3;
+
+    /// The number hellos carry.
+    pub const fn number(self) -> u16 {
+        match self {
+            Version::V2 => 2,
+            Version::V3 => 3,
+        }
+    }
+
+    /// Its ALPN, which is also the exporter label of its hello transcript.
+    pub fn alpn(self) -> &'static [u8] {
+        match self {
+            Version::V2 => PREVIOUS_ALPN,
+            Version::V3 => ALPN,
+        }
+    }
+
+    pub fn from_alpn(alpn: &[u8]) -> Option<Version> {
+        [Version::V3, Version::V2]
+            .into_iter()
+            .find(|version| version.alpn() == alpn)
+    }
+
+    /// The ALPNs a device whose newest version is `self` offers and accepts, newest first:
+    /// `self` and the version before it (decision 43).
+    pub fn alpns(self) -> Vec<Vec<u8>> {
+        match self {
+            Version::V2 => vec![PREVIOUS_ALPN.to_vec()],
+            Version::V3 => vec![ALPN.to_vec(), PREVIOUS_ALPN.to_vec()],
+        }
+    }
+
+    /// Whether a session of this version carries [`Message::GetOutboard`].
+    pub fn has_outboards(self) -> bool {
+        self >= Version::V3
+    }
+}
+
 /// The exporter label of the pairing transcript.
 pub const PAIR_EXPORTER_LABEL: &[u8] = b"syncroh/pair/1";
 
@@ -111,6 +174,24 @@ pub enum Message {
     BaseBatch(Box<BaseChunk>),
     /// [`Message::PushedBatch`] for the first batch of a base.
     PushedBaseBatch(Box<BaseChunk>),
+    /// `syncroh/3` only. The only message on an outboard stream from the requester, which
+    /// holds an older version of the file and wants to know which of its 64 KiB groups it can
+    /// keep (M4 decision 4). Checked like [`Message::GetBlocks`].
+    GetOutboard {
+        folder: String,
+        content: [u8; 32],
+    },
+    /// The answer to a [`Message::GetOutboard`]: the content's size and its post-order hash
+    /// pairs for 64 KiB groups (`scan::hash`'s outboard file without the size prefix). The
+    /// requester checks every pair against the root it asked for.
+    Outboard {
+        size: u64,
+        bytes: Vec<u8>,
+    },
+    /// The refusal of a [`Message::GetOutboard`], for the same reasons as a block request's.
+    OutboardRefused {
+        reason: BlocksRefusal,
+    },
 }
 
 impl Message {
@@ -135,8 +216,8 @@ impl Message {
 /// smallest limit; decoding then rejects them.
 pub fn frame_limit(tag: u8) -> usize {
     match tag {
-        // LogEntries, Batch, Blocks, PushedBatch, Proposal, BaseBatch, PushedBaseBatch
-        3 | 6 | 9 | 12 | 13 | 15 | 16 => MAX_FRAME,
+        // LogEntries, Batch, Blocks, PushedBatch, Proposal, BaseBatch, PushedBaseBatch, Outboard
+        3 | 6 | 9 | 12 | 13 | 15 | 16 | 18 => MAX_FRAME,
         2 | 5 | 14 => MEDIUM_FRAME, // LogRequest, RequestBatches, Ack
         _ => SMALL_FRAME,
     }
@@ -319,6 +400,26 @@ mod tests {
             ),
             (Message::BlocksEnd, SMALL_FRAME),
             (Message::BlocksRefused(BlocksRefusal::Denied), SMALL_FRAME),
+            (
+                Message::GetOutboard {
+                    folder: String::new(),
+                    content: [0; 32],
+                },
+                SMALL_FRAME,
+            ),
+            (
+                Message::Outboard {
+                    size: 0,
+                    bytes: vec![],
+                },
+                MAX_FRAME,
+            ),
+            (
+                Message::OutboardRefused {
+                    reason: BlocksRefusal::NotFound,
+                },
+                SMALL_FRAME,
+            ),
         ];
         for (message, limit) in kinds {
             let body = postcard::to_allocvec(&message).unwrap();
@@ -331,6 +432,21 @@ mod tests {
         assert_eq!(frame_limit(12), MAX_FRAME);
         assert_eq!(frame_limit(13), MAX_FRAME);
         assert_eq!(frame_limit(14), MEDIUM_FRAME);
+    }
+
+    /// `syncroh/2` keeps its ALPN, which is also its exporter label, and its hello version, so
+    /// devices from before `syncroh/3` still connect; current devices offer both.
+    #[test]
+    fn the_previous_version_keeps_its_names() {
+        assert_eq!(Version::V2.alpn(), b"syncroh/2");
+        assert_eq!(Version::V2.number(), 2);
+        assert_eq!(Version::from_alpn(b"syncroh/2"), Some(Version::V2));
+        assert_eq!(Version::from_alpn(b"syncroh/1"), None);
+        assert_eq!(
+            Version::CURRENT.alpns(),
+            vec![b"syncroh/3".to_vec(), b"syncroh/2".to_vec()]
+        );
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     /// The first batch of a base travels as `BaseBatch` (tag 15) or `PushedBaseBatch` (tag 16),

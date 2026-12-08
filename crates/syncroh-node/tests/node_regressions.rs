@@ -17,7 +17,7 @@ use iroh::RelayMode;
 use iroh::endpoint::{ConnectionError, Endpoint, presets::Empty};
 use node_support::*;
 use syncroh_node::protocol::{
-    ALPN, EXPORTER_LABEL, Message, Party, Role, Transcript, read_frame, sign_hello, write_frame,
+    ALPN, Message, Party, Role, Transcript, Version, read_frame, sign_hello, write_frame,
 };
 use syncroh_node::syncroh_core::planner::{PauseReason, PlannerState};
 use syncroh_node::transport::{close_code, crypto_provider, quic_transport_config};
@@ -429,7 +429,7 @@ async fn raw_enrollment(
         .await
         .unwrap();
     let mut exporter = [0u8; 32];
-    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+    conn.export_keying_material(&mut exporter, ALPN, b"")
         .unwrap();
     let transcript = Transcript {
         exporter,
@@ -444,7 +444,7 @@ async fn raw_enrollment(
         cluster_id: *root,
     };
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    let hello = sign_hello(&key, &transcript, Role::Dialer).unwrap();
+    let hello = sign_hello(&key, &transcript, Role::Dialer, Version::CURRENT).unwrap();
     write_frame(&mut send, &Message::Hello(hello))
         .await
         .unwrap();

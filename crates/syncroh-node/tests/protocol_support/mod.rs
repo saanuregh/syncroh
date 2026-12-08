@@ -15,8 +15,9 @@ pub use std::time::Duration;
 pub use iroh::endpoint::{Connection, ConnectionError, Endpoint, presets::Empty};
 pub use iroh::{RelayMode, SecretKey};
 pub use syncroh_node::protocol::{
-    ALPN, BlocksRefusal, EXPORTER_LABEL, HelloError, MAX_FRAME, Message, PROTOCOL_VERSION, Party,
-    Role, SMALL_FRAME, Transcript, encode_frame, read_frame, sign_hello, verify_hello, write_frame,
+    ALPN, BlocksRefusal, HelloError, MAX_FRAME, MAX_OUTBOARD_FILE, Message, PREVIOUS_ALPN,
+    PROTOCOL_VERSION, Party, Role, SMALL_FRAME, Transcript, Version, encode_frame, read_frame,
+    sign_hello, verify_hello, write_frame,
 };
 pub use syncroh_node::scan::{IgnoreRules, ScanOptions, scan};
 pub use syncroh_node::storage::{FolderHandle, FolderSettings, LocalFs, Storage};
@@ -165,7 +166,7 @@ pub async fn endpoint(secret: &SecretKey) -> Endpoint {
         .crypto_provider(crypto_provider())
         .transport_config(quic_transport_config())
         .secret_key(secret.clone())
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(Version::CURRENT.alpns())
         .relay_mode(RelayMode::Disabled)
         .bind()
         .await

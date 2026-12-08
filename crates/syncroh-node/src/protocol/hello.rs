@@ -10,13 +10,18 @@
 //! | bytes | field |
 //! | --- | --- |
 //! | 16 | `syncroh/hello/v1` |
-//! | 32 | exporter, label `syncroh/2`, empty context |
+//! | 32 | exporter, label the negotiated ALPN (`syncroh/2` or `syncroh/3`), empty context |
 //! | 1 | signer role: 1 dialer, 2 acceptor, 3 enrolling dialer |
 //! | 32 | dialer EndpointId |
 //! | 32 | acceptor EndpointId |
 //! | 48 | dialer device fingerprint |
 //! | 48 | acceptor device fingerprint |
 //! | 48 | cluster ID: the genesis root fingerprint (`cluster.id`) |
+//!
+//! The hello also carries the negotiated version's number ([`Version::number`]), which must
+//! match. A `syncroh/2` connection signs exactly the bytes it always did; a `syncroh/3` one
+//! differs only in the exporter's label, and the exporter binds the whole TLS handshake,
+//! including the ALPN it chose.
 //!
 //! Every field has a fixed size, so the layout needs no length prefixes. Parties are ordered by
 //! role rather than as "self" and "peer", so both sides build the same bytes except the role:
@@ -44,7 +49,7 @@
 
 use syncroh_core::crypto::{CryptoError, Fingerprint, PublicKey, SigningKey, sha384, verify};
 
-use super::{Hello, PROTOCOL_VERSION};
+use super::{Hello, Version};
 
 const TRANSCRIPT_TAG: &[u8; 16] = b"syncroh/hello/v1";
 const SIGNATURE_DOMAIN: &str = "hello";
@@ -126,8 +131,8 @@ impl Transcript {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HelloError {
-    #[error("peer speaks protocol version {0}, this build speaks {PROTOCOL_VERSION}")]
-    Version(u16),
+    #[error("the peer's hello announces protocol version {found}, the connection runs {expected}")]
+    Version { found: u16, expected: u16 },
     #[error("the hello key {found} is not the spec's device {expected} for this endpoint")]
     WrongDevice {
         expected: Fingerprint,
@@ -137,15 +142,17 @@ pub enum HelloError {
     BadSignature(#[source] CryptoError),
 }
 
-/// The hello `signer` sends: its key and its signature over the transcript.
+/// The hello `signer` sends on a connection running `version`: its key and its signature over
+/// the transcript.
 pub fn sign_hello(
     key: &SigningKey,
     transcript: &Transcript,
     signer: Role,
+    version: Version,
 ) -> Result<Hello, CryptoError> {
     let signature = key.sign(SIGNATURE_DOMAIN, &transcript.digest(signer))?;
     Ok(Hello {
-        protocol: PROTOCOL_VERSION,
+        protocol: version.number(),
         device_key: key.public(),
         transcript_sig: signature,
     })
@@ -155,10 +162,11 @@ pub fn sign_hello(
 pub fn sign_enrolling_hello(
     key: &SigningKey,
     transcript: &Transcript,
+    version: Version,
 ) -> Result<Hello, CryptoError> {
     let signature = key.sign(SIGNATURE_DOMAIN, &transcript.enrolling_digest())?;
     Ok(Hello {
-        protocol: PROTOCOL_VERSION,
+        protocol: version.number(),
         device_key: key.public(),
         transcript_sig: signature,
     })
@@ -169,9 +177,11 @@ pub fn sign_enrolling_hello(
 pub fn verify_enrolling_hello(
     hello: &Hello,
     transcript: &Transcript,
+    version: Version,
 ) -> Result<PublicKey, HelloError> {
     check_hello(
         hello,
+        version,
         &transcript.dialer.device,
         &transcript.enrolling_digest(),
     )
@@ -183,9 +193,11 @@ pub fn verify_hello(
     hello: &Hello,
     transcript: &Transcript,
     signer: Role,
+    version: Version,
 ) -> Result<PublicKey, HelloError> {
     check_hello(
         hello,
+        version,
         &transcript.party(signer).device,
         &transcript.digest(signer),
     )
@@ -193,11 +205,15 @@ pub fn verify_hello(
 
 fn check_hello(
     hello: &Hello,
+    version: Version,
     expected: &Fingerprint,
     digest: &[u8; 48],
 ) -> Result<PublicKey, HelloError> {
-    if hello.protocol != PROTOCOL_VERSION {
-        return Err(HelloError::Version(hello.protocol));
+    if hello.protocol != version.number() {
+        return Err(HelloError::Version {
+            found: hello.protocol,
+            expected: version.number(),
+        });
     }
     let key = &hello.device_key;
     if key.fingerprint() != *expected {
@@ -246,19 +262,19 @@ mod tests {
             ..transcript
         };
 
-        let enrolling = sign_enrolling_hello(&dialer, &transcript).unwrap();
-        assert!(verify_enrolling_hello(&enrolling, &transcript).is_ok());
-        assert!(verify_enrolling_hello(&enrolling, &zeroed).is_ok());
+        let enrolling = sign_enrolling_hello(&dialer, &transcript, Version::CURRENT).unwrap();
+        assert!(verify_enrolling_hello(&enrolling, &transcript, Version::CURRENT).is_ok());
+        assert!(verify_enrolling_hello(&enrolling, &zeroed, Version::CURRENT).is_ok());
         for candidate in [&transcript, &zeroed] {
             for role in [Role::Dialer, Role::Acceptor] {
-                assert!(verify_hello(&enrolling, candidate, role).is_err());
+                assert!(verify_hello(&enrolling, candidate, role, Version::CURRENT).is_err());
             }
         }
 
         for (signer, role) in [(&dialer, Role::Dialer), (&acceptor, Role::Acceptor)] {
             for candidate in [&transcript, &zeroed] {
-                let normal = sign_hello(signer, candidate, role).unwrap();
-                assert!(verify_enrolling_hello(&normal, &transcript).is_err());
+                let normal = sign_hello(signer, candidate, role, Version::CURRENT).unwrap();
+                assert!(verify_enrolling_hello(&normal, &transcript, Version::CURRENT).is_err());
             }
         }
 
@@ -266,6 +282,6 @@ mod tests {
             exporter: [8; 32],
             ..transcript
         };
-        assert!(verify_enrolling_hello(&enrolling, &other_session).is_err());
+        assert!(verify_enrolling_hello(&enrolling, &other_session, Version::CURRENT).is_err());
     }
 }

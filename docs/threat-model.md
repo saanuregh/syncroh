@@ -40,6 +40,9 @@ reached.
 - Peers prove their identity with an ML-DSA-87 signature over the TLS exporter, both
   EndpointIds, both fingerprints and the cluster ID (the first root fingerprint). A signature
   from one connection or role cannot be replayed on another.
+- Devices offer and accept `syncroh/3` and `syncroh/2` and run the newest both speak. The
+  hello's exporter label is the negotiated ALPN and the hello announces that version, so a
+  `syncroh/2` connection is byte for byte as before and never carries outboard messages.
 - Not protected: connections to relays and discovery servers use classical TLS (X25519). A
   future quantum attacker could recover their metadata, never file data (decision 8).
 
@@ -171,6 +174,15 @@ metadata only costs a fallback to the network. Sources are opened beneath their 
 without following symlinks. Content is copied from another folder only when every device that
 may read the receiving folder may also read the source folder; otherwise a member who knows a
 hash could have this device fill a shared folder from a private one and then fetch it.
+
+### In-place delta
+
+On `syncroh/3` a fetcher may keep 64 KiB groups of the older file at the same path. It keeps a
+peer's outboard (the file's BLAKE3 hash tree) only if every hash pair chains to the content's
+root, writes a group only from the bytes it just hashed against that outboard, and hashes the
+whole result again before use; a mismatch means the content is fetched whole, so a file changing
+meanwhile costs only bandwidth. Outboards are answered only to devices that may read the folder
+and are derived from content they could fetch anyway.
 
 ### The local web UI
 

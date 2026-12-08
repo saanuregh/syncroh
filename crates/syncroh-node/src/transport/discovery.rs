@@ -17,7 +17,7 @@ use iroh::{EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 
 use super::{crypto_provider, quic_transport_config};
-use crate::protocol::{ALPN, PAIR_ALPN};
+use crate::protocol::{PAIR_ALPN, Version};
 
 /// The mDNS service name, so syncroh devices answer only syncroh lookups rather than every
 /// iroh application's.
@@ -58,12 +58,13 @@ pub enum BindEndpointError {
     Bind(#[source] BindError),
 }
 
-/// Binds the endpoint a device runs with: the syncroh TLS provider and QUIC limits, ALPN
-/// `syncroh/2`, n0 discovery unless relays are off, mDNS when enabled, the fixed addresses, and
-/// the configured relays.
+/// Binds the endpoint a device runs with: the syncroh TLS provider and QUIC limits, ALPNs
+/// `syncroh/3` and `syncroh/2` ([`Version::alpns`]), n0 discovery unless relays are off, mDNS
+/// when enabled, the fixed addresses, and the configured relays.
 pub async fn bind_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpointError> {
     let port = config.port;
-    let mut builder = builder(config, ALPN)?.transport_config(quic_transport_config());
+    let mut builder =
+        builder(config, Version::CURRENT.alpns())?.transport_config(quic_transport_config());
     if port != 0 {
         let address_error = |source| BindEndpointError::Address { port, source };
         builder = builder
@@ -84,15 +85,15 @@ pub async fn bind_pair_endpoint(config: NetworkConfig) -> Result<Endpoint, BindE
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .build();
-    builder(config, PAIR_ALPN)?
+    builder(config, vec![PAIR_ALPN.to_vec()])?
         .transport_config(limits)
         .bind()
         .await
         .map_err(BindEndpointError::Bind)
 }
 
-/// The settings both endpoints share: provider, key, ALPN, relays and discovery.
-fn builder(config: NetworkConfig, alpn: &[u8]) -> Result<Builder, BindEndpointError> {
+/// The settings both endpoints share: provider, key, ALPNs, relays and discovery.
+fn builder(config: NetworkConfig, alpns: Vec<Vec<u8>>) -> Result<Builder, BindEndpointError> {
     let builder = match config.relays {
         Relays::Disabled => Endpoint::builder(presets::Empty).relay_mode(RelayMode::Disabled),
         Relays::N0 => Endpoint::builder(presets::N0),
@@ -101,7 +102,7 @@ fn builder(config: NetworkConfig, alpn: &[u8]) -> Result<Builder, BindEndpointEr
     let mut builder = builder
         .crypto_provider(crypto_provider())
         .secret_key(config.secret_key)
-        .alpns(vec![alpn.to_vec()]);
+        .alpns(alpns);
     if !config.addresses.is_empty() {
         builder = builder.address_lookup(MemoryLookup::from_endpoint_info(config.addresses));
     }
