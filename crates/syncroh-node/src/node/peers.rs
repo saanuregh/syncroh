@@ -244,6 +244,7 @@ impl Engine {
             });
         });
         if first {
+            self.events.peers();
             self.start_pulls_from(peer);
             self.retry_fetches_with(peer);
         } else {
@@ -347,6 +348,7 @@ impl Engine {
             return;
         };
         debug!(%peer, "peer gone");
+        self.events.peers();
         let mut abandoned: Vec<String> = state.queue.drain(..).collect();
         abandoned.extend(lost_request);
         state.in_flight = None;

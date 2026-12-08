@@ -27,6 +27,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use super::control::Control;
+use super::events::Events;
 use super::folder::FolderRuntime;
 use super::locator::Locator;
 use super::peers::Peers;
@@ -135,6 +136,7 @@ pub(super) struct EngineParts {
     pub(super) cluster_id: Fingerprint,
     pub(super) watch: WatchSettings,
     pub(super) locator: Locator,
+    pub(super) events: tokio::sync::broadcast::Sender<crate::api::Event>,
 }
 
 pub(super) struct Engine {
@@ -165,6 +167,7 @@ pub(super) struct Engine {
     pub(super) last_fetch: u64,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
     enroll_dials: Option<JoinHandle<()>>,
+    pub(super) events: Events,
 }
 
 /// The planners' clock: Unix time.
@@ -202,6 +205,7 @@ impl Engine {
             fetch_retry_at: None,
             last_fetch: 0,
             enroll_dials: None,
+            events: Events::new(parts.events),
         };
         engine.enrolled = engine.transport.is_enrolled();
         if !engine.enrolled {
@@ -270,6 +274,7 @@ impl Engine {
                 Some(message) = internal.recv() => self.on_internal(message).await,
                 _ = save.tick() => {
                     self.save_dirty().await;
+                    self.events.flush();
                     self.send_acks(false).await;
                     self.feed_acks(false).await;
                 }
@@ -379,6 +384,7 @@ impl Engine {
             runtime.clear_guard_pause();
         }
         runtime.dirty = true;
+        self.events.folder(folder);
         Some(commands)
     }
 
@@ -517,6 +523,7 @@ impl Engine {
     /// one an unenrolled device gets is its enrollment: its folders start then.
     pub(super) async fn spec_changed(&mut self, spec: EffectiveSpec) {
         self.spec = spec.clone();
+        self.events.cluster();
         if !self.enrolled {
             self.enrolled = true;
             info!(device = %self.me, "enrolled in the cluster; starting folders");

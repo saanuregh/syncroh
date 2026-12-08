@@ -12,7 +12,9 @@
 //!   sent one refusal and disconnected before a request is read. Root gets no exception.
 //! - Framing as in `syncroh/2`: a u32 big-endian length, then a postcard body of at most
 //!   [`MAX_API_FRAME`] bytes. The client sends a [`Request`] carrying [`API_VERSION`]; the
-//!   daemon answers each with one [`Response`]. A connection may carry several requests.
+//!   daemon answers each with one [`Response`]. A connection may carry several requests, except
+//!   after [`Command::Subscribe`]: the daemon then sends [`Reply::Event`] frames until the
+//!   client closes the connection.
 //! - One daemon per state directory: it holds an exclusive lock on `daemon.lock` there while
 //!   it runs ([`server::lock_state_dir`]), so a socket file found at start is stale and is
 //!   replaced, unless a live daemon still answers on it.
@@ -44,12 +46,12 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::spec::ClusterSpec;
 
-pub use client::{ClientError, call};
+pub use client::{ClientError, EventStream, call, subscribe};
 #[cfg(unix)]
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 13;
+pub const API_VERSION: u32 = 14;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -177,6 +179,23 @@ pub enum Command {
     Sync,
     /// Deletes the archived log entries and batches from the index store.
     StoreVacuum,
+    /// Turns the connection into an event stream: [`Reply::Subscribed`], then one
+    /// [`Reply::Event`] per change until the client closes it. Nothing else is read from it.
+    Subscribe,
+}
+
+/// A coarse change notice after [`Command::Subscribe`] (M3 decision 9); clients refetch what
+/// they show, since an event carries no detail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    /// The folder's status (state, counts, busy) may have changed, or it was added or removed.
+    Folder(String),
+    /// The cluster spec changed.
+    Cluster,
+    /// A peer connected or went away.
+    Peers,
+    /// The subscriber fell behind and missed events; it should refetch everything.
+    Lagged,
 }
 
 pub type Response = Result<Reply, ApiError>;
@@ -289,6 +308,10 @@ pub enum Reply {
     Vacuumed {
         rows: u64,
     },
+    /// For [`Command::Subscribe`]: events follow.
+    Subscribed,
+    /// One change after [`Reply::Subscribed`]; the client refetches what it shows.
+    Event(Event),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

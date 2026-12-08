@@ -13,13 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustix::fs::{FlockOperation, flock};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use super::{
-    API_VERSION, ApiError, LOCK_FILE_NAME, MAX_API_FRAME, Request, Response, handlers,
-    read_frame_async, write_frame_async,
+    API_VERSION, ApiError, Command, Event, LOCK_FILE_NAME, MAX_API_FRAME, Reply, Request, Response,
+    handlers, read_frame_async, write_frame_async,
 };
 use crate::files::effective_uid;
 use crate::node::Node;
@@ -232,6 +234,9 @@ async fn connection(mut stream: UnixStream, node: &Node) -> io::Result<()> {
             }
         };
         let response = if request.api == API_VERSION {
+            if matches!(request.command, Command::Subscribe) {
+                return stream_events(stream, node.subscribe()).await;
+            }
             handlers::handle(node, request.command).await
         } else {
             Err(ApiError::new(format!(
@@ -240,6 +245,31 @@ async fn connection(mut stream: UnixStream, node: &Node) -> io::Result<()> {
             )))
         };
         write_frame_async(&mut stream, &within_limit(response)).await?;
+    }
+}
+
+/// Answers a subscription: [`Reply::Subscribed`], then each event as it comes, until the client
+/// closes or sends anything, or the node stops. A receiver that fell behind sends one
+/// [`Event::Lagged`] and goes on with the oldest event it still holds.
+async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    mut events: broadcast::Receiver<Event>,
+) -> io::Result<()> {
+    let subscribed: Response = Ok(Reply::Subscribed);
+    write_frame_async(&mut stream, &subscribed).await?;
+    let mut byte = [0u8; 1];
+    loop {
+        let event = tokio::select! {
+            received = events.recv() => match received {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => Event::Lagged,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            // A subscriber sends nothing more, so any read result ends the stream.
+            _ = stream.read(&mut byte) => return Ok(()),
+        };
+        let frame: Response = Ok(Reply::Event(event));
+        write_frame_async(&mut stream, &frame).await?;
     }
 }
 
@@ -252,5 +282,42 @@ fn within_limit(response: Response) -> Response {
             "the answer is {size} bytes, over the {MAX_API_FRAME}-byte API message limit"
         ))),
         Err(error) => Err(ApiError::new(format!("encoding the answer: {error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that stops reading fills the pipe, so the server stops taking events; once it
+    /// reads again it gets `Lagged`, then the newest events.
+    #[tokio::test]
+    async fn stalled_subscriber_gets_lagged_after_it_resumes() {
+        let (sender, receiver) = broadcast::channel(crate::node::EVENT_CAPACITY);
+        let (mut client, server) = tokio::io::duplex(64);
+        let streaming = tokio::spawn(stream_events(server, receiver));
+        let first: Response = read_frame_async(&mut client).await.unwrap();
+        assert!(matches!(first, Ok(Reply::Subscribed)));
+
+        for _ in 0..crate::node::EVENT_CAPACITY * 3 {
+            sender.send(Event::Peers).unwrap();
+        }
+        sender.send(Event::Cluster).unwrap();
+
+        let mut seen = Vec::new();
+        loop {
+            let frame: Response = read_frame_async(&mut client).await.unwrap();
+            match frame.unwrap() {
+                Reply::Event(Event::Cluster) => break,
+                Reply::Event(event) => seen.push(event),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            seen.iter().filter(|event| **event == Event::Lagged).count(),
+            1
+        );
+        drop(client);
+        streaming.await.unwrap().unwrap();
     }
 }

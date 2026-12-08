@@ -23,6 +23,7 @@ mod paths;
 mod proposals;
 mod root;
 mod spec_dir;
+mod status;
 mod words;
 
 use std::io::Write;
@@ -58,7 +59,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             &cluster_name,
         ),
         Command::Run => daemon::run(&paths),
-        Command::Status { verbose } => commands::status(&paths, verbose),
+        Command::Status { verbose, watch } => status::status(&paths, verbose, watch),
         Command::Sync => commands::sync(&paths),
         Command::Device(command) => commands::device(&paths, command),
         Command::Folder(command) => folder::folder(&paths, command),

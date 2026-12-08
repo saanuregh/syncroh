@@ -61,6 +61,9 @@ pub enum Command {
         /// Also list each folder's held deletes, unsent, waiting and out-of-sync edits in detail
         #[arg(short, long)]
         verbose: bool,
+        /// Keep showing the status, refreshed on each change, until Ctrl-C or the daemon stops
+        #[arg(short, long)]
+        watch: bool,
     },
     /// Scan every folder, pull from every connected peer, and wait until that work is done
     Sync,

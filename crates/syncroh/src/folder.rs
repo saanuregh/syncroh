@@ -10,8 +10,9 @@ use syncroh_node::api::{Command, Reply};
 
 use crate::cli::FolderCommand;
 use crate::client::{expect_done, request};
-use crate::commands::{applied, folder_line, reloaded};
+use crate::commands::{applied, reloaded};
 use crate::paths::Paths;
+use crate::status::folder_line;
 
 pub fn folder(paths: &Paths, command: FolderCommand) -> Result<()> {
     match command {

@@ -19,6 +19,7 @@ mod acks;
 mod admin;
 mod commands;
 mod control;
+mod events;
 mod fetches;
 mod folder;
 mod locator;
@@ -47,7 +48,7 @@ use syncroh_core::log::{Entry, EntryBody, Log, LogError, THRESHOLD_VERSION};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::Event;
 use syncroh_core::spec::ClusterSpec;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, ConfigError, FolderConfig};
@@ -62,6 +63,7 @@ use crate::transport::{
 
 pub use admin::AdminPlan;
 use control::Control;
+pub(crate) use events::CHANNEL_CAPACITY as EVENT_CAPACITY;
 pub use proposals::ApplyOutcome;
 pub use rotation::RotationPlan;
 use run::Engine;
@@ -194,6 +196,7 @@ pub struct Node {
     applying: Mutex<()>,
     /// Serializes config edits with the reload that follows, so no edit is lost.
     editing: Mutex<()>,
+    events: broadcast::Sender<crate::api::Event>,
 }
 
 /// What [`Node::sync_once`] left unfinished.
@@ -269,6 +272,7 @@ impl Node {
             .await?
         };
         let (control, control_rx) = mpsc::unbounded_channel();
+        let (events_sender, _) = broadcast::channel(EVENT_CAPACITY);
         let engine = Engine::new(run::EngineParts {
             store: store.clone(),
             transport: transport.clone(),
@@ -278,6 +282,7 @@ impl Node {
             cluster_id,
             watch,
             locator,
+            events: events_sender.clone(),
         })
         .await;
         let task = tokio::spawn(engine.run(control_rx, events));
@@ -296,7 +301,14 @@ impl Node {
             root,
             applying: Mutex::new(()),
             editing: Mutex::new(()),
+            events: events_sender,
         })
+    }
+
+    /// Coarse change events from now on (M3 decision 9). A receiver more than
+    /// [`EVENT_CAPACITY`] events behind gets `RecvError::Lagged` and should refetch.
+    pub fn subscribe(&self) -> broadcast::Receiver<crate::api::Event> {
+        self.events.subscribe()
     }
 
     pub fn device(&self) -> Fingerprint {

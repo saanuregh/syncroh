@@ -5,13 +5,18 @@
 //! Talking to the daemon over the local API.
 
 use anyhow::{Result, bail};
-use syncroh_node::api::{self, ClientError, Command, Reply};
+use syncroh_node::api::{self, ClientError, Command, EventStream, Reply};
 
 use crate::paths::Paths;
 
 /// Sends `command` and returns the daemon's answer; a refusal becomes the error.
 pub fn request(paths: &Paths, command: Command) -> Result<Reply> {
     Ok(api::call(&paths.socket, command)?)
+}
+
+/// Subscribes to the daemon's change events.
+pub fn subscribe(paths: &Paths) -> Result<EventStream> {
+    Ok(api::subscribe(&paths.socket)?)
 }
 
 /// Like [`request`], but tells the caller when no daemon runs, or none can at that socket

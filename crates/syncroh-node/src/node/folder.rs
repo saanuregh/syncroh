@@ -363,6 +363,7 @@ impl Engine {
             self.locator.set(&id, planner);
         }
         self.folders.insert(id.clone(), runtime);
+        self.events.folder(&id);
         self.execute(&id, commands).await;
         self.start_pull(&id, None);
     }
@@ -432,6 +433,7 @@ impl Engine {
                 .folders
                 .remove(&id)
                 .and_then(|runtime| runtime.retiring.flatten());
+            self.events.folder_removed(&id);
             if let Some(config) = restart {
                 self.start_folder(config).await;
             }

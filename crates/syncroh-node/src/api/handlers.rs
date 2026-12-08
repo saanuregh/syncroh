@@ -148,6 +148,8 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
         Command::StoreVacuum => Ok(Reply::Vacuumed {
             rows: node.vacuum_store().await.map_err(failed)?,
         }),
+        // The connection loop answers it, since it takes over the connection.
+        Command::Subscribe => Err(ApiError::new("subscribe is not a one-answer command")),
     }
 }
 
