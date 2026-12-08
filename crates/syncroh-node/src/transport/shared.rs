@@ -10,16 +10,14 @@
 //! never hold up a runtime worker. Everything that only reads trust takes the [`Trust`]
 //! snapshot, swapped under a brief lock after each change.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use iroh::EndpointId;
 use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
 use syncroh_core::log::{Accepted, Entry, Log, LogError, LogHash};
-use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
-use syncroh_core::spec::EffectiveSpec;
+use syncroh_core::policy::Authorizer;
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -32,45 +30,11 @@ use crate::storage::FolderHandle;
 use crate::store::{Store, StoreError};
 use crate::transfer::{OutboardCache, Transfers};
 
-/// What the log grants now; replaced whole after every log change.
-pub(crate) struct Trust {
-    pub(crate) spec: EffectiveSpec,
-    pub(crate) authorizer: Authorizer,
-    pub(crate) heads: Vec<LogHash>,
-    /// Every stored entry hash, and the head of the snapshot the log starts from, for log
-    /// requests ([`Log::held_hashes`]).
-    pub(crate) hashes: Arc<BTreeSet<LogHash>>,
-    /// A late entry the log refused ([`Log::refused_late`]); cluster changes are frozen
-    /// while there is one.
-    pub(crate) refused_late: Option<LogHash>,
-}
+use super::trust::{Trust, deny_all, unenrolled_trust};
 
-impl Trust {
-    pub(crate) fn device_for_endpoint(&self, endpoint_id: &EndpointId) -> Option<Fingerprint> {
-        self.spec
-            .devices
-            .iter()
-            .find(|(_, device)| device.endpoint_id == *endpoint_id.as_bytes())
-            .map(|(fingerprint, _)| *fingerprint)
-    }
-
-    pub(crate) fn may_read(&self, peer: &Fingerprint, folder: &str) -> bool {
-        let resource = Resource::Folder(folder.to_owned());
-        self.authorizer
-            .check(&Principal(*peer), Action::Read, &resource)
-            == Decision::Allow
-    }
-
-    /// Whether `author` may write or delete in `folder` as a whole; a batch from an author
-    /// who may do neither is never stored or relayed.
-    pub(crate) fn may_change(&self, author: &Fingerprint, folder: &str) -> bool {
-        let resource = Resource::Folder(folder.to_owned());
-        [Action::Write, Action::Delete].into_iter().any(|action| {
-            self.authorizer
-                .check(&Principal(*author), action, &resource)
-                == Decision::Allow
-        })
-    }
+/// [`Shared::root`] and [`Shared::cluster_id`] before a root is pinned.
+fn unpinned() -> Fingerprint {
+    Fingerprint::from_bytes([0; syncroh_core::crypto::FINGERPRINT_LEN])
 }
 
 /// Enrollment setups an unenrolled device runs at once; more are refused, since anyone can
@@ -94,10 +58,10 @@ pub(crate) struct Shared {
     pub(crate) endpoint: Endpoint,
     pub(crate) identity: SigningKey,
     pub(crate) device: Fingerprint,
-    /// The pinned root the log is verified from.
-    pub(crate) root: Fingerprint,
-    /// What hellos and batch signatures bind: the genesis root fingerprint.
-    pub(crate) cluster_id: Fingerprint,
+    /// The pinned root the log is verified from, and what hellos and batch signatures bind.
+    /// Unset only on a device that pins no root yet, until it joins a cluster
+    /// ([`super::Transport::set_cluster`]); such a device holds no log.
+    cluster: OnceLock<ClusterIdentity>,
     pub(crate) store: Arc<Store>,
     /// `None` until the device is enrolled (`super::enroll`).
     pub(crate) log: tokio::sync::Mutex<Option<Log>>,
@@ -128,7 +92,7 @@ impl Shared {
     pub(crate) fn new(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster: ClusterIdentity,
+        cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
         content: ContentLocator,
         events: mpsc::Sender<SessionEvent>,
@@ -137,7 +101,12 @@ impl Shared {
         let (log, trust) = if allow_unenrolled && store.log_entries()?.is_empty() {
             (None, unenrolled_trust()?)
         } else {
-            let log = Shared::load_log::<SessionError>(&store, &cluster.root, None)?;
+            let root = cluster
+                .ok_or(SessionError::Unexpected(
+                    "a membership log needs a pinned root",
+                ))?
+                .root;
+            let log = Shared::load_log::<SessionError>(&store, &root, None)?;
             let spec = log.current_spec();
             // As after a log change: rules that fail to load deny everything until a later
             // entry fixes them, rather than keeping the daemon from starting. The planners
@@ -165,8 +134,7 @@ impl Shared {
             endpoint,
             device: identity.public().fingerprint(),
             identity,
-            root: cluster.root,
-            cluster_id: cluster.id,
+            cluster: cluster.map_or_else(OnceLock::new, OnceLock::from),
             store,
             log: tokio::sync::Mutex::new(log),
             trust: Mutex::new(Arc::new(trust)),
@@ -181,6 +149,29 @@ impl Shared {
             enrollments: tokio::sync::Semaphore::new(MAX_ENROLLMENT_SETUPS),
             events,
         })
+    }
+
+    /// The cluster this device belongs to; `None` before it pins a root.
+    pub(crate) fn cluster(&self) -> Option<ClusterIdentity> {
+        self.cluster.get().copied()
+    }
+
+    /// Pins the cluster of a device that pinned none; refused for another cluster.
+    pub(crate) fn set_cluster(&self, cluster: ClusterIdentity) -> Result<(), SessionError> {
+        match self.cluster.get_or_init(|| cluster) {
+            pinned if *pinned == cluster => Ok(()),
+            _ => Err(SessionError::Unexpected("this device pins another cluster")),
+        }
+    }
+
+    /// The pinned root, and below the cluster ID. Before a root is pinned (no log then), a zero
+    /// fingerprint, which no key has, so nothing verifies from it or binds it.
+    pub(crate) fn root(&self) -> Fingerprint {
+        self.cluster().map_or_else(unpinned, |cluster| cluster.root)
+    }
+
+    pub(crate) fn cluster_id(&self) -> Fingerprint {
+        self.cluster().map_or_else(unpinned, |cluster| cluster.id)
     }
 
     /// Whether the device holds a membership log.
@@ -343,7 +334,7 @@ impl Shared {
             Err(error) => {
                 // Never let the log in memory run ahead of the store: rebuild it from disk.
                 result = Err(error.into());
-                match Shared::load_log(&self.store, &self.root, log.refused_late()) {
+                match Shared::load_log(&self.store, &self.root(), log.refused_late()) {
                     Ok(rebuilt) => *log = rebuilt,
                     Err(error) => return (LogUpdate::default(), Err(error)),
                 }
@@ -409,7 +400,7 @@ impl Shared {
             None if stored.is_empty() => return Ok(LogUpdate::default()),
             None => guard.insert(Shared::load_log::<SessionError>(
                 &self.store,
-                &self.root,
+                &self.root(),
                 None,
             )?),
         };
@@ -544,31 +535,4 @@ impl Transport {
         self.shared.log_updated(update, false).await;
         appended.map(|entries| (entries, update))
     }
-}
-
-/// What an unenrolled device grants: nothing, to nobody.
-fn unenrolled_trust() -> Result<Trust, SessionError> {
-    Ok(Trust {
-        spec: empty_spec(),
-        authorizer: deny_all()?,
-        heads: Vec::new(),
-        hashes: Arc::default(),
-        refused_late: None,
-    })
-}
-
-fn empty_spec() -> EffectiveSpec {
-    EffectiveSpec {
-        devices: Default::default(),
-        admins: Default::default(),
-        folders: Default::default(),
-        approvals: 1,
-        policy_sets: vec![Vec::new()],
-        absence_limit_days: syncroh_core::spec::DEFAULT_ABSENCE_LIMIT_DAYS,
-    }
-}
-
-/// Rules that allow nothing, for when the spec's own rules fail to load.
-fn deny_all() -> Result<Authorizer, PolicyError> {
-    Authorizer::new(&empty_spec())
 }

@@ -31,9 +31,10 @@ pub struct RotationPlan {
 }
 
 impl Node {
-    /// The root fingerprint this node verifies the log from (`cluster.root` at start).
+    /// The root fingerprint this node verifies the log from (`cluster.root` at start, or as
+    /// a join pinned it). A zero fingerprint before one is pinned, when there is no log.
     pub fn pinned_root(&self) -> Fingerprint {
-        self.root
+        self.transport.root()
     }
 
     /// Checks that a rotation can be appended now and names what to sign.
@@ -117,17 +118,22 @@ fn check_rotation_allowed(log: &Log, gate: Result<(), NodeError>) -> Result<(), 
 }
 
 /// The cluster ID this node runs with: its stored log's genesis root once it holds a log
-/// (a configured `cluster.id` must agree), otherwise [`Config::cluster_id`].
+/// (a configured `cluster.id` must agree, and a root must be pinned), otherwise
+/// [`Config::cluster_id`], which is `None` while no root is pinned.
 pub(super) async fn cluster_id(
     store: &Arc<Store>,
     config: &Config,
-) -> Result<Fingerprint, NodeError> {
+) -> Result<Option<Fingerprint>, NodeError> {
     let (store, configured, fallback) = (store.clone(), config.cluster_id, config.cluster_id());
+    let pinned = config.cluster_root.is_some();
     blocking(move || {
         let entries = store.log_entries()?;
         let Some(first) = entries.first() else {
             return Ok(fallback);
         };
+        if !pinned {
+            return Err(NodeError::NoClusterRoot);
+        }
         let log = Log::from_first(first)?;
         match configured {
             Some(configured) if configured != log.cluster_id() => {
@@ -136,7 +142,7 @@ pub(super) async fn cluster_id(
                     log: log.cluster_id(),
                 })
             }
-            _ => Ok(log.cluster_id()),
+            _ => Ok(Some(log.cluster_id())),
         }
     })
     .await

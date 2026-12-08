@@ -35,7 +35,7 @@ impl Node {
     /// The entries the root must sign to apply `spec`. Each new admin's full public key must
     /// be known: this device's own, or one stored when that device's hello verified.
     pub async fn admin_plan(&self, spec: &ClusterSpec) -> Result<AdminPlan, NodeError> {
-        let (store, root, own) = (self.store.clone(), self.root, self.key.public());
+        let (store, root, own) = (self.store.clone(), self.pinned_root(), self.key.public());
         let refused = self.transport.refused_late();
         let spec = spec.clone();
         blocking(move || {

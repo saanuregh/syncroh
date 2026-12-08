@@ -132,8 +132,6 @@ pub(super) struct EngineParts {
     pub(super) key: Arc<SigningKey>,
     pub(super) backend: KeyBackend,
     pub(super) config: Config,
-    /// The cluster ID: the log's genesis root, or before enrollment [`Config::cluster_id`].
-    pub(super) cluster_id: Fingerprint,
     pub(super) watch: WatchSettings,
     pub(super) locator: Locator,
     pub(super) events: tokio::sync::broadcast::Sender<crate::api::Event>,
@@ -147,7 +145,6 @@ pub(super) struct Engine {
     pub(super) backend: KeyBackend,
     pub(super) spec: EffectiveSpec,
     pub(super) config: Config,
-    pub(super) cluster_id: Fingerprint,
     pub(super) watch: WatchSettings,
     pub(super) folders: BTreeMap<String, FolderRuntime>,
     pub(super) peers: Peers,
@@ -166,7 +163,7 @@ pub(super) struct Engine {
     /// The id of the last fetch started (`Fetch::id`).
     pub(super) last_fetch: u64,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
-    enroll_dials: Option<JoinHandle<()>>,
+    pub(super) enroll_dials: Option<JoinHandle<()>>,
     pub(super) events: Events,
 }
 
@@ -190,7 +187,6 @@ impl Engine {
             backend: parts.backend,
             spec,
             config: parts.config.clone(),
-            cluster_id: parts.cluster_id,
             watch: parts.watch,
             folders: BTreeMap::new(),
             peers: Peers::default(),
@@ -290,7 +286,7 @@ impl Engine {
     /// member there (`transport::enroll`), in rounds with a pause that doubles up to
     /// [`MAX_ENROLL_REDIAL`], until a dial succeeds or the device is enrolled otherwise. This
     /// reaches a member that cannot dial this device, as behind a stateful firewall.
-    fn spawn_enroll_dials(&self) -> Option<JoinHandle<()>> {
+    pub(super) fn spawn_enroll_dials(&self) -> Option<JoinHandle<()>> {
         let addresses = self.config.network.addresses.clone();
         if self.enrolled || addresses.is_empty() {
             return None;
@@ -321,7 +317,7 @@ impl Engine {
         }))
     }
 
-    fn stop_enroll_dials(&mut self) {
+    pub(super) fn stop_enroll_dials(&mut self) {
         if let Some(task) = self.enroll_dials.take() {
             task.abort();
         }

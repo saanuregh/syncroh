@@ -239,6 +239,11 @@
           inherit pkgs;
           module = self.nixosModules.syncroh;
         };
+        syncroh-pairing = import ./nix/vm-pairing.nix {
+          inherit pkgs;
+          module = self.nixosModules.syncroh;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+        };
         syncroh-home = import ./nix/vm-home.nix {
           inherit pkgs;
           homeManager = home-manager.nixosModules.home-manager;

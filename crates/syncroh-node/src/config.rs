@@ -38,8 +38,8 @@ use crate::transport::Relays;
 mod edit;
 
 pub use edit::{
-    PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_new_config,
-    prepare_rotated_root, remove_folder,
+    PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_joined_cluster,
+    prepare_new_config, prepare_rotated_root, remove_folder,
 };
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
@@ -88,7 +88,8 @@ pub enum ConfigError {
 pub struct Config {
     pub device: DeviceConfig,
     /// `cluster.root`: the pinned root key fingerprint the membership log must verify from.
-    pub cluster_root: Fingerprint,
+    /// `None` on a device in no cluster yet, which only joins one (`syncroh device join`).
+    pub cluster_root: Option<Fingerprint>,
     /// `cluster.id` when set: the cluster's genesis root fingerprint, which never changes.
     /// Hellos and batch signatures bind it. A device that holds a log takes the ID from the
     /// log's genesis and refuses to start when this disagrees; before enrollment
@@ -176,8 +177,8 @@ impl Config {
     }
 
     /// The cluster ID before this device holds a log: `cluster.id`, or else `cluster.root`.
-    pub fn cluster_id(&self) -> Fingerprint {
-        self.cluster_id.unwrap_or(self.cluster_root)
+    pub fn cluster_id(&self) -> Option<Fingerprint> {
+        self.cluster_id.or(self.cluster_root)
     }
 
     /// Parses `text`; `path` only names the file in errors.
@@ -198,6 +199,7 @@ impl Config {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     device: RawDevice,
+    #[serde(default)]
     cluster: RawCluster,
     #[serde(default)]
     network: RawNetwork,
@@ -214,10 +216,10 @@ struct RawDevice {
     key_backend: KeySource,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCluster {
-    root: String,
+    root: Option<String>,
     id: Option<String>,
 }
 
@@ -341,14 +343,26 @@ impl RawConfig {
                     .to_owned(),
             ));
         }
-        let cluster_root = parse_fingerprint(&self.cluster.root)
-            .map_err(|error| invalid(format!("cluster.root: {error}")))?;
+        let cluster_root = match &self.cluster.root {
+            Some(root) => Some(
+                parse_fingerprint(root)
+                    .map_err(|error| invalid(format!("cluster.root: {error}")))?,
+            ),
+            None => None,
+        };
         let cluster_id = match &self.cluster.id {
             Some(id) => Some(
                 parse_fingerprint(id).map_err(|error| invalid(format!("cluster.id: {error}")))?,
             ),
             None => None,
         };
+        if cluster_id.is_some() && cluster_root.is_none() {
+            return Err(invalid(
+                "cluster.id is set without cluster.root; set both, or neither on a device that \
+                 joins a cluster with `syncroh device join`"
+                    .to_owned(),
+            ));
+        }
         let relays = match self.network.relays {
             RawRelays::Name(name) if name == "n0" => Relays::N0,
             RawRelays::Name(name) if name == "none" => Relays::Disabled,
@@ -526,14 +540,29 @@ mod tests {
         let config = parse(&format!("root = {root:?}\n")).unwrap();
         assert_eq!(config.cluster_id, None);
         assert_eq!(config.cluster_id(), config.cluster_root);
-        assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
+        assert_eq!(config.cluster_root, Some(parse_fingerprint(&root).unwrap()));
 
         let config = parse(&format!("root = {root:?}\nid = {id:?}\n")).unwrap();
-        assert_eq!(config.cluster_root, parse_fingerprint(&root).unwrap());
-        assert_eq!(config.cluster_id(), parse_fingerprint(&id).unwrap());
+        assert_eq!(config.cluster_root, Some(parse_fingerprint(&root).unwrap()));
+        assert_eq!(config.cluster_id(), Some(parse_fingerprint(&id).unwrap()));
 
         let error = parse(&format!("root = {root:?}\nid = \"sha384:12\"\n")).unwrap_err();
         assert!(error.to_string().contains("cluster.id"), "{error}");
+    }
+
+    /// A device that is in no cluster yet pins no root; an ID alone is refused.
+    #[test]
+    fn a_config_may_pin_no_root() {
+        let none = Config::parse("[device]\nname = \"a\"\n", Path::new("syncroh.toml")).unwrap();
+        assert_eq!((none.cluster_root, none.cluster_id()), (None, None));
+        let empty = parse("").unwrap();
+        assert_eq!(empty.cluster_root, None);
+        let id = fingerprint_text("cd");
+        let error = parse(&format!("id = {id:?}\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("without cluster.root"),
+            "{error}"
+        );
     }
 
     /// An M1/M2 config without `key_backend` parses as `auto`; `keychain` keeps no key file.

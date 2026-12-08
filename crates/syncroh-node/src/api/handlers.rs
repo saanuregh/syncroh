@@ -10,9 +10,11 @@
 //! from `PrepareSnapshot` and `Snapshot`. A change that needs more admins' approvals than this
 //! device's becomes a proposal (`proposals.rs`).
 
+use std::sync::Arc;
+
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
-use syncroh_core::spec::{ClusterSpec, FolderEntry};
+use syncroh_core::spec::ClusterSpec;
 
 use super::folder_rows::{folder_rows, folder_rows_of};
 use super::{
@@ -31,7 +33,7 @@ pub(super) fn failed(error: impl std::error::Error + 'static) -> ApiError {
     ApiError::from_error(&error)
 }
 
-pub(super) async fn handle(node: &Node, command: Command) -> Answer {
+pub(super) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
     match command {
         Command::Status => status(node).await,
         Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node))),
@@ -150,6 +152,11 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
         }),
         // The connection loop answers it, since it takes over the connection.
         Command::Subscribe => Err(ApiError::new("subscribe is not a one-answer command")),
+        Command::DeviceInvite { name, folders } => {
+            super::pairing::invite(node, &name, &folders).await
+        }
+        Command::DeviceJoin { link_or_words } => super::pairing::join(node, &link_or_words).await,
+        Command::DeviceJoinConfirm { root } => super::pairing::confirm(node, &root).await,
     }
 }
 
@@ -217,6 +224,7 @@ async fn status(node: &Node) -> Answer {
         competing_root_rotations: log.as_ref().is_some_and(Log::competing_rotations),
         pruned_history_conflict: node.history_conflict(),
         log_entries: log.map_or(0, |log| log.entries().count()),
+        in_cluster: node.in_cluster(),
     }))
 }
 
@@ -286,42 +294,22 @@ async fn folder_share(node: &Node, id: &str, devices: Vec<String>) -> Answer {
             "the cluster spec lists no device {unknown:?}"
         )));
     }
-    if let Some(folder) = spec.folders.iter_mut().find(|folder| folder.id == id) {
-        let before = folder.devices.len();
-        for name in devices {
-            if !folder.devices.contains(&name) {
-                folder.devices.push(name);
-            }
-        }
-        if folder.devices.len() == before {
-            return Err(ApiError::new(format!(
-                "folder {id:?} is already shared with those devices"
-            )));
-        }
+    let existed = spec.folders.iter().any(|folder| folder.id == id);
+    let holder = if existed {
+        None
     } else {
-        // A new folder entry includes this device when it holds the folder, so sharing a
-        // folder it just added does not shut it out of its own folder.
         let status = node_status(node).await?;
         let holds_it = status.folders.iter().any(|folder| folder.id == id);
-        let me = spec
-            .devices
+        spec.devices
             .iter()
             .find(|device| device.fingerprint == status.device)
             .filter(|_| holds_it)
-            .map(|device| device.name.clone());
-        let mut members: Vec<String> = me.into_iter().collect();
-        for name in devices {
-            if !members.contains(&name) {
-                members.push(name);
-            }
-        }
-        spec.folders.push(FolderEntry {
-            id: id.to_owned(),
-            devices: members,
-            groups: Vec::new(),
-            receive_only: Vec::new(),
-            send_only: Vec::new(),
-        });
+            .map(|device| device.name.clone())
+    };
+    if !crate::spec_rules::share_folder(&mut spec, id, &devices, holder) && existed {
+        return Err(ApiError::new(format!(
+            "folder {id:?} is already shared with those devices"
+        )));
     }
     super::proposals::apply_or_propose(node, spec).await
 }

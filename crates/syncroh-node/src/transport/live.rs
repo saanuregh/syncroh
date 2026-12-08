@@ -240,7 +240,7 @@ async fn receive_batch(
         return Ok(());
     }
     batch
-        .verify(&shared.cluster_id)
+        .verify(&shared.cluster_id())
         .map_err(SessionError::BadBatch)?;
     let trust = shared.trust();
     if !trust.spec.devices.contains_key(&batch.author) {

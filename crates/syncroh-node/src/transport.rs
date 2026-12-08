@@ -31,6 +31,7 @@ mod log_sync;
 mod proposals;
 mod session;
 mod shared;
+mod trust;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,9 +58,10 @@ use crate::storage::FolderHandle;
 use crate::store::{BatchOutcome, Store, StoreError};
 
 pub use acks::MAX_OFFERED_ACKS;
-pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint};
+pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint, bind_pair_endpoint};
 pub use proposals::Submitted;
 pub use session::Session;
+pub(crate) use session::exporter_with;
 pub(crate) use shared::Shared;
 
 /// The only key-exchange group accepted between syncroh devices (decision 9).
@@ -331,16 +333,18 @@ impl Transport {
         store: Arc<Store>,
         content: ContentLocator,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
-        Transport::build(endpoint, identity, cluster, store, content, false)
+        Transport::build(endpoint, identity, Some(cluster), store, content, false)
     }
 
     /// As [`Transport::new`], for a device whose store may hold no membership log yet: it
     /// then accepts the one enrollment connection `enroll.rs` describes, and nothing else,
-    /// until it holds a log. With a log it is the same as [`Transport::new`].
+    /// until it holds a log. With a log it is the same as [`Transport::new`]. Without a
+    /// `cluster` (no root pinned yet, so no log) it takes part in nothing until
+    /// [`Transport::set_cluster`].
     pub fn awaiting_enrollment(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster: ClusterIdentity,
+        cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
         content: ContentLocator,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
@@ -350,7 +354,7 @@ impl Transport {
     fn build(
         endpoint: Endpoint,
         identity: SigningKey,
-        cluster: ClusterIdentity,
+        cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
         content: ContentLocator,
         allow_unenrolled: bool,
@@ -399,6 +403,28 @@ impl Transport {
     /// Whether the device holds a membership log.
     pub fn is_enrolled(&self) -> bool {
         self.shared.enrolled()
+    }
+
+    /// The cluster this device belongs to; `None` on a device that pins no root yet.
+    pub fn cluster(&self) -> Option<ClusterIdentity> {
+        self.shared.cluster()
+    }
+
+    /// The pinned root; a zero fingerprint, from which nothing verifies, before one is pinned.
+    pub fn root(&self) -> Fingerprint {
+        self.shared.root()
+    }
+
+    /// The cluster ID that hellos, acknowledgements and batch signatures bind; zero before a
+    /// root is pinned, when no folder runs.
+    pub fn cluster_id(&self) -> Fingerprint {
+        self.shared.cluster_id()
+    }
+
+    /// Pins the cluster a device without one just joined, so it can be enrolled; refused for
+    /// any other cluster than the one already pinned.
+    pub fn set_cluster(&self, cluster: ClusterIdentity) -> Result<(), SessionError> {
+        self.shared.set_cluster(cluster)
     }
 
     /// The effective spec sessions currently enforce.

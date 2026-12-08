@@ -291,7 +291,7 @@ async fn setup(
         exporter,
         dialer,
         acceptor,
-        cluster_id: shared.cluster_id,
+        cluster_id: shared.cluster_id(),
     };
     let hello = sign_hello(&shared.identity, &transcript, role).map_err(SessionError::Sign)?;
 
@@ -325,8 +325,13 @@ async fn setup(
 
 /// The TLS exporter secret every hello transcript binds.
 pub(super) fn exporter(conn: &Connection) -> Result<[u8; 32], SessionError> {
+    exporter_with(conn, EXPORTER_LABEL)
+}
+
+/// The connection's 32-byte TLS exporter secret for `label`, with an empty context.
+pub(crate) fn exporter_with(conn: &Connection, label: &[u8]) -> Result<[u8; 32], SessionError> {
     let mut exporter = [0u8; 32];
-    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+    conn.export_keying_material(&mut exporter, label, b"")
         .map_err(SessionError::Exporter)?;
     Ok(exporter)
 }

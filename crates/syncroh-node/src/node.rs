@@ -19,6 +19,7 @@ mod acks;
 mod admin;
 mod commands;
 mod control;
+mod error;
 mod events;
 mod fetches;
 mod folder;
@@ -41,28 +42,29 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use iroh::endpoint::Endpoint;
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
 use syncroh_core::crypto::{Fingerprint, SigningKey};
 use syncroh_core::index::IndexEntry;
-use syncroh_core::log::{Entry, EntryBody, Log, LogError, THRESHOLD_VERSION};
+use syncroh_core::log::{Entry, EntryBody, Log, THRESHOLD_VERSION};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::Event;
 use syncroh_core::spec::ClusterSpec;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::config::{self, Config, ConfigError, FolderConfig};
-use crate::keys::{KeyBackend, KeyError, Keychain};
+use crate::config::{self, Config, ConfigError, FolderConfig, NetworkSettings};
+use crate::keys::{KeyBackend, Keychain};
+use crate::pairing::{INVITE_LIFETIME, Pairing};
 use crate::scan::WatchSettings;
-use crate::storage::{StorageError, TrashEntry, TrashId};
-use crate::store::{Store, StoreError};
+use crate::storage::{TrashEntry, TrashId};
+use crate::store::Store;
 use crate::transport::{
-    BindEndpointError, ClusterIdentity, NetworkConfig, SessionError, Transport, bind_endpoint,
-    blocking,
+    BindEndpointError, ClusterIdentity, NetworkConfig, Transport, bind_endpoint, blocking,
 };
 
 pub use admin::AdminPlan;
 use control::Control;
+pub use error::NodeError;
 pub(crate) use events::CHANNEL_CAPACITY as EVENT_CAPACITY;
 pub use proposals::ApplyOutcome;
 pub use rotation::RotationPlan;
@@ -92,6 +94,8 @@ pub struct NodeOptions {
     /// The OS keychain for `key_backend = "auto"` and `"keychain"`; none by default, so tests
     /// and embedders never touch the user's keychain. The daemon passes the platform's.
     pub keychain: Arc<Keychain>,
+    /// How long an invite stays open; [`INVITE_LIFETIME`] unless a test shortens it.
+    pub invite_lifetime: std::time::Duration,
 }
 
 impl NodeOptions {
@@ -102,69 +106,9 @@ impl NodeOptions {
             bind: None,
             watch: WatchSettings::default(),
             keychain: Arc::new(Keychain::none()),
+            invite_lifetime: INVITE_LIFETIME,
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum NodeError {
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error(transparent)]
-    Keys(#[from] KeyError),
-    #[error("index store")]
-    Store(#[from] StoreError),
-    #[error("creating the state directory {path}")]
-    StateDir {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("the state directory {path} belongs to user {uid}, not to this user")]
-    StateDirOwner { path: PathBuf, uid: u32 },
-    #[error("network.relay_token_file is not supported yet; remove it from syncroh.toml")]
-    RelayTokenUnsupported,
-    #[error("the endpoint's id {found} is not this device's routing key {expected}")]
-    WrongEndpoint {
-        expected: EndpointId,
-        found: EndpointId,
-    },
-    #[error(transparent)]
-    Bind(#[from] BindEndpointError),
-    #[error("transport")]
-    Transport(#[from] SessionError),
-    #[error("membership log")]
-    Log(#[from] LogError),
-    #[error("folder {0:?} is not running")]
-    NoFolder(String),
-    #[error("this device is not send-only for folder {0:?}; only a send-only device overrides")]
-    NotSendOnly(String),
-    #[error("folder storage")]
-    Storage(#[from] StorageError),
-    #[error("the node has stopped")]
-    Stopped,
-    #[error(
-        "admin {0:?} needs a root-signed certificate, which needs its full public key, and this \
-         device has not met it: let that device connect to this one once, or run the \
-         promotion on that device"
-    )]
-    AdminKeyUnknown(String),
-    #[error("the root-signed entries are not acceptable: {0}")]
-    BadRootEntries(&'static str),
-    #[error("refusing to apply the spec: {0}")]
-    SpecRefused(String),
-    #[error("folder {0:?} is not stopped by an identity mismatch; there is nothing to rebind")]
-    NotMismatched(String),
-    #[error(
-        "syncroh.toml sets cluster.id = \"sha384:{configured}\", but this device's membership \
-         log belongs to cluster sha384:{log}; correct or remove cluster.id"
-    )]
-    ClusterIdMismatch {
-        configured: Fingerprint,
-        log: Fingerprint,
-    },
-    #[error("every member must run protocol {version} first; upgrade {}", .lagging.join(", "))]
-    MembersMustUpgrade { version: u32, lagging: Vec<String> },
 }
 
 /// Where a folder stopped by [`FolderState::IdentityMismatch`] points, and the
@@ -191,7 +135,9 @@ pub struct Node {
     keychain: Arc<Keychain>,
     /// The device name from the config the node started with; a reload keeps it.
     name: String,
-    root: Fingerprint,
+    /// `[network]` as the node started with it, for invites' temporary endpoints.
+    network: NetworkSettings,
+    pairing: Pairing,
     /// Serializes cluster applies, each of which extends the stored log.
     applying: Mutex<()>,
     /// Serializes config edits with the reload that follows, so no edit is lost.
@@ -224,7 +170,8 @@ impl Node {
     /// Loads the config, opens the index store, loads the device keys, verifies the
     /// membership log from the pinned root, binds the endpoint and starts every folder. A
     /// store without a log starts unenrolled: no folder runs until a member dials this device
-    /// with a log from the pinned root that lists it (headless enrollment, decision 26).
+    /// with a log from the pinned root that lists it (headless enrollment, decision 26). A
+    /// config that pins no root starts in no cluster, and can only join one (`pairing`).
     pub async fn start(options: NodeOptions) -> Result<Node, NodeError> {
         let NodeOptions {
             config_path,
@@ -232,6 +179,7 @@ impl Node {
             bind,
             watch,
             keychain,
+            invite_lifetime,
         } = options;
         let (config, store, keys) = {
             let (config_path, state_dir, keychain) =
@@ -256,12 +204,12 @@ impl Node {
         }
         let key = Arc::new(keys.signing_key()?);
         let device = key.public().fingerprint();
-        let root = config.cluster_root;
-        let cluster = ClusterIdentity {
-            root,
-            id: cluster_id,
-        };
+        let cluster = config
+            .cluster_root
+            .zip(cluster_id)
+            .map(|(root, id)| ClusterIdentity { root, id });
         let name = config.device.name.clone();
+        let network = config.network.clone();
         let locator = locator::Locator::default();
         let (transport, events) = {
             let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
@@ -279,7 +227,6 @@ impl Node {
             key: key.clone(),
             backend: keys.backend(),
             config,
-            cluster_id,
             watch,
             locator,
             events: events_sender.clone(),
@@ -298,7 +245,8 @@ impl Node {
             state_dir,
             keychain,
             name,
-            root,
+            network,
+            pairing: Pairing::new(invite_lifetime),
             applying: Mutex::new(()),
             editing: Mutex::new(()),
             events: events_sender,
@@ -482,7 +430,7 @@ impl Node {
 
     /// The membership log as stored, verified from the pinned root.
     pub async fn log(&self) -> Result<Log, NodeError> {
-        let (store, root) = (self.store.clone(), self.root);
+        let (store, root) = (self.store.clone(), self.pinned_root());
         let refused = self.transport.refused_late();
         blocking(move || rotation::stored_log(&store, &root, refused)).await
     }
@@ -533,6 +481,7 @@ impl Node {
     /// Finishes running steps, saves every folder's state, closes the endpoint and waits
     /// briefly for session tasks to let go of the store.
     pub async fn stop(mut self) -> Result<(), NodeError> {
+        self.pairing.close_all().await;
         let (reply, done) = oneshot::channel();
         if self.control.send(Control::Stop(reply)).is_ok() {
             let _ = done.await;
@@ -541,6 +490,44 @@ impl Node {
         self.transport.endpoint().close().await;
         self.transport.wait_released(STOP_RELEASE_LIMIT).await;
         Ok(())
+    }
+
+    pub(crate) fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        &self.key
+    }
+
+    pub(crate) fn pairing(&self) -> &Pairing {
+        &self.pairing
+    }
+
+    pub(crate) fn network(&self) -> &NetworkSettings {
+        &self.network
+    }
+
+    pub(crate) fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
+    /// Held across a config edit and what follows from it, as for folder changes.
+    pub(crate) async fn lock_config(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.editing.lock().await
+    }
+
+    /// Tells the event loop the device pinned `cluster` and should dial `inviter` to be
+    /// enrolled (`pairing`).
+    pub(crate) fn joined(&self, cluster: ClusterIdentity, inviter: EndpointAddr) {
+        let _ = self
+            .control
+            .send(Control::Joined(cluster, Box::new(inviter)));
+    }
+
+    /// Whether the device pins a cluster root; one that does not can only join a cluster.
+    pub fn in_cluster(&self) -> bool {
+        self.transport.cluster().is_some()
     }
 
     async fn call<T>(

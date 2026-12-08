@@ -11,6 +11,7 @@ pub mod config;
 mod files;
 pub mod keys;
 pub mod node;
+pub mod pairing;
 pub mod proposals;
 pub mod protocol;
 pub mod scan;

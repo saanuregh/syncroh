@@ -62,7 +62,7 @@ impl Node {
         let refused = self.transport.refused_late();
         let entry = {
             let _applying = self.applying.lock().await;
-            let (store, root, key) = (self.store.clone(), self.root, self.key.clone());
+            let (store, root, key) = (self.store.clone(), self.pinned_root(), self.key.clone());
             blocking(move || -> Result<Entry, NodeError> {
                 let log = stored_log(&store, &root, refused)?;
                 gate_below(&log, spec.min_version.max(THRESHOLD_VERSION), gate)?;

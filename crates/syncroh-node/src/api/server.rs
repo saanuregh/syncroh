@@ -214,7 +214,7 @@ pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Futur
     connections.shutdown().await;
 }
 
-async fn connection(mut stream: UnixStream, node: &Node) -> io::Result<()> {
+async fn connection(mut stream: UnixStream, node: &Arc<Node>) -> io::Result<()> {
     let uid = stream.peer_cred()?.uid();
     let own = effective_uid();
     if uid != own {

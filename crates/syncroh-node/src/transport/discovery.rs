@@ -10,12 +10,14 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::{BindError, Endpoint, InvalidSocketAddr, presets};
+use iroh::endpoint::{
+    BindError, Builder, Endpoint, InvalidSocketAddr, QuicTransportConfig, VarInt, presets,
+};
 use iroh::{EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 
 use super::{crypto_provider, quic_transport_config};
-use crate::protocol::ALPN;
+use crate::protocol::{ALPN, PAIR_ALPN};
 
 /// The mDNS service name, so syncroh devices answer only syncroh lookups rather than every
 /// iroh application's.
@@ -60,24 +62,9 @@ pub enum BindEndpointError {
 /// `syncroh/2`, n0 discovery unless relays are off, mDNS when enabled, the fixed addresses, and
 /// the configured relays.
 pub async fn bind_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpointError> {
-    let builder = match config.relays {
-        Relays::Disabled => Endpoint::builder(presets::Empty).relay_mode(RelayMode::Disabled),
-        Relays::N0 => Endpoint::builder(presets::N0),
-        Relays::Urls(urls) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls)),
-    };
-    let mut builder = builder
-        .crypto_provider(crypto_provider())
-        .transport_config(quic_transport_config())
-        .secret_key(config.secret_key)
-        .alpns(vec![ALPN.to_vec()]);
-    if !config.addresses.is_empty() {
-        builder = builder.address_lookup(MemoryLookup::from_endpoint_info(config.addresses));
-    }
-    if config.local_discovery {
-        builder = builder.address_lookup(MdnsAddressLookup::builder().service_name(MDNS_SERVICE));
-    }
-    if config.port != 0 {
-        let port = config.port;
+    let port = config.port;
+    let mut builder = builder(config, ALPN)?.transport_config(quic_transport_config());
+    if port != 0 {
         let address_error = |source| BindEndpointError::Address { port, source };
         builder = builder
             .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
@@ -86,4 +73,40 @@ pub async fn bind_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpoi
             .map_err(address_error)?;
     }
     builder.bind().await.map_err(BindEndpointError::Bind)
+}
+
+/// Binds an inviter's temporary endpoint (M3 decision 10): `config`'s key, relays and
+/// discovery, ALPN `syncroh/pair/1` only, on a free port (`config.port` is ignored, since the
+/// device's own endpoint holds it). The joiner may open no stream on it; the inviter opens the
+/// one pairing stream.
+pub async fn bind_pair_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpointError> {
+    let limits = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .build();
+    builder(config, PAIR_ALPN)?
+        .transport_config(limits)
+        .bind()
+        .await
+        .map_err(BindEndpointError::Bind)
+}
+
+/// The settings both endpoints share: provider, key, ALPN, relays and discovery.
+fn builder(config: NetworkConfig, alpn: &[u8]) -> Result<Builder, BindEndpointError> {
+    let builder = match config.relays {
+        Relays::Disabled => Endpoint::builder(presets::Empty).relay_mode(RelayMode::Disabled),
+        Relays::N0 => Endpoint::builder(presets::N0),
+        Relays::Urls(urls) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls)),
+    };
+    let mut builder = builder
+        .crypto_provider(crypto_provider())
+        .secret_key(config.secret_key)
+        .alpns(vec![alpn.to_vec()]);
+    if !config.addresses.is_empty() {
+        builder = builder.address_lookup(MemoryLookup::from_endpoint_info(config.addresses));
+    }
+    if config.local_discovery {
+        builder = builder.address_lookup(MdnsAddressLookup::builder().service_name(MDNS_SERVICE));
+    }
+    Ok(builder)
 }

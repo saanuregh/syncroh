@@ -48,7 +48,12 @@ fn print_status(paths: &Paths, verbose: bool) -> Result<()> {
         short(&device.fingerprint),
         status.key_backend
     );
-    if !status.enrolled {
+    if !status.in_cluster {
+        out!(
+            "not in a cluster: on an admin device run `syncroh device invite <name>`, then \
+             `syncroh device join` here"
+        );
+    } else if !status.enrolled {
         out!("waiting for enrollment: an admin must add this device to the cluster spec");
     }
     match status.peers.as_slice() {

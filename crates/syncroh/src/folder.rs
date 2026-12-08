@@ -98,16 +98,9 @@ fn rebind(paths: &Paths, id: &str, yes: bool) -> Result<()> {
 }
 
 fn confirm_rebind() -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        bail!("not rebound: confirm in a terminal, or pass --yes");
-    }
-    eprint!("Rebind this folder to this directory? [y/N] ");
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
-        bail!("not rebound");
-    }
-    Ok(())
+    crate::confirm(
+        "Rebind this folder to this directory?",
+        "not rebound",
+        "--yes",
+    )
 }

@@ -126,9 +126,17 @@ impl Device {
 
     /// [`Device::launch`] with these watcher settings.
     pub async fn launch_watching(&self, watch: WatchSettings) -> Result<Node, NodeError> {
+        self.launch_with(|options| options.watch = watch).await
+    }
+
+    /// [`Device::launch`] with options `adjust` changes.
+    pub async fn launch_with(
+        &self,
+        adjust: impl FnOnce(&mut NodeOptions),
+    ) -> Result<Node, NodeError> {
         let lookup = self.lookup.clone();
         let mut options = NodeOptions::new(self.config_path(), self.state_dir());
-        options.watch = watch;
+        adjust(&mut options);
         options.bind = Some(Box::new(move |secret| {
             Box::pin(async move {
                 Endpoint::builder(Empty)

@@ -8,19 +8,20 @@
 
 use std::collections::BTreeMap;
 
+use iroh::EndpointAddr;
 use syncroh_core::index::IndexEntry;
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{Event, ScanScope};
 use syncroh_core::spec::EffectiveSpec;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::run::{Engine, Internal, RescanKind, now};
 use super::{FolderBinding, NodeError, NodeStatus, PeerStatus, ReloadOutcome, SyncReport};
 use crate::config::{Config, FolderConfig};
 use crate::storage::{FolderHandle, TrashEntry, TrashId};
-use crate::transport::blocking;
+use crate::transport::{ClusterIdentity, blocking};
 
 /// Calls from the [`super::Node`] handle.
 pub(super) enum Control {
@@ -38,6 +39,9 @@ pub(super) enum Control {
     Conflicts(oneshot::Sender<Vec<(String, NfcPath)>>),
     Binding(String, oneshot::Sender<Result<FolderBinding, NodeError>>),
     Rebind(String, oneshot::Sender<Result<(), NodeError>>),
+    /// A join pinned this cluster, in the config and the transport; dial the inviter to be
+    /// enrolled.
+    Joined(ClusterIdentity, Box<EndpointAddr>),
     Stop(oneshot::Sender<()>),
 }
 
@@ -122,7 +126,25 @@ impl Engine {
             Control::Rebind(folder, reply) => {
                 let _ = reply.send(self.rebind_folder(&folder).await);
             }
+            Control::Joined(cluster, inviter) => self.joined(cluster, *inviter),
             Control::Stop(reply) => self.begin_stop(Some(reply), accept),
+        }
+    }
+
+    /// Takes in what a join wrote to the config, so a reload finds nothing to restart for,
+    /// and dials the inviter (and every other fixed address) until the device is enrolled.
+    fn joined(&mut self, cluster: ClusterIdentity, inviter: EndpointAddr) {
+        self.config.cluster_root = Some(cluster.root);
+        self.config.cluster_id = (cluster.id != cluster.root).then_some(cluster.id);
+        let addresses = &mut self.config.network.addresses;
+        addresses.retain(|addr| addr.id != inviter.id);
+        // The config lists IP addresses only; this keeps the relay URL for the dials too.
+        addresses.push(inviter);
+        info!(root = %cluster.root, "joined a cluster; dialing the inviter to be enrolled");
+        self.events.cluster();
+        if !self.enrolled {
+            self.stop_enroll_dials();
+            self.enroll_dials = self.spawn_enroll_dials();
         }
     }
 

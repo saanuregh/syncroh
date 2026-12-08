@@ -51,9 +51,9 @@ fn lock_state_dir(_: &Path) -> Result<fs::File> {
 /// What `syncroh.toml` holds before `init`.
 enum Current {
     Missing,
-    /// Present but pinning no root yet, so it does not load as a [`Config`].
+    /// Present but pinning no root yet.
     Unrooted,
-    Rooted(Box<Config>),
+    Rooted(Box<Config>, Fingerprint),
 }
 
 pub fn init(
@@ -66,10 +66,10 @@ pub fn init(
         words::check_terminal(NewWords::Cluster)?;
     }
     let current = read_current(&paths.config)?;
-    if let (Current::Rooted(config), None) = (&current, words_file) {
+    if let (Current::Rooted(_, root), None) = (&current, words_file) {
         bail!(ConfigError::RootExists {
             path: paths.config.clone(),
-            root: config.cluster_root,
+            root: *root,
         });
     }
     // Only a new config file takes the name; an existing one keeps its own.
@@ -132,18 +132,18 @@ pub fn init(
     drop(seed);
     let root_fp = root.public().fingerprint();
     let edit = match &current {
-        Current::Rooted(existing) if existing.cluster_root != root_fp => {
+        Current::Rooted(_, root) if *root != root_fp => {
             bail!(ConfigError::RootExists {
                 path: paths.config.clone(),
-                root: existing.cluster_root,
+                root: *root,
             });
         }
-        Current::Rooted(existing) if existing.cluster_id.is_some_and(|id| id != root_fp) => {
+        Current::Rooted(existing, _) if existing.cluster_id.is_some_and(|id| id != root_fp) => {
             bail!(
                 "{} sets cluster.id = \"{}\", but a new cluster's ID is its root; remove \
                  cluster.id there",
                 paths.config.display(),
-                fingerprint_text(&existing.cluster_id())
+                fingerprint_text(&existing.cluster_id.unwrap_or(root_fp))
             );
         }
         _ => plan_config(paths, &current, new_file_name.as_deref(), &root_fp)?,
@@ -189,11 +189,14 @@ pub fn init(
 
 fn read_current(path: &Path) -> Result<Current> {
     match Config::load(path) {
-        Ok(config) => Ok(Current::Rooted(Box::new(config))),
+        Ok(config) => Ok(match config.cluster_root {
+            Some(root) => Current::Rooted(Box::new(config), root),
+            None => Current::Unrooted,
+        }),
         Err(ConfigError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             Ok(Current::Missing)
         }
-        // A file without `cluster.root` does not load; `plan_config` edits and validates it.
+        // `plan_config` edits and validates a file that does not parse, and refuses it.
         Err(ConfigError::Parse { .. }) => Ok(Current::Unrooted),
         Err(error) => Err(error.into()),
     }
@@ -208,7 +211,7 @@ fn plan_config(
     root: &Fingerprint,
 ) -> Result<Option<PreparedEdit>> {
     Ok(match (current, new_file_name) {
-        (Current::Rooted(_), _) => None,
+        (Current::Rooted(..), _) => None,
         (Current::Unrooted, _) => Some(config::prepare_cluster_root(&paths.config, root)?),
         (Current::Missing, Some(name)) => {
             Some(config::prepare_new_config(&paths.config, name, root)?)

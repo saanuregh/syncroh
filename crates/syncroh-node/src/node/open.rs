@@ -187,7 +187,7 @@ impl Engine {
         let (known, stale, state, epoch) = saved;
         let planner_config = PlannerConfig {
             folder: config.id.clone(),
-            cluster_id: self.cluster_id,
+            cluster_id: self.transport.cluster_id(),
             epoch,
             target: handle.target(),
             guard: config.delete_guard,

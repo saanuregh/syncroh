@@ -23,7 +23,9 @@
 //! root, the CLI asks for an [`AdminPlan`](Reply::AdminPlan), a
 //! [`RotationPlan`](Reply::RotationPlan) or a [`SnapshotPlan`](Reply::SnapshotPlan), signs
 //! its entries in its own short-lived process, and sends only the signed entries
-//! ([`Command::ClusterApply`], [`Command::RootRotate`], [`Command::Snapshot`]).
+//! ([`Command::ClusterApply`], [`Command::RootRotate`], [`Command::Snapshot`]). Invite links
+//! and words do cross it ([`Reply::Invite`], [`Command::DeviceJoin`]): they are short-lived,
+//! single-use, and the daemon never logs or stores them.
 
 #[cfg(unix)]
 pub mod server;
@@ -32,6 +34,8 @@ pub mod server;
 mod folder_rows;
 #[cfg(unix)]
 mod handlers;
+#[cfg(unix)]
+mod pairing;
 #[cfg(unix)]
 mod proposals;
 
@@ -51,7 +55,7 @@ pub use client::{ClientError, EventStream, call, subscribe};
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 14;
+pub const API_VERSION: u32 = 15;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -182,6 +186,21 @@ pub enum Command {
     /// Turns the connection into an event stream: [`Reply::Subscribed`], then one
     /// [`Reply::Event`] per change until the client closes it. Nothing else is read from it.
     Subscribe,
+    /// Opens an invite for a new device named `name`, a member of each folder
+    /// ([`Reply::Invite`]); admin only.
+    DeviceInvite {
+        name: String,
+        folders: Vec<String>,
+    },
+    /// Joins the cluster of an invite, given its link or its 12 words: [`Reply::Joined`] for a
+    /// link, [`Reply::ConfirmRoot`] for words.
+    DeviceJoin {
+        link_or_words: String,
+    },
+    /// Confirms the root a words join showed (`sha384:...`): [`Reply::Joined`].
+    DeviceJoinConfirm {
+        root: String,
+    },
 }
 
 /// A coarse change notice after [`Command::Subscribe`] (M3 decision 9); clients refetch what
@@ -312,6 +331,28 @@ pub enum Reply {
     Subscribed,
     /// One change after [`Reply::Subscribed`]; the client refetches what it shows.
     Event(Event),
+    /// For [`Command::DeviceInvite`]. Secret: show it to the user only.
+    Invite {
+        link: String,
+        words: Vec<String>,
+        /// The cluster root (`sha384:...`), which a words joiner must confirm.
+        root: String,
+        /// Unix seconds.
+        expires_s: u64,
+    },
+    /// The device pins the cluster now and dials the inviter to be enrolled; with a
+    /// `proposal`, the inviter's change waits for more admins' approvals first.
+    Joined {
+        root: String,
+        proposal: Option<LogHash>,
+    },
+    /// A words join waits for [`Command::DeviceJoinConfirm`] with this root (`sha384:...`).
+    ConfirmRoot {
+        root: String,
+        cluster_id: String,
+        /// The inviting device's fingerprint.
+        inviter: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +384,8 @@ pub struct StatusReply {
     /// Entries in the membership log; `status` suggests a snapshot above
     /// [`SNAPSHOT_SUGGESTED_ENTRIES`].
     pub log_entries: usize,
+    /// Whether `syncroh.toml` pins a cluster root; a device that pins none can only join one.
+    pub in_cluster: bool,
 }
 
 /// The log size from which `status` suggests `cluster snapshot`.

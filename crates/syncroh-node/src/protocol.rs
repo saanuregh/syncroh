@@ -34,6 +34,8 @@ pub use hello::{
 
 /// The ALPN of this protocol version.
 pub const ALPN: &[u8] = b"syncroh/2";
+/// The ALPN of pairing (`crate::pairing`), which only an inviter's temporary endpoint accepts.
+pub const PAIR_ALPN: &[u8] = b"syncroh/pair/1";
 /// The version carried in [`Hello`]; each device remembers what its peers announced, so a
 /// cluster change that needs a newer version waits until every member runs one.
 pub const PROTOCOL_VERSION: u16 = 2;
@@ -45,6 +47,8 @@ pub const MEDIUM_FRAME: usize = 1024 * 1024;
 pub const SMALL_FRAME: usize = 32 * 1024;
 /// The exporter label of the hello transcript.
 pub const EXPORTER_LABEL: &[u8] = b"syncroh/2";
+/// The exporter label of the pairing transcript.
+pub const PAIR_EXPORTER_LABEL: &[u8] = b"syncroh/pair/1";
 
 /// Variants are matched to their size limit by index in [`frame_limit`]; append new ones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,8 +187,17 @@ pub enum FrameError {
 
 /// Encodes one message as a frame, refusing one over its limit.
 pub fn encode_frame(message: &Message) -> Result<Vec<u8>, FrameError> {
-    let body = postcard::to_allocvec(message).map_err(FrameError::Encode)?;
-    let limit = frame_limit(body[0]);
+    encode_frame_with(message, frame_limit)
+}
+
+/// Encodes any postcard value as a frame, refusing one over the limit `limit` gives for its
+/// first byte.
+pub(crate) fn encode_frame_with<T: Serialize>(
+    value: &T,
+    limit: impl Fn(u8) -> usize,
+) -> Result<Vec<u8>, FrameError> {
+    let body = postcard::to_allocvec(value).map_err(FrameError::Encode)?;
+    let limit = limit(*body.first().ok_or(FrameError::Empty)?);
     if body.len() > limit {
         return Err(FrameError::TooLarge {
             len: body.len(),
@@ -206,6 +219,15 @@ pub async fn write_frame(send: &mut SendStream, message: &Message) -> Result<(),
 /// checked against [`MAX_FRAME`], then against the message's own limit after its first byte,
 /// before the rest of the body is read.
 pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Message>, FrameError> {
+    read_frame_with(recv, frame_limit).await
+}
+
+/// [`read_frame`] for any postcard value, with `limit` giving the size limit for a body's
+/// first byte; no limit may exceed [`MAX_FRAME`].
+pub(crate) async fn read_frame_with<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    limit: impl Fn(u8) -> usize,
+) -> Result<Option<T>, FrameError> {
     let mut header = [0u8; 4];
     match recv.read_exact(&mut header).await {
         Ok(()) => {}
@@ -224,7 +246,7 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Message>, FrameE
     }
     let mut tag = [0u8; 1];
     recv.read_exact(&mut tag).await.map_err(read_error)?;
-    let limit = frame_limit(tag[0]);
+    let limit = limit(tag[0]);
     if len > limit {
         return Err(FrameError::TooLarge { len, limit });
     }

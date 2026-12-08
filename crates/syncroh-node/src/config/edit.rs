@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use iroh::EndpointAddr;
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::guard::GuardSettings;
 use syncroh_core::spec::parse_fingerprint;
@@ -98,6 +99,58 @@ pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedE
     })
 }
 
+/// Pins the cluster this device just joined (`syncroh device join`), keeping comments: sets
+/// `cluster.root`, and `cluster.id` when it differs from the root, in a file that pins no root
+/// yet, and lists `inviter`'s IP addresses under `[network.addresses]` (replacing an entry for
+/// the same EndpointId), so the device can reach the inviter to enroll without discovery.
+/// Returns the edited file, written only by [`PreparedEdit::commit`].
+pub fn prepare_joined_cluster(
+    path: &Path,
+    root: &Fingerprint,
+    cluster_id: &Fingerprint,
+    inviter: &EndpointAddr,
+) -> Result<PreparedEdit, ConfigError> {
+    prepare(path, |doc| {
+        let cluster = doc
+            .entry("cluster")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(EditRefusal::NotClusterTable)?;
+        if let Some(existing) = cluster.get("root").and_then(Item::as_str) {
+            let pinned = parse_fingerprint(existing).ok();
+            return Err(EditRefusal::RootExists(pinned, existing.to_owned()));
+        }
+        let id = format!("sha384:{cluster_id}");
+        match cluster.get("id").and_then(Item::as_str) {
+            Some(existing) if existing != id => {
+                return Err(EditRefusal::OtherClusterId(existing.to_owned()));
+            }
+            Some(_) => {}
+            None if cluster_id != root => {
+                cluster.insert("id", value(id));
+            }
+            None => {}
+        }
+        cluster.insert("root", value(format!("sha384:{root}")));
+        let addresses: toml_edit::Array = inviter.ip_addrs().map(ToString::to_string).collect();
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let network = doc
+            .entry("network")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(EditRefusal::NotNetworkTable)?;
+        let listed = network
+            .entry("addresses")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(EditRefusal::NotNetworkTable)?;
+        listed.insert(&crate::text::hex(inviter.id.as_bytes()), value(addresses));
+        Ok(())
+    })
+}
+
 /// Re-pins `cluster.root` to `root` after `syncroh root rotate`, keeping comments, and sets
 /// `cluster.id` to `cluster_id` unless the file already names it. Returns the edited file,
 /// written only by [`PreparedEdit::commit`].
@@ -159,6 +212,7 @@ pub fn prepare_new_config(
 enum EditRefusal {
     NotFolderList,
     NotClusterTable,
+    NotNetworkTable,
     RootExists(Option<Fingerprint>, String),
     OtherClusterId(String),
     Exists(String),
@@ -274,6 +328,10 @@ fn prepare(
         EditRefusal::NotClusterTable => ConfigError::Invalid {
             path: path.to_owned(),
             message: "`cluster` is not a table".to_owned(),
+        },
+        EditRefusal::NotNetworkTable => ConfigError::Invalid {
+            path: path.to_owned(),
+            message: "`network` or `network.addresses` is not a table".to_owned(),
         },
         EditRefusal::RootExists(Some(root), _) => ConfigError::RootExists {
             path: path.to_owned(),

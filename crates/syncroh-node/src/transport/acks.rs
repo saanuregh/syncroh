@@ -61,7 +61,7 @@ impl Shared {
         from: Option<Fingerprint>,
         ack: SignedAck,
     ) -> Result<bool, SessionError> {
-        ack.check(&self.cluster_id, &self.trust().spec)?;
+        ack.check(&self.cluster_id(), &self.trust().spec)?;
         let (store, stored) = (self.store.clone(), ack.clone());
         let trust = self.trust();
         let raised = blocking(move || {

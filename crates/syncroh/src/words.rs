@@ -5,6 +5,8 @@
 //! The 24 recovery words (decision 10): shown once by `init` and by `root rotate` for the new
 //! root, typed back when the root key is needed. They are only ever on the terminal or in a `--words-file` the user controls; the
 //! seed they encode is wiped after use and never stored. Typed words are never echoed.
+//!
+//! Also the hidden prompt for the 12 invite words of `device join --words`.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -19,6 +21,7 @@ use rustix::termios::{
 };
 use syncroh_node::keys;
 use syncroh_node::syncroh_core::crypto::{Seed, WORD_COUNT, seed_to_words, words_to_seed};
+use syncroh_node::syncroh_core::invite::INVITE_WORD_COUNT;
 #[cfg(unix)]
 use zeroize::Zeroize;
 use zeroize::Zeroizing;
@@ -65,6 +68,16 @@ pub fn recovery_seed(words_file: Option<&Path>, why: &str) -> Result<Seed> {
     io::stderr().flush()?;
     let line = read_hidden_line()?;
     parse_words(&line)
+}
+
+/// The invite words of `syncroh device join --words`, typed at the terminal and not shown.
+pub fn read_invite_words() -> Result<Zeroizing<String>> {
+    if !io::stdin().is_terminal() {
+        bail!("type the invite words in a terminal (they are not shown), or join with the link");
+    }
+    eprint!("Type the {INVITE_WORD_COUNT} invite words, separated by spaces (not shown): ");
+    io::stderr().flush()?;
+    read_hidden_line()
 }
 
 /// Reads one line from the terminal with echo off. Backspace and Ctrl-U edit, Enter ends,

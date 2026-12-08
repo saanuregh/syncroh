@@ -92,7 +92,7 @@ impl Engine {
                 .collect();
             let signed = SignedAck::sign(
                 &self.key,
-                &self.cluster_id,
+                &self.transport.cluster_id(),
                 id.clone(),
                 epoch,
                 now().as_secs(),

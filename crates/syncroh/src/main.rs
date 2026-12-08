@@ -19,6 +19,7 @@ mod commands;
 mod daemon;
 mod folder;
 mod init;
+mod invite;
 mod paths;
 mod proposals;
 mod root;
@@ -71,6 +72,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Trash(command) => commands::trash(&paths, command),
         Command::Store(command) => commands::store(&paths, command),
     }
+}
+
+/// Asks `question` on the terminal and fails with `not_done` unless the answer is yes; without
+/// a terminal it fails, naming `flag`, which answers it in advance.
+fn confirm(question: &str, not_done: &str, flag: &str) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("{not_done}: confirm in a terminal, or pass {flag}");
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        anyhow::bail!("{not_done}");
+    }
+    Ok(())
 }
 
 fn print_line(line: std::fmt::Arguments<'_>) {

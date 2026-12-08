@@ -57,6 +57,10 @@ pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
             }
             Ok(())
         }
+        DeviceCommand::Invite { name, folders } => crate::invite::invite(paths, &name, folders),
+        DeviceCommand::Join { link, words, root } => {
+            crate::invite::join(paths, link.as_deref(), words, root.as_deref())
+        }
         DeviceCommand::Remove { name } => {
             applied(request(
                 paths,

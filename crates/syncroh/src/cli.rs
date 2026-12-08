@@ -106,6 +106,27 @@ pub enum DeviceCommand {
     List,
     /// Remove a device from the cluster spec and apply it
     Remove { name: String },
+    /// Invite a new device by name (admin only): prints a link, 12 words and a QR code,
+    /// valid for one use within 10 minutes
+    Invite {
+        /// The new device's name in the cluster spec
+        name: String,
+        /// A folder to share with the new device; repeat for more
+        #[arg(long = "folder", value_name = "ID")]
+        folders: Vec<String>,
+    },
+    /// Join a cluster with an invite from an admin device, on a device in no cluster yet
+    #[command(group = clap::ArgGroup::new("invite").required(true).args(["link", "words"]))]
+    Join {
+        /// The invite link (syncroh://join?...)
+        link: Option<String>,
+        /// Type the 12 invite words instead (not shown); then confirm the cluster's root
+        #[arg(long)]
+        words: bool,
+        /// With --words: the root fingerprint (sha384:...) to accept without asking
+        #[arg(long, requires = "words", value_name = "FINGERPRINT")]
+        root: Option<String>,
+    },
 }
 
 /// What to do with the device key instead of printing its entry

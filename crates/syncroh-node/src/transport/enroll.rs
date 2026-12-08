@@ -56,7 +56,7 @@ use syncroh_core::log::{Entry, Log, LogError, LogHash};
 
 use super::log_sync::{Intake, read_heads};
 use super::session::{Session, accept_stream, exporter, go_live, read_hello, start_link};
-use super::{SessionError, Shared, blocking};
+use super::{ClusterIdentity, SessionError, Shared, blocking};
 use crate::protocol::{
     Message, Party, Role, Transcript, read_frame, sign_enrolling_hello, sign_hello, verify_hello,
     write_frame,
@@ -66,6 +66,7 @@ pub(super) async fn accept(
     shared: &Arc<Shared>,
     conn: &Connection,
 ) -> Result<Session, SessionError> {
+    let cluster = pinned(shared)?;
     let peer_id = conn.remote_id();
     let own_id = *shared.endpoint.id().as_bytes();
     let exporter = exporter(conn)?;
@@ -83,7 +84,7 @@ pub(super) async fn accept(
             endpoint_id: own_id,
             device: shared.device,
         },
-        cluster_id: shared.cluster_id,
+        cluster_id: cluster.id,
     };
     let dialer_key = verify_hello(&theirs, &transcript, Role::Dialer)?;
     let hello =
@@ -95,12 +96,13 @@ pub(super) async fn accept(
         role: Role::Dialer,
         protocol: theirs.protocol,
     };
-    receive_log(shared, conn, peer, send, recv).await
+    receive_log(shared, cluster, conn, peer, send, recv).await
 }
 
 /// The dialing side of enrollment, toward a member at the other end of `conn`: see the module
 /// docs.
 pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Session, SessionError> {
+    let cluster = pinned(shared)?;
     let exporter = exporter(conn)?;
     let mut transcript = Transcript {
         exporter,
@@ -113,7 +115,7 @@ pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Sess
             // Unknown until the acceptor's hello; the variant transcript ignores it.
             device: shared.device,
         },
-        cluster_id: shared.cluster_id,
+        cluster_id: cluster.id,
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = sign_enrolling_hello(&shared.identity, &transcript).map_err(SessionError::Sign)?;
@@ -127,7 +129,15 @@ pub(super) async fn dial(shared: &Arc<Shared>, conn: &Connection) -> Result<Sess
         role: Role::Acceptor,
         protocol: theirs.protocol,
     };
-    receive_log(shared, conn, peer, send, recv).await
+    receive_log(shared, cluster, conn, peer, send, recv).await
+}
+
+/// The cluster this device pinned; a device that pins none yet (it joins one with
+/// `syncroh device join`) takes part in no enrollment.
+fn pinned(shared: &Shared) -> Result<ClusterIdentity, SessionError> {
+    shared.cluster().ok_or(SessionError::EnrollmentRefused(
+        "this device pins no cluster root yet",
+    ))
 }
 
 /// The other side of an enrollment connection, its hello verified.
@@ -144,6 +154,7 @@ struct Peer {
 /// request for everything.
 async fn receive_log(
     shared: &Arc<Shared>,
+    cluster: ClusterIdentity,
     conn: &Connection,
     peer: Peer,
     mut send: SendStream,
@@ -161,7 +172,7 @@ async fn receive_log(
     let Some(Message::LogRequest { have: None }) = read_frame(&mut recv).await? else {
         return Err(SessionError::Unexpected("expected an empty log request"));
     };
-    let (log, entries) = read_log(&mut recv, shared.root, shared.cluster_id).await?;
+    let (log, entries) = read_log(&mut recv, cluster.root, cluster.id).await?;
 
     let hashes: Vec<LogHash> = entries.iter().map(Entry::hash).collect::<Result<_, _>>()?;
     if heads.iter().any(|head| !hashes.contains(head)) {
