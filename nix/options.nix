@@ -13,6 +13,9 @@ let
 
   dropNulls = lib.filterAttrs (_: value: value != null);
 
+  # The daemon's `[ui] address` default (crates/syncroh-node/src/config/ui.rs).
+  defaultUiAddress = "127.0.0.1:7317";
+
   folderType = types.submodule {
     options = {
       path = mkOption {
@@ -195,6 +198,34 @@ in
       };
     };
 
+    ui = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description =
+          if systemService then
+            ''
+              Serve the web UI on `ui.address`, on this machine only. Get a one-time login link
+              with `sudo -u syncroh syncroh --system ui --print`; any local user can reach the
+              port, but only a login link opens a session.
+            ''
+          else
+            ''
+              Serve the web UI on `ui.address`, on this machine only. `syncroh ui` opens it with a
+              one-time login link.
+            '';
+      };
+      address = mkOption {
+        type = types.str;
+        default = defaultUiAddress;
+        example = "127.0.0.1:7318";
+        description = ''
+          Loopback `ip:port` of the web UI; the daemon refuses any other address. Give each
+          daemon on one machine its own port.
+        '';
+      };
+    };
+
     extraSettings = mkOption {
       type = toml.type;
       default = { };
@@ -206,49 +237,62 @@ in
   # settings that differ between a system and a user daemon.
   settings =
     cfg: device:
-    lib.recursiveUpdate {
-      device = {
-        name = cfg.deviceName;
-      }
-      // device;
-      cluster = {
-        root = cfg.clusterRoot;
-      }
-      // lib.optionalAttrs (cfg.clusterId != null) { id = cfg.clusterId; };
-      network = {
-        inherit (cfg.network) relays port;
-        local_discovery = cfg.network.localDiscovery;
-      }
-      // lib.optionalAttrs (cfg.network.addresses != { }) { inherit (cfg.network) addresses; };
-      folder = lib.mapAttrsToList (
-        id: folder:
-        dropNulls {
-          inherit id;
-          inherit (folder) path ignore;
-          trash_days = folder.trashDays;
-          mtime_tolerance_s = folder.mtimeToleranceS;
-          delete_guard =
-            let
-              guard = dropNulls {
-                inherit (folder.deleteGuard) percent;
-                min_files = folder.deleteGuard.minFiles;
-                window_s = folder.deleteGuard.windowS;
-              };
-            in
-            if guard == { } then null else guard;
+    let
+      # Written only when it differs from the daemon's defaults.
+      ui =
+        lib.optionalAttrs (!cfg.ui.enable) { enable = false; }
+        // lib.optionalAttrs (cfg.ui.address != defaultUiAddress) { inherit (cfg.ui) address; };
+    in
+    lib.recursiveUpdate (
+      {
+        device = {
+          name = cfg.deviceName;
         }
-      ) cfg.folders;
-    } cfg.extraSettings;
+        // device;
+        cluster = {
+          root = cfg.clusterRoot;
+        }
+        // lib.optionalAttrs (cfg.clusterId != null) { id = cfg.clusterId; };
+        network = {
+          inherit (cfg.network) relays port;
+          local_discovery = cfg.network.localDiscovery;
+        }
+        // lib.optionalAttrs (cfg.network.addresses != { }) { inherit (cfg.network) addresses; };
+        folder = lib.mapAttrsToList (
+          id: folder:
+          dropNulls {
+            inherit id;
+            inherit (folder) path ignore;
+            trash_days = folder.trashDays;
+            mtime_tolerance_s = folder.mtimeToleranceS;
+            delete_guard =
+              let
+                guard = dropNulls {
+                  inherit (folder.deleteGuard) percent;
+                  min_files = folder.deleteGuard.minFiles;
+                  window_s = folder.deleteGuard.windowS;
+                };
+              in
+              if guard == { } then null else guard;
+          }
+        ) cfg.folders;
+      }
+      // lib.optionalAttrs (ui != { }) { inherit ui; }
+    ) cfg.extraSettings;
 
   generate = toml.generate "syncroh.toml";
 
   # Settings that take effect only after a restart (the daemon reloads the rest on SIGHUP).
   restartTrigger =
     settings:
-    builtins.toJSON {
-      inherit (settings) cluster;
-      network = settings.network or { };
-      key_file = settings.device.key_file or null;
-      key_backend = settings.device.key_backend or null;
-    };
+    builtins.toJSON (
+      {
+        inherit (settings) cluster;
+        network = settings.network or { };
+        key_file = settings.device.key_file or null;
+        key_backend = settings.device.key_backend or null;
+      }
+      # Only when set, so the triggers of configs without `[ui]` stay as they were.
+      // lib.optionalAttrs (settings ? ui) { inherit (settings) ui; }
+    );
 }

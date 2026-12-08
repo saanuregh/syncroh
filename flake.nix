@@ -46,7 +46,15 @@
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           commonArgs = {
             pname = "syncroh";
-            src = craneLib.cleanCargoSource ./.;
+            # The Cargo sources, plus the web UI's script and stylesheet, which the node crate
+            # embeds with include_str!.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                (craneLib.fileset.commonCargoSources ./.)
+                ./crates/syncroh-node/src/ui/assets
+              ];
+            };
             strictDeps = true;
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;

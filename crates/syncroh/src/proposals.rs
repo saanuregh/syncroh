@@ -8,13 +8,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use syncroh_node::api::{Command, ProposalRow, Reply, fingerprint_text};
-use syncroh_node::syncroh_core::log::EntryBody;
-use syncroh_node::syncroh_core::spec::{ClusterSpec, FINGERPRINT_PREFIX};
+use syncroh_node::api::{Command, ProposalRow, Reply};
+use syncroh_node::spec_text::proposal_changes;
+use syncroh_node::syncroh_core::spec::FINGERPRINT_PREFIX;
 
 use crate::client::{request, unexpected};
 use crate::paths::Paths;
-use crate::spec_dir;
 
 /// Hex digits of a proposal id that `cluster proposals` shows.
 const SHORT_ID: usize = 12;
@@ -36,7 +35,7 @@ pub fn list(paths: &Paths) -> Result<()> {
             row.approvals,
             row.required,
             remaining(row.expires_s),
-            summary(&changes(&head, &row.body))
+            summary(&proposal_changes(&head, &row.body))
         );
     }
     Ok(())
@@ -62,7 +61,7 @@ pub fn approve(paths: &Paths, id: &str) -> Result<()> {
         row.proposer,
         row.signers.join(", ")
     );
-    for line in changes(&head, &row.body) {
+    for line in proposal_changes(&head, &row.body) {
         out!("  {line}");
     }
     match request(paths, Command::ProposalApprove { id: row.id })? {
@@ -103,24 +102,6 @@ fn hex_id(row: &ProposalRow) -> String {
 
 fn short_id(row: &ProposalRow) -> String {
     hex_id(row).chars().take(SHORT_ID).collect()
-}
-
-/// The proposed change as `cluster diff` lines against the head it builds on.
-fn changes(head: &ClusterSpec, body: &EntryBody) -> Vec<String> {
-    match body {
-        EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => {
-            spec_dir::diff(head, spec)
-        }
-        EntryBody::AdminRevoke { device } => {
-            let name = head
-                .devices
-                .iter()
-                .find(|entry| entry.fingerprint == *device)
-                .map_or_else(|| fingerprint_text(device), |entry| entry.name.clone());
-            vec![format!("- admin certificate of {name}")]
-        }
-        other => vec![other.kind().to_owned()],
-    }
 }
 
 fn summary(lines: &[String]) -> String {

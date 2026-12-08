@@ -51,6 +51,8 @@ zbus-secret-service-keyring-store = { version = "=1.0.1", default-features = fal
 secret-service = { version = "=5.2.0", default-features = false }
 data-encoding = "=2.11.1"
 qrcode = { version = "=0.15.0", default-features = false }
+axum = { version = "=0.8.9", default-features = false }
+futures-util = { version = "=0.3.34", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

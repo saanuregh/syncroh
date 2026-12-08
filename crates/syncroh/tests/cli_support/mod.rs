@@ -79,7 +79,8 @@ impl Device {
 
     /// `syncroh.toml` without `[cluster]`, for `init` to complete. `key_file` and the peers'
     /// (EndpointId, port) pairs are optional. The key stays in a file (`key_backend =
-    /// "file"`), so no test touches the OS keychain of the user running it.
+    /// "file"`), so no test touches the OS keychain of the user running it, and the web UI is
+    /// off, so no test daemon listens on the default UI port.
     pub fn write_config(&self, key_file: Option<&Path>, peers: &[(&str, u16)], root: Option<&str>) {
         let mut text = format!(
             "# test device\n[device]\nname = {:?}\nkey_backend = \"file\"\n",
@@ -91,6 +92,7 @@ impl Device {
         if let Some(root) = root {
             text += &format!("\n[cluster]\nroot = {root:?}\n");
         }
+        text += "\n[ui]\nenable = false\n";
         text += &format!(
             "\n[network]\nrelays = \"none\"\nlocal_discovery = false\nport = {}\n",
             self.port

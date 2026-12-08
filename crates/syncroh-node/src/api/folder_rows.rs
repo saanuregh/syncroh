@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use syncroh_core::crypto::Fingerprint;
 use syncroh_core::guard::DeleteSource;
 use syncroh_core::log::Log;
 use syncroh_core::planner::PauseReason;
@@ -24,12 +25,7 @@ pub(super) async fn folder_rows_of(
 ) -> Result<Vec<FolderRow>, ApiError> {
     let effective = log.map(Log::current_spec);
     let copies = node.conflict_copies().await.map_err(failed)?;
-    let mut heard = BTreeMap::new();
-    for folder in &status.folders {
-        let acks = node.folder_acks(&folder.id).await.map_err(failed)?;
-        let acks: BTreeMap<_, _> = acks.iter().map(|ack| (ack.acker, ack.heard_s)).collect();
-        heard.insert(folder.id.clone(), acks);
-    }
+    let heard = acks_by_folder(node, status).await?;
     Ok(status
         .folders
         .iter()
@@ -57,7 +53,7 @@ pub(super) async fn folder_rows_of(
                 .into_iter()
                 .map(|(name, heard_s)| MemberHeard { name, heard_s })
                 .collect();
-            let names = |devices: &[syncroh_core::crypto::Fingerprint]| -> Vec<String> {
+            let names = |devices: &[Fingerprint]| -> Vec<String> {
                 devices
                     .iter()
                     .filter_map(|device| {
@@ -85,6 +81,20 @@ pub(super) async fn folder_rows_of(
             }
         })
         .collect())
+}
+
+/// When each member of each running folder last acknowledged it (Unix seconds), by folder.
+pub(super) async fn acks_by_folder(
+    node: &Node,
+    status: &NodeStatus,
+) -> Result<BTreeMap<String, BTreeMap<Fingerprint, u64>>, ApiError> {
+    let mut heard = BTreeMap::new();
+    for folder in &status.folders {
+        let acks = node.folder_acks(&folder.id).await.map_err(failed)?;
+        let acks: BTreeMap<_, _> = acks.iter().map(|ack| (ack.acker, ack.heard_s)).collect();
+        heard.insert(folder.id.clone(), acks);
+    }
+    Ok(heard)
 }
 
 /// The members compaction waits on. A send-only member never acknowledges what it holds out
@@ -115,18 +125,23 @@ fn path_sample(detail: &Detail) -> PathSample {
     }
 }
 
+/// [`FolderRow::state`] of a running folder.
+pub(crate) const RUNNING: &str = "running";
+/// [`FolderRow::state`] while the delete guard holds this device's deletes.
+pub(crate) const HELD_LOCAL: &str = "paused: the delete guard holds local deletes";
+/// [`FolderRow::state`] while the delete guard holds deletes from other devices.
+pub(crate) const HELD_INCOMING: &str = "paused: the delete guard holds incoming deletes";
+/// [`FolderRow::state`] while the folder's `.syncroh` marker is missing.
+pub(crate) const MARKER_MISSING: &str = "paused: the .syncroh marker is missing";
+
 fn folder_state(state: &FolderState) -> String {
     match state {
-        FolderState::Running => "running".to_owned(),
-        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Local)) => {
-            "paused: the delete guard holds local deletes".to_owned()
-        }
+        FolderState::Running => RUNNING.to_owned(),
+        FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Local)) => HELD_LOCAL.to_owned(),
         FolderState::Paused(PauseReason::DeleteGuard(DeleteSource::Incoming)) => {
-            "paused: the delete guard holds incoming deletes".to_owned()
+            HELD_INCOMING.to_owned()
         }
-        FolderState::Paused(PauseReason::MarkerMissing) => {
-            "paused: the .syncroh marker is missing".to_owned()
-        }
+        FolderState::Paused(PauseReason::MarkerMissing) => MARKER_MISSING.to_owned(),
         FolderState::Paused(PauseReason::ClonedIdentity) => {
             "stopped: another device signs with this device's identity".to_owned()
         }

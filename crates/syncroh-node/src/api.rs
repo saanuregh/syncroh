@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The local API (decision 40): how the CLI, and later a web UI or app, talk to the running
-//! daemon.
+//! The local API (decision 40): how the CLI talks to the running daemon; the web UI (`crate::ui`)
+//! calls the same handlers in-process.
 //!
 //! - Transport: a Unix socket, by default `$XDG_RUNTIME_DIR/syncroh/api.sock`, and
 //!   `/run/syncroh/api.sock` for the system service. The socket is mode 0600 inside a
@@ -31,18 +31,18 @@
 pub mod server;
 
 #[cfg(unix)]
-mod folder_rows;
+pub(crate) mod folder_rows;
 #[cfg(unix)]
-mod handlers;
+pub(crate) mod handlers;
 #[cfg(unix)]
 mod pairing;
 #[cfg(unix)]
 mod proposals;
 
 mod client;
+mod frames;
 
 use std::fmt;
-use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -51,11 +51,14 @@ use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::spec::ClusterSpec;
 
 pub use client::{ClientError, EventStream, call, subscribe};
+pub use frames::{read_frame, write_frame};
+#[cfg(unix)]
+pub(crate) use frames::{read_frame_async, write_frame_async};
 #[cfg(unix)]
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 15;
+pub const API_VERSION: u32 = 16;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -201,6 +204,9 @@ pub enum Command {
     DeviceJoinConfirm {
         root: String,
     },
+    /// A one-time login link for the web UI ([`Reply::UiLogin`]): valid for one use within two
+    /// minutes. Refused while the daemon serves no UI.
+    UiLogin,
 }
 
 /// A coarse change notice after [`Command::Subscribe`] (M3 decision 9); clients refetch what
@@ -353,6 +359,10 @@ pub enum Reply {
         /// The inviting device's fingerprint.
         inviter: String,
     },
+    /// For [`Command::UiLogin`]. Secret until used: give it to the user's browser only.
+    UiLogin {
+        url: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +396,9 @@ pub struct StatusReply {
     pub log_entries: usize,
     /// Whether `syncroh.toml` pins a cluster root; a device that pins none can only join one.
     pub in_cluster: bool,
+    /// Why the web UI is not served although `[ui] enable` is on, such as its address being in
+    /// use.
+    pub ui_warning: Option<String>,
 }
 
 /// The log size from which `status` suggests `cluster snapshot`.
@@ -400,6 +413,9 @@ pub struct DeviceRow {
     pub admin: bool,
     pub this_device: bool,
     pub connected: bool,
+    /// The newest acknowledgement this device holds from it for any folder they share (Unix
+    /// seconds, its signing time capped at this device's clock); `None` when never heard.
+    pub heard_s: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -518,77 +534,4 @@ pub struct ReloadSummary {
 /// `sha384:` and the hex digits, as `cluster.toml` writes a fingerprint.
 pub fn fingerprint_text(fingerprint: &Fingerprint) -> String {
     format!("sha384:{fingerprint}")
-}
-
-/// Encodes one frame.
-pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
-    let body = postcard::to_allocvec(value).map_err(io::Error::other)?;
-    let len = frame_len(body.len())?;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    writer.write_all(&frame)?;
-    writer.flush()
-}
-
-/// Decodes one frame of at most [`MAX_API_FRAME`] bytes.
-pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> io::Result<T> {
-    let mut len = [0u8; 4];
-    reader.read_exact(&mut len)?;
-    let len = check_len(u32::from_be_bytes(len))?;
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    decode(&body)
-}
-
-fn frame_len(len: usize) -> io::Result<u32> {
-    if len > MAX_API_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("a {len}-byte API message exceeds the {MAX_API_FRAME}-byte limit"),
-        ));
-    }
-    Ok(len as u32)
-}
-
-fn check_len(len: u32) -> io::Result<usize> {
-    let len = len as usize;
-    frame_len(len)?;
-    Ok(len)
-}
-
-fn decode<T: for<'de> Deserialize<'de>>(body: &[u8]) -> io::Result<T> {
-    let (value, rest) = postcard::take_from_bytes(body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if !rest.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "API message has trailing bytes",
-        ));
-    }
-    Ok(value)
-}
-
-/// Reads a whole frame from an async stream (the daemon's side).
-#[cfg(unix)]
-pub(crate) async fn read_frame_async<T: for<'de> Deserialize<'de>>(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> io::Result<T> {
-    use tokio::io::AsyncReadExt;
-    let len = check_len(reader.read_u32().await?)?;
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
-    decode(&body)
-}
-
-#[cfg(unix)]
-pub(crate) async fn write_frame_async<T: Serialize>(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    value: &T,
-) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut frame = Vec::new();
-    write_frame(&mut frame, value)?;
-    writer.write_all(&frame).await?;
-    writer.flush().await
 }

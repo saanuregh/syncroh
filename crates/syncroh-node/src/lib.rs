@@ -16,10 +16,13 @@ pub mod proposals;
 pub mod protocol;
 pub mod scan;
 pub mod spec_rules;
+pub mod spec_text;
 pub mod storage;
 pub mod store;
 pub mod text;
 pub mod transfer;
 pub mod transport;
+#[cfg(unix)]
+pub mod ui;
 
 pub use node::{Node, NodeError, NodeOptions};

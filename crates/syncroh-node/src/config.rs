@@ -36,11 +36,13 @@ use syncroh_core::spec::parse_fingerprint;
 use crate::transport::Relays;
 
 mod edit;
+mod ui;
 
 pub use edit::{
     PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_joined_cluster,
     prepare_new_config, prepare_rotated_root, remove_folder,
 };
+pub use ui::{DEFAULT_UI_ADDRESS, UiSettings};
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
 pub const DEFAULT_MTIME_TOLERANCE_S: u64 = 2;
@@ -98,6 +100,7 @@ pub struct Config {
     pub cluster_id: Option<Fingerprint>,
     pub network: NetworkSettings,
     pub folders: Vec<FolderConfig>,
+    pub ui: UiSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +208,8 @@ struct RawConfig {
     network: RawNetwork,
     #[serde(default, rename = "folder")]
     folders: Vec<RawFolder>,
+    #[serde(default)]
+    ui: ui::RawUi,
 }
 
 #[derive(Deserialize)]
@@ -391,6 +396,7 @@ impl RawConfig {
             .iter()
             .map(|(id, addrs)| parse_address(id, addrs).map_err(&invalid))
             .collect::<Result<_, _>>()?;
+        let ui = self.ui.validate().map_err(&invalid)?;
         let mut ids = BTreeSet::new();
         let mut roots: Vec<(String, PathBuf)> = Vec::new();
         let mut folders = Vec::with_capacity(self.folders.len());
@@ -460,6 +466,7 @@ impl RawConfig {
                 addresses,
             },
             folders,
+            ui,
         })
     }
 }

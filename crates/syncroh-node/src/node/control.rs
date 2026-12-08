@@ -231,6 +231,9 @@ impl Engine {
         if config.network != self.config.network {
             outcome.needs_restart.push("network");
         }
+        if config.ui != self.config.ui {
+            outcome.needs_restart.push("ui");
+        }
         let old: BTreeMap<String, FolderConfig> = self
             .config
             .folders
@@ -284,6 +287,7 @@ impl Engine {
             cluster_id: self.config.cluster_id,
             network: self.config.network.clone(),
             folders: config.folders,
+            ui: self.config.ui.clone(),
         };
         self.dial_missing();
         outcome

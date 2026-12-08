@@ -62,6 +62,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Run => daemon::run(&paths),
         Command::Status { verbose, watch } => status::status(&paths, verbose, watch),
         Command::Sync => commands::sync(&paths),
+        Command::Ui { print } => commands::ui(&paths, print),
         Command::Device(command) => commands::device(&paths, command),
         Command::Folder(command) => folder::folder(&paths, command),
         Command::Cluster(command) => cluster::cluster(&paths, command),

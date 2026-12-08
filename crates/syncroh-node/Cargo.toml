@@ -35,6 +35,9 @@ data-encoding.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "net"] }
+axum = { workspace = true, features = ["http1", "tokio", "form", "query"] }
+futures-util.workspace = true
+qrcode = { workspace = true, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { workspace = true, features = ["rt-async-io-crypto-rust"] }

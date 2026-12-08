@@ -72,6 +72,9 @@ fn print_status(paths: &Paths, verbose: bool) -> Result<()> {
              `cluster apply`"
         );
     }
+    if let Some(warning) = &status.ui_warning {
+        out!("warning: {warning}; the daemon runs without its web UI");
+    }
     if status.competing_root_rotations {
         out!("warning: competing root rotations; cluster changes are frozen");
     }

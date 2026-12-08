@@ -97,6 +97,7 @@ async fn daemon(paths: &Paths) -> Result<()> {
         warn!(error = %syncroh_node::text::error_chain(&error), "recording the device key backend");
     }
     let node = Arc::new(node);
+    let ui = syncroh_node::ui::start(&node).await;
     info!(
         device = %node.device(),
         endpoint = %node.endpoint_id(),
@@ -122,6 +123,7 @@ async fn daemon(paths: &Paths) -> Result<()> {
     serve(&listener, node.clone(), signals).await;
 
     info!("stopping");
+    ui.stop().await;
     notify(&[sd_notify::NotifyState::Stopping]);
     drop(listener);
     match Arc::try_unwrap(node) {

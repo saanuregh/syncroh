@@ -67,6 +67,13 @@ pub enum Command {
     },
     /// Scan every folder, pull from every connected peer, and wait until that work is done
     Sync,
+    /// Open the daemon's web UI in a browser with a one-time login link (one use, 2 minutes)
+    Ui {
+        /// Only print the link, for a browser elsewhere, such as through an ssh tunnel to the
+        /// UI's port
+        #[arg(long)]
+        print: bool,
+    },
     #[command(subcommand)]
     Device(DeviceCommand),
     #[command(subcommand)]

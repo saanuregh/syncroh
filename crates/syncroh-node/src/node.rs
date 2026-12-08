@@ -143,6 +143,9 @@ pub struct Node {
     /// Serializes config edits with the reload that follows, so no edit is lost.
     editing: Mutex<()>,
     events: broadcast::Sender<crate::api::Event>,
+    /// The web UI's sign-in state; [`crate::ui::start`] serves it.
+    #[cfg(unix)]
+    ui: Arc<crate::ui::UiState>,
 }
 
 /// What [`Node::sync_once`] left unfinished.
@@ -210,6 +213,8 @@ impl Node {
             .map(|(root, id)| ClusterIdentity { root, id });
         let name = config.device.name.clone();
         let network = config.network.clone();
+        #[cfg(unix)]
+        let ui = Arc::new(crate::ui::UiState::new(config.ui.clone()));
         let locator = locator::Locator::default();
         let (transport, events) = {
             let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
@@ -250,6 +255,8 @@ impl Node {
             applying: Mutex::new(()),
             editing: Mutex::new(()),
             events: events_sender,
+            #[cfg(unix)]
+            ui,
         })
     }
 
@@ -502,6 +509,11 @@ impl Node {
 
     pub(crate) fn pairing(&self) -> &Pairing {
         &self.pairing
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn ui(&self) -> &Arc<crate::ui::UiState> {
+        &self.ui
     }
 
     pub(crate) fn network(&self) -> &NetworkSettings {

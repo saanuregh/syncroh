@@ -102,6 +102,45 @@ pub fn sync(paths: &Paths) -> Result<()> {
 /// `device key` asks the daemon; when none runs, it reads the key from its backend itself,
 /// without ever creating one. A TPM-sealed key is readable only inside the service, so then it
 /// asks for the daemon instead.
+/// `syncroh ui`: asks the daemon for a one-time login link and opens it with the desktop's
+/// opener (`xdg-open`, or `open` on macOS); with `print`, only prints it.
+pub fn ui(paths: &Paths, print: bool) -> Result<()> {
+    let url = match request(paths, Command::UiLogin)? {
+        Reply::UiLogin { url } => url,
+        other => return Err(unexpected(other)),
+    };
+    if print {
+        out!("{url}");
+        return Ok(());
+    }
+    if cfg!(windows) {
+        bail!("syncroh ui opens a browser only on Linux and macOS; use --print");
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let opened = std::process::Command::new(opener)
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match opened {
+        Ok(status) if status.success() => {
+            out!("opened the web UI in your browser");
+            Ok(())
+        }
+        Ok(status) => bail!(
+            "{opener} failed ({status}); run `syncroh ui --print` and open the link within 2              minutes"
+        ),
+        Err(error) => bail!(
+            "could not run {opener}: {error}; run `syncroh ui --print` and open the link              within 2 minutes"
+        ),
+    }
+}
+
 fn device_key(paths: &Paths) -> Result<()> {
     if let Some(reply) = try_request(paths, Command::DeviceKey)? {
         let Reply::DeviceKey(key) = reply else {

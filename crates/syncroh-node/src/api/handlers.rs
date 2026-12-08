@@ -10,13 +10,15 @@
 //! from `PrepareSnapshot` and `Snapshot`. A change that needs more admins' approvals than this
 //! device's becomes a proposal (`proposals.rs`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use syncroh_core::crypto::Fingerprint;
 use syncroh_core::index::Kind;
 use syncroh_core::log::{Entry, Log, LogError};
 use syncroh_core::spec::ClusterSpec;
 
-use super::folder_rows::{folder_rows, folder_rows_of};
+use super::folder_rows::{acks_by_folder, folder_rows, folder_rows_of};
 use super::{
     ApiError, ClusterStatusReply, Command, ConflictRow, DeviceHeadRow, DeviceKey, DeviceRow,
     PAGE_BYTES, ReloadSummary, Reply, StatusReply, TrashRow, fingerprint_text,
@@ -27,13 +29,14 @@ use crate::node::{Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
 
-pub(super) type Answer = Result<Reply, ApiError>;
+pub(crate) type Answer = Result<Reply, ApiError>;
 
 pub(super) fn failed(error: impl std::error::Error + 'static) -> ApiError {
     ApiError::from_error(&error)
 }
 
-pub(super) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
+/// Answers one command; the web UI calls this in-process too.
+pub(crate) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
     match command {
         Command::Status => status(node).await,
         Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node))),
@@ -157,6 +160,9 @@ pub(super) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
         }
         Command::DeviceJoin { link_or_words } => super::pairing::join(node, &link_or_words).await,
         Command::DeviceJoinConfirm { root } => super::pairing::confirm(node, &root).await,
+        Command::UiLogin => Ok(Reply::UiLogin {
+            url: node.ui().login_url().map_err(ApiError::new)?,
+        }),
     }
 }
 
@@ -225,12 +231,20 @@ async fn status(node: &Node) -> Answer {
         pruned_history_conflict: node.history_conflict(),
         log_entries: log.map_or(0, |log| log.entries().count()),
         in_cluster: node.in_cluster(),
+        ui_warning: node.ui().warning(),
     }))
 }
 
 async fn device_list(node: &Node) -> Answer {
     let spec = log(node).await?.head_spec();
     let status = node_status(node).await?;
+    let mut heard: BTreeMap<Fingerprint, u64> = BTreeMap::new();
+    for acks in acks_by_folder(node, &status).await?.into_values() {
+        for (device, at) in acks {
+            let newest = heard.entry(device).or_default();
+            *newest = (*newest).max(at);
+        }
+    }
     let rows = spec
         .devices
         .iter()
@@ -245,6 +259,7 @@ async fn device_list(node: &Node) -> Answer {
                 .peers
                 .iter()
                 .any(|peer| peer.device == device.fingerprint),
+            heard_s: heard.get(&device.fingerprint).copied(),
         })
         .collect();
     Ok(Reply::Devices(rows))
