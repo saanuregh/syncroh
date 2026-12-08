@@ -23,7 +23,7 @@ use super::{AppState, node, states};
 use crate::api::handlers::handle;
 use crate::api::{ApiError, Command, DeviceRow, FolderRow, ProposalRow, Reply, StatusReply};
 use crate::node::Node;
-use crate::spec_text::proposal_changes;
+use crate::spec_text::{SpecChange, proposal_change_list};
 
 /// Everything the shell and most pages show, read through the API handlers.
 pub(super) struct Snapshot {
@@ -156,10 +156,15 @@ impl Snapshot {
 
     /// One line describing a proposal's change.
     pub(super) fn proposal_summary(&self, row: &ProposalRow) -> String {
-        let lines = self
+        let lines: Vec<String> = self
             .spec
             .as_ref()
-            .map(|head| proposal_changes(head, &row.body))
+            .map(|head| {
+                proposal_change_list(head, &row.body)
+                    .iter()
+                    .map(SpecChange::sentence)
+                    .collect()
+            })
             .unwrap_or_default();
         match lines.as_slice() {
             [] => "no changes".to_owned(),
@@ -282,9 +287,11 @@ fn overview_main(cx: &mut Cx<'_>) -> String {
         .filter(|folder| folder.pending_fetches > 0)
         .map(|folder| format!("{} fetching {}", folder.id, folder.pending_fetches))
         .collect();
-    if others > 0 {
-        summary.push(format!("{online} of {others} devices online"));
-    }
+    summary.push(if others == 0 {
+        "no other devices".to_owned()
+    } else {
+        format!("{online} of {others} other devices online")
+    });
     let mut out = format!(
         "<header class=\"top\"><h1>Overview</h1>{}<span class=\"sum lo\">{}</span><div \
          class=\"acts\"><button type=\"submit\" form=\"sync-form\" class=\"btn\" data-tip=\"Scan \

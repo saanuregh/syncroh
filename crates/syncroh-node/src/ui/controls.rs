@@ -13,7 +13,7 @@ use super::html::{Act, Confirm, Control, count, esc, span, token_field, url_part
 use super::rows::{Cx, device_folders, names_or};
 use super::states::{self, Held};
 use crate::api::{DeviceRow, FolderRow, ProposalRow};
-use crate::spec_text::proposal_changes;
+use crate::spec_text::{SpecChange, proposal_change_list};
 
 /// The folder's actions, in key order: send or apply held deletes (`r`), bring the files back
 /// or keep them (`x`), override (`o`) and share (`w`).
@@ -310,11 +310,16 @@ pub(super) fn approve_control(cx: &mut Cx<'_>, row: &ProposalRow) -> Control {
         );
     }
     let template = format!("t-approve-{id}");
-    let changes = cx
+    let changes: Vec<String> = cx
         .snapshot
         .spec
         .as_ref()
-        .map(|head| proposal_changes(head, &row.body))
+        .map(|head| {
+            proposal_change_list(head, &row.body)
+                .iter()
+                .map(SpecChange::sentence)
+                .collect()
+        })
         .unwrap_or_default();
     let token = cx.token;
     let left = row.expires_s.saturating_sub(cx.snapshot.now_s);

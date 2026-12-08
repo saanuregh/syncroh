@@ -36,7 +36,7 @@ kbd { font-size: 11px; line-height: 14px; color: var(--text2); background: var(-
   border-radius: 3px; padding: 0 4px; white-space: nowrap; }
 
 /* Shell: sidebar, page, key bar. */
-.app { position: relative; overflow-x: clip; display: grid; grid-template-columns: 184px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto;
+.app { position: relative; overflow: clip; display: grid; grid-template-columns: 184px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto;
   min-height: 100vh; }
 .side { grid-row: 1 / 3; display: flex; flex-direction: column; gap: 2px; padding: 12px 8px 8px; background: var(--side);
   border-right: 1px solid var(--line); position: sticky; top: 0; height: 100vh; }

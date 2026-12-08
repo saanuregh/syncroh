@@ -68,8 +68,25 @@
   function initialSelection() {
     const target = location.hash && document.getElementById(location.hash.slice(1));
     const row = target && target.matches('[data-row]') ? target : rows()[0];
+    rowKeys(row);
+  }
+
+  function rowKeys(row) {
     select(row, false);
     $('.keys .glob').replaceChildren(...keyItems(page().dataset.glob));
+  }
+
+  // While a dialog is open the key bar shows its keys, not the row's behind it.
+  const DIALOG_KEYS = {
+    confirm: 'Esc Cancel',
+    palette: '↑↓ Move|Enter Run|Esc Close',
+    help: 'Esc Close',
+  };
+
+  function showModal(dialog) {
+    dialog.showModal();
+    $('.keys .ctx').replaceChildren(...keyItems(DIALOG_KEYS[dialog.id]));
+    $('.keys .glob').replaceChildren();
   }
 
   // ----- Actions -----
@@ -107,7 +124,7 @@
 
   // ----- Dialogs -----
   function openDialog(dialog) {
-    dialog.showModal();
+    showModal(dialog);
     const first = $('[autofocus]', dialog) || $('[data-close]', dialog);
     if (first) first.focus();
   }
@@ -217,7 +234,7 @@
     $('input', dialog).value = '';
     paletteAt = 0;
     renderPalette();
-    dialog.showModal();
+    showModal(dialog);
     $('input', dialog).focus();
   }
 
@@ -407,7 +424,10 @@
   }
 
   for (const dialog of $$('dialog')) {
-    dialog.addEventListener('close', () => { if (swapWaiting) { swapWaiting = false; schedule(); } });
+    dialog.addEventListener('close', () => {
+      if (!$('dialog[open]')) rowKeys(selected());
+      if (swapWaiting) { swapWaiting = false; schedule(); }
+    });
   }
 
   // After the stream fails: a 401 means the daemon restarted (sign in again), anything else

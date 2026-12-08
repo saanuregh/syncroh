@@ -90,79 +90,334 @@ fn list(values: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// One line per change from `old` to `new`: `+` added, `-` removed, `~` changed.
+/// One change between two specs, or a proposal that is not a spec change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpecChange {
+    DeviceAdded {
+        name: String,
+        fingerprint: String,
+    },
+    DeviceRemoved {
+        name: String,
+    },
+    DeviceFingerprint {
+        name: String,
+        old: String,
+        new: String,
+    },
+    DeviceEndpoint {
+        name: String,
+        old: String,
+        new: String,
+    },
+    DeviceGroups {
+        name: String,
+        old: Vec<String>,
+        new: Vec<String>,
+    },
+    AdminAdded {
+        name: String,
+    },
+    AdminRemoved {
+        name: String,
+    },
+    FolderAdded {
+        folder: FolderEntry,
+    },
+    FolderRemoved {
+        id: String,
+    },
+    /// One of a folder's name lists, by its `cluster.toml` key.
+    FolderList {
+        id: String,
+        key: &'static str,
+        old: Vec<String>,
+        new: Vec<String>,
+    },
+    Approvals {
+        old: u32,
+        new: u32,
+    },
+    MinVersion {
+        old: u32,
+        new: u32,
+    },
+    AbsenceLimit {
+        old: u32,
+        new: u32,
+    },
+    PolicyAdded {
+        name: String,
+    },
+    PolicyChanged {
+        name: String,
+    },
+    PolicyRemoved {
+        name: String,
+    },
+    AdminCertRevoked {
+        name: String,
+    },
+    /// A log entry that changes no spec, by its kind.
+    Other {
+        kind: &'static str,
+    },
+}
+
+impl SpecChange {
+    /// The CLI line: `+` added, `-` removed, `~` changed.
+    pub fn line(&self) -> String {
+        match self {
+            Self::DeviceAdded { name, fingerprint } => format!("+ device {name} {fingerprint}"),
+            Self::DeviceRemoved { name } => format!("- device {name}"),
+            Self::DeviceFingerprint { name, old, new } => {
+                format!("~ device {name} fingerprint {old} -> {new}")
+            }
+            Self::DeviceEndpoint { name, old, new } => {
+                format!("~ device {name} endpoint_id {old} -> {new}")
+            }
+            Self::DeviceGroups { name, old, new } => {
+                format!("~ device {name} groups {} -> {}", list(old), list(new))
+            }
+            Self::AdminAdded { name } => format!("+ admin {name}"),
+            Self::AdminRemoved { name } => format!("- admin {name}"),
+            Self::FolderAdded { folder } => {
+                format!("+ folder {}{}", folder.id, folder_summary(folder))
+            }
+            Self::FolderRemoved { id } => format!("- folder {id}"),
+            Self::FolderList { id, key, old, new } => {
+                format!("~ folder {id} {key} {} -> {}", list(old), list(new))
+            }
+            Self::Approvals { old, new } => format!("~ approvals {old} -> {new}"),
+            Self::MinVersion { old, new } => format!("~ min_version {old} -> {new}"),
+            Self::AbsenceLimit { old, new } => format!("~ absence_limit_days {old} -> {new}"),
+            Self::PolicyAdded { name } => format!("+ policy {name}"),
+            Self::PolicyChanged { name } => format!("~ policy {name}"),
+            Self::PolicyRemoved { name } => format!("- policy {name}"),
+            Self::AdminCertRevoked { name } => format!("- admin certificate of {name}"),
+            Self::Other { kind } => (*kind).to_owned(),
+        }
+    }
+
+    /// A plain-English sentence for the web UI.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::DeviceAdded { name, .. } => format!("Add device {name}"),
+            Self::DeviceRemoved { name } => format!("Remove device {name}"),
+            Self::DeviceFingerprint { name, .. } => format!("Change {name}'s fingerprint"),
+            Self::DeviceEndpoint { name, .. } => format!("Change {name}'s endpoint ID"),
+            Self::DeviceGroups { name, old, new } => {
+                let (added, removed) = added_removed(old, new);
+                both(
+                    (!added.is_empty()).then(|| format!("Put {name} in {}", groups_phrase(&added))),
+                    (!removed.is_empty())
+                        .then(|| format!("Take {name} out of {}", groups_phrase(&removed))),
+                )
+            }
+            Self::AdminAdded { name } => format!("Make {name} an admin"),
+            Self::AdminRemoved { name } => format!("Remove {name} as an admin"),
+            Self::FolderAdded { folder } => {
+                let mut members = folder.devices.clone();
+                if !folder.groups.is_empty() {
+                    members.push(groups_phrase(&folder.groups.iter().collect::<Vec<_>>()));
+                }
+                let mut text = if members.is_empty() {
+                    format!("Add folder {}", folder.id)
+                } else {
+                    format!("Share {} with {}", folder.id, join(&members))
+                };
+                for (role, names) in [
+                    ("receive-only", &folder.receive_only),
+                    ("send-only", &folder.send_only),
+                ] {
+                    if !names.is_empty() {
+                        let verb = if names.len() == 1 { "is" } else { "are" };
+                        let _ = write!(text, "; {} {verb} {role}", join(names));
+                    }
+                }
+                text
+            }
+            Self::FolderRemoved { id } => format!("Stop sharing {id}"),
+            Self::FolderList { id, key, old, new } => {
+                let (added, removed) = added_removed(old, new);
+                let added = (!added.is_empty()).then_some(added);
+                let removed = (!removed.is_empty()).then_some(removed);
+                match *key {
+                    "devices" => both(
+                        added.map(|names| format!("Add {} to {id}", join(&names))),
+                        removed.map(|names| format!("Remove {} from {id}", join(&names))),
+                    ),
+                    "groups" => both(
+                        added.map(|names| format!("Add {} to {id}", groups_phrase(&names))),
+                        removed.map(|names| format!("Remove {} from {id}", groups_phrase(&names))),
+                    ),
+                    _ => {
+                        let role = key.replace('_', "-");
+                        both(
+                            added.map(|names| format!("Make {} {role} in {id}", join(&names))),
+                            removed.map(|names| {
+                                format!("Make {} no longer {role} in {id}", join(&names))
+                            }),
+                        )
+                    }
+                }
+            }
+            Self::Approvals { new, .. } => {
+                format!("Require {new} approval{}", if *new == 1 { "" } else { "s" })
+            }
+            Self::MinVersion { old, new } => {
+                let verb = if new > old { "Raise" } else { "Lower" };
+                format!("{verb} min_version to {new}")
+            }
+            Self::AbsenceLimit { new, .. } => {
+                format!(
+                    "Set the absence limit to {new} day{}",
+                    if *new == 1 { "" } else { "s" }
+                )
+            }
+            Self::PolicyAdded { name } => format!("Add policy {name}"),
+            Self::PolicyChanged { name } => format!("Change policy {name}"),
+            Self::PolicyRemoved { name } => format!("Remove policy {name}"),
+            Self::AdminCertRevoked { name } => format!("Revoke {name}'s admin certificate"),
+            Self::Other { kind } => {
+                let mut chars = kind.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().chain(chars).collect()
+                })
+            }
+        }
+    }
+}
+
+/// Names in `new` but not `old`, and in `old` but not `new`.
+fn added_removed<'a>(old: &'a [String], new: &'a [String]) -> (Vec<&'a String>, Vec<&'a String>) {
+    (
+        new.iter().filter(|name| !old.contains(name)).collect(),
+        old.iter().filter(|name| !new.contains(name)).collect(),
+    )
+}
+
+/// "group a" or "groups a and b".
+fn groups_phrase(names: &[&String]) -> String {
+    let plural = if names.len() == 1 { "" } else { "s" };
+    format!("group{plural} {}", join(names))
+}
+
+/// "a", "a and b", "a, b and c".
+fn join(names: &[impl AsRef<str>]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Two clauses as one sentence, the second starting lower-case.
+fn both(first: Option<String>, second: Option<String>) -> String {
+    match (first, second) {
+        (Some(first), Some(second)) => {
+            let mut chars = second.chars();
+            let lowered: String = chars
+                .next()
+                .map(|c| c.to_lowercase().chain(chars).collect())
+                .unwrap_or_default();
+            format!("{first} and {lowered}")
+        }
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => String::new(),
+    }
+}
+
+/// One line per change from `old` to `new`, as `cluster diff` prints them.
 pub fn diff(old: &ClusterSpec, new: &ClusterSpec) -> Vec<String> {
-    let mut lines = Vec::new();
+    changes(old, new).iter().map(SpecChange::line).collect()
+}
+
+/// The changes from `old` to `new`, in the order `cluster diff` prints them.
+pub fn changes(old: &ClusterSpec, new: &ClusterSpec) -> Vec<SpecChange> {
+    let mut out = Vec::new();
     let old_devices = by_name(&old.devices, |device| &device.name);
     let new_devices = by_name(&new.devices, |device| &device.name);
     for (name, device) in &new_devices {
         match old_devices.get(name) {
-            None => lines.push(format!(
-                "+ device {name} {}",
-                fingerprint_text(&device.fingerprint)
-            )),
-            Some(before) => device_changes(&mut lines, before, device),
+            None => out.push(SpecChange::DeviceAdded {
+                name: (*name).to_owned(),
+                fingerprint: fingerprint_text(&device.fingerprint),
+            }),
+            Some(before) => device_changes(&mut out, before, device),
         }
     }
     for name in old_devices
         .keys()
         .filter(|name| !new_devices.contains_key(*name))
     {
-        lines.push(format!("- device {name}"));
+        out.push(SpecChange::DeviceRemoved {
+            name: (*name).to_owned(),
+        });
     }
     for admin in new
         .admins
         .iter()
         .filter(|admin| !old.admins.contains(admin))
     {
-        lines.push(format!("+ admin {admin}"));
+        out.push(SpecChange::AdminAdded {
+            name: admin.clone(),
+        });
     }
     for admin in old
         .admins
         .iter()
         .filter(|admin| !new.admins.contains(admin))
     {
-        lines.push(format!("- admin {admin}"));
+        out.push(SpecChange::AdminRemoved {
+            name: admin.clone(),
+        });
     }
     let old_folders = by_name(&old.folders, |folder| &folder.id);
     let new_folders = by_name(&new.folders, |folder| &folder.id);
     for (id, folder) in &new_folders {
         match old_folders.get(id) {
-            None => lines.push(format!("+ folder {id}{}", folder_summary(folder))),
-            Some(before) => folder_changes(&mut lines, before, folder),
+            None => out.push(SpecChange::FolderAdded {
+                folder: (*folder).clone(),
+            }),
+            Some(before) => folder_changes(&mut out, before, folder),
         }
     }
     for id in old_folders
         .keys()
         .filter(|id| !new_folders.contains_key(*id))
     {
-        lines.push(format!("- folder {id}"));
+        out.push(SpecChange::FolderRemoved {
+            id: (*id).to_owned(),
+        });
     }
     if old.approvals != new.approvals {
-        lines.push(format!(
-            "~ approvals {} -> {}",
-            old.approvals, new.approvals
-        ));
+        out.push(SpecChange::Approvals {
+            old: old.approvals,
+            new: new.approvals,
+        });
     }
     if old.min_version != new.min_version {
-        lines.push(format!(
-            "~ min_version {} -> {}",
-            old.min_version, new.min_version
-        ));
+        out.push(SpecChange::MinVersion {
+            old: old.min_version,
+            new: new.min_version,
+        });
     }
     if old.absence_limit_days != new.absence_limit_days {
-        lines.push(format!(
-            "~ absence_limit_days {} -> {}",
-            old.absence_limit_days, new.absence_limit_days
-        ));
+        out.push(SpecChange::AbsenceLimit {
+            old: old.absence_limit_days,
+            new: new.absence_limit_days,
+        });
     }
     let old_policies = by_name(&old.policies, |policy| &policy.name);
     let new_policies = by_name(&new.policies, |policy| &policy.name);
     for (name, policy) in &new_policies {
-        match old_policies.get(name) {
-            None => lines.push(format!("+ policy {name}")),
+        let name = (*name).to_owned();
+        match old_policies.get(name.as_str()) {
+            None => out.push(SpecChange::PolicyAdded { name }),
             Some(before) if before.source != policy.source => {
-                lines.push(format!("~ policy {name}"));
+                out.push(SpecChange::PolicyChanged { name });
             }
             Some(_) => {}
         }
@@ -171,9 +426,11 @@ pub fn diff(old: &ClusterSpec, new: &ClusterSpec) -> Vec<String> {
         .keys()
         .filter(|name| !new_policies.contains_key(*name))
     {
-        lines.push(format!("- policy {name}"));
+        out.push(SpecChange::PolicyRemoved {
+            name: (*name).to_owned(),
+        });
     }
-    lines
+    out
 }
 
 fn by_name<T>(items: &[T], name: impl Fn(&T) -> &String) -> BTreeMap<&str, &T> {
@@ -183,28 +440,28 @@ fn by_name<T>(items: &[T], name: impl Fn(&T) -> &String) -> BTreeMap<&str, &T> {
         .collect()
 }
 
-fn device_changes(lines: &mut Vec<String>, before: &DeviceEntry, after: &DeviceEntry) {
+fn device_changes(out: &mut Vec<SpecChange>, before: &DeviceEntry, after: &DeviceEntry) {
     let name = &after.name;
     if before.fingerprint != after.fingerprint {
-        lines.push(format!(
-            "~ device {name} fingerprint {} -> {}",
-            fingerprint_text(&before.fingerprint),
-            fingerprint_text(&after.fingerprint)
-        ));
+        out.push(SpecChange::DeviceFingerprint {
+            name: name.clone(),
+            old: fingerprint_text(&before.fingerprint),
+            new: fingerprint_text(&after.fingerprint),
+        });
     }
     if before.endpoint_id != after.endpoint_id {
-        lines.push(format!(
-            "~ device {name} endpoint_id {} -> {}",
-            hex(&before.endpoint_id),
-            hex(&after.endpoint_id)
-        ));
+        out.push(SpecChange::DeviceEndpoint {
+            name: name.clone(),
+            old: hex(&before.endpoint_id),
+            new: hex(&after.endpoint_id),
+        });
     }
     if before.groups != after.groups {
-        lines.push(format!(
-            "~ device {name} groups {} -> {}",
-            list(&before.groups),
-            list(&after.groups)
-        ));
+        out.push(SpecChange::DeviceGroups {
+            name: name.clone(),
+            old: before.groups.clone(),
+            new: after.groups.clone(),
+        });
     }
 }
 
@@ -218,31 +475,42 @@ fn folder_summary(folder: &FolderEntry) -> String {
     text
 }
 
-fn folder_changes(lines: &mut Vec<String>, before: &FolderEntry, after: &FolderEntry) {
+fn folder_changes(out: &mut Vec<SpecChange>, before: &FolderEntry, after: &FolderEntry) {
     for ((key, old), (_, new)) in folder_lists(before).into_iter().zip(folder_lists(after)) {
         if old != new {
-            lines.push(format!(
-                "~ folder {} {key} {} -> {}",
-                after.id,
-                list(old),
-                list(new)
-            ));
+            out.push(SpecChange::FolderList {
+                id: after.id.clone(),
+                key,
+                old: old.to_vec(),
+                new: new.to_vec(),
+            });
         }
     }
 }
 
 /// A proposal's change as [`diff`] lines against the head spec it builds on.
 pub fn proposal_changes(head: &ClusterSpec, body: &EntryBody) -> Vec<String> {
+    proposal_change_list(head, body)
+        .iter()
+        .map(SpecChange::line)
+        .collect()
+}
+
+/// A proposal's changes against the head spec it builds on.
+pub fn proposal_change_list(head: &ClusterSpec, body: &EntryBody) -> Vec<SpecChange> {
     match body {
-        EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => diff(head, spec),
+        EntryBody::SpecUpdate { spec } | EntryBody::Merge { spec, .. } => changes(head, spec),
         EntryBody::AdminRevoke { device } => {
             let name = head
                 .devices
                 .iter()
                 .find(|entry| entry.fingerprint == *device)
                 .map_or_else(|| fingerprint_text(device), |entry| entry.name.clone());
-            vec![format!("- admin certificate of {name}")]
+            vec![SpecChange::AdminCertRevoked { name }]
         }
-        other => vec![other.kind().to_owned()],
+        other => vec![SpecChange::Other { kind: other.kind() }],
     }
 }
+
+#[cfg(test)]
+mod tests;
