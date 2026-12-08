@@ -122,15 +122,8 @@ pub(super) async fn resume(
     Extension(session): Extension<SessionId>,
     Path(id): Path<String>,
 ) -> Response {
-    let result = asked!(app, Command::FolderResume { id: id.clone() });
-    let to = format!("/folders/{}", url_part(&id));
-    outcome(
-        &app,
-        session,
-        result,
-        |_| format!("{id}: the held deletes are confirmed."),
-        &to,
-    )
+    let command = Command::FolderResume { id: id.clone() };
+    folder_action(app, session, id, command, "the held deletes are confirmed").await
 }
 
 pub(super) async fn reject(
@@ -138,15 +131,8 @@ pub(super) async fn reject(
     Extension(session): Extension<SessionId>,
     Path(id): Path<String>,
 ) -> Response {
-    let result = asked!(app, Command::FolderReject { id: id.clone() });
-    let to = format!("/folders/{}", url_part(&id));
-    outcome(
-        &app,
-        session,
-        result,
-        |_| format!("{id}: the held deletes are undone."),
-        &to,
-    )
+    let command = Command::FolderReject { id: id.clone() };
+    folder_action(app, session, id, command, "the held deletes are undone").await
 }
 
 pub(super) async fn override_folder(
@@ -154,13 +140,25 @@ pub(super) async fn override_folder(
     Extension(session): Extension<SessionId>,
     Path(id): Path<String>,
 ) -> Response {
-    let result = asked!(app, Command::FolderOverride { id: id.clone() });
+    let command = Command::FolderOverride { id: id.clone() };
+    folder_action(app, session, id, command, "this device's version is pushed").await
+}
+
+/// Asks `command` about folder `id` and goes back to its page, noting `{id}: {done_text}.`.
+async fn folder_action(
+    app: AppState,
+    session: SessionId,
+    id: String,
+    command: Command,
+    done_text: &str,
+) -> Response {
+    let result = asked!(app, command);
     let to = format!("/folders/{}", url_part(&id));
     outcome(
         &app,
         session,
         result,
-        |_| format!("{id}: this device's version is pushed."),
+        |_| format!("{id}: {done_text}."),
         &to,
     )
 }
