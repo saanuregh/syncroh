@@ -217,11 +217,13 @@ in
       };
       address = mkOption {
         type = types.str;
-        default = defaultUiAddress;
-        example = "127.0.0.1:7318";
+        # The user daemon gets its own default port so it can run beside the system daemon.
+        default = if systemService then defaultUiAddress else "127.0.0.1:7318";
+        example = "127.0.0.1:7319";
         description = ''
           Loopback `ip:port` of the web UI; the daemon refuses any other address. Give each
-          daemon on one machine its own port.
+          daemon on one machine its own port: the NixOS module defaults to port 7317 and the
+          Home Manager module to 7318, so the system and a user daemon can run side by side.
         '';
       };
     };

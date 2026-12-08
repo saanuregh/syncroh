@@ -224,6 +224,10 @@ in
         assertion = !cfg.tpm.enable || cfg.keyBackend == null;
         message = "services.syncroh.tpm.enable sets the key backend; leave services.syncroh.keyBackend null.";
       }
+      {
+        assertion = cfg.keyBackend != "keychain";
+        message = "services.syncroh.keyBackend = \"keychain\" needs a login session's keychain, which a system service does not have; use \"file\" or tpm.enable.";
+      }
     ];
 
     environment.etc."syncroh/syncroh.toml".source = configFile;

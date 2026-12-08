@@ -177,8 +177,49 @@ fn check_server_uid(
     Ok(())
 }
 
+/// rustix has no `getpeereid`, so this borrows tokio's safe `peer_cred` through a duplicate of
+/// the socket. The duplicate shares the blocking flag, so it is restored before returning.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn check_server_uid(_: &std::os::unix::net::UnixStream, _: &Path) -> Result<(), ClientError> {
+fn check_server_uid(
+    stream: &std::os::unix::net::UnixStream,
+    socket: &Path,
+) -> Result<(), ClientError> {
+    let io_error = |source: io::Error| ClientError::Io {
+        path: socket.to_owned(),
+        source,
+    };
+    let server = {
+        // A runtime built here cannot be dropped inside another one, so reuse the caller's.
+        let own_runtime = match tokio::runtime::Handle::try_current() {
+            Ok(_) => None,
+            Err(_) => Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()
+                    .map_err(io_error)?,
+            ),
+        };
+        let _entered = own_runtime.as_ref().map(tokio::runtime::Runtime::enter);
+        let duplicate = stream.try_clone().map_err(io_error)?;
+        duplicate.set_nonblocking(true).map_err(io_error)?;
+        let peer = tokio::net::UnixStream::from_std(duplicate).and_then(|tokio_stream| {
+            let uid = tokio_stream.peer_cred()?.uid();
+            tokio_stream.into_std()?.set_nonblocking(false)?;
+            Ok(uid)
+        });
+        if peer.is_err() {
+            stream.set_nonblocking(false).map_err(io_error)?;
+        }
+        peer.map_err(io_error)?
+    };
+    let own = crate::files::effective_uid();
+    if server != own {
+        return Err(ClientError::WrongServer {
+            path: socket.to_owned(),
+            server,
+            own,
+        });
+    }
     Ok(())
 }
 

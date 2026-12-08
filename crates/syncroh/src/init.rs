@@ -34,7 +34,9 @@ use syncroh_node::config::{self, Config, ConfigError, PreparedEdit};
 use syncroh_node::keys;
 use syncroh_node::node::{STORE_FILE_NAME, create_state_dir};
 use syncroh_node::store::Store;
-use syncroh_node::syncroh_core::crypto::{FINGERPRINT_LEN, Fingerprint, Seed, SigningKey};
+use syncroh_node::syncroh_core::crypto::{
+    FINGERPRINT_LEN, Fingerprint, SEED_LEN, Seed, SigningKey,
+};
 use syncroh_node::syncroh_core::log::{Entry, EntryBody, Log, LogHash};
 use syncroh_node::syncroh_core::spec::{ClusterSpec, DeviceEntry};
 
@@ -94,6 +96,17 @@ pub fn init(
         );
     }
 
+    // Checked with a stand-in key so a refused name never creates a key file or keychain entry.
+    let stand_in_key = SigningKey::from_seed(&Seed::from_bytes(&[0; SEED_LEN]), "stand-in")?;
+    first_spec(&config.device.name, &stand_in_key, [0; 32], LogHash::ZERO)
+        .validate()
+        .with_context(|| {
+            format!(
+                "device name {:?} cannot be used in the cluster spec",
+                config.device.name
+            )
+        })?;
+
     create_state_dir(&paths.state_dir)?;
     let lock = lock_state_dir(&paths.state_dir)?;
     let store = Store::open(paths.state_dir.join(STORE_FILE_NAME))?;
@@ -111,14 +124,6 @@ pub fn init(
     )?;
     let device_key = device_keys.signing_key()?;
     let endpoint_id = device_keys.endpoint_id()?;
-    first_spec(&config.device.name, &device_key, endpoint_id, LogHash::ZERO)
-        .validate()
-        .with_context(|| {
-            format!(
-                "device name {:?} cannot be used in the cluster spec",
-                config.device.name
-            )
-        })?;
 
     let seed = match words_file {
         Some(path) => words::read_words_file(path)?,

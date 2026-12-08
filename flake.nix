@@ -65,7 +65,6 @@
                   "aarch64-apple-darwin"
                   "x86_64-apple-darwin"
                   "x86_64-pc-windows-gnu"
-                  "x86_64-pc-windows-msvc"
                 ];
               };
               # Rust target -> zig target for the C code in build scripts.

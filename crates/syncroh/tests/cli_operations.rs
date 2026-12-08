@@ -354,6 +354,9 @@ fn init_refuses_before_writing() {
         "stderr: {refused}"
     );
     assert!(!a.config_path().exists());
+    // The name is checked before any key is loaded, so the refusal leaves no key file; with
+    // `key_backend = "auto"` it also never reaches a keychain.
+    assert!(!a.path("state").join("device.key").exists());
 
     // A clean run then works, and the config is written last with the escaped-safe name.
     // Without a config, `key_backend = "auto"` picks the macOS login keychain, which a test
