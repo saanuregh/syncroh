@@ -20,6 +20,7 @@ use super::{
     PAGE_BYTES, ReloadSummary, Reply, StatusReply, TrashRow, fingerprint_text,
 };
 use crate::config::FolderConfig;
+use crate::keys::KEYCHAIN_SERVICE;
 use crate::node::{Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
@@ -34,6 +35,7 @@ pub(super) async fn handle(node: &Node, command: Command) -> Answer {
     match command {
         Command::Status => status(node).await,
         Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node))),
+        Command::KeyStoreInKeychain => key_store_in_keychain(node).await,
         Command::DeviceList => device_list(node).await,
         Command::DeviceRemove { name } => device_remove(node, &name).await,
         Command::FolderAdd { id, path, ignore } => {
@@ -179,6 +181,14 @@ fn device_key(node: &Node) -> DeviceKey {
         fingerprint: fingerprint_text(&node.device()),
         endpoint_id: hex(node.endpoint_id().as_bytes()),
     }
+}
+
+async fn key_store_in_keychain(node: &Node) -> Answer {
+    let account = node.store_key_in_keychain().await.map_err(failed)?;
+    Ok(Reply::KeyStoredInKeychain {
+        service: KEYCHAIN_SERVICE.to_owned(),
+        account,
+    })
 }
 
 async fn status(node: &Node) -> Answer {

@@ -80,6 +80,7 @@ fn stderr_is_journal() -> bool {
 #[cfg(unix)]
 async fn daemon(paths: &Paths) -> Result<()> {
     use syncroh_node::api::{ApiListener, lock_state_dir, serve};
+    use syncroh_node::keys::Keychain;
     use syncroh_node::node::create_state_dir;
     use syncroh_node::{Node, NodeOptions};
     use tokio::signal::unix::{SignalKind, signal};
@@ -87,9 +88,9 @@ async fn daemon(paths: &Paths) -> Result<()> {
     create_state_dir(&paths.state_dir)?;
     let lock = lock_state_dir(&paths.state_dir)?;
     let listener = ApiListener::bind(&paths.socket, &lock).await?;
-    let node = Node::start(NodeOptions::new(&paths.config, &paths.state_dir))
-        .await
-        .context("starting the node")?;
+    let mut options = NodeOptions::new(&paths.config, &paths.state_dir);
+    options.keychain = Arc::new(Keychain::platform());
+    let node = Node::start(options).await.context("starting the node")?;
     // Before READY, after which the NixOS module deletes a plain key the TPM now holds. A
     // failure leaves the old backend recorded, which the next start records again.
     if let Err(error) = node.confirm_key_backend().await {

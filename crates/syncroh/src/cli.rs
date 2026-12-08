@@ -88,7 +88,10 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
     /// Print this device's [[device]] entry for cluster.toml
-    Key,
+    Key {
+        #[command(subcommand)]
+        command: Option<KeyCommand>,
+    },
     /// Write a new device key file (for sops, agenix or systemd credentials)
     Keygen {
         file: PathBuf,
@@ -100,6 +103,13 @@ pub enum DeviceCommand {
     List,
     /// Remove a device from the cluster spec and apply it
     Remove { name: String },
+}
+
+/// What to do with the device key instead of printing its entry
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Move the key from the state directory into the OS keychain (the daemon must run)
+    StoreInKeychain,
 }
 
 /// Folders on this device

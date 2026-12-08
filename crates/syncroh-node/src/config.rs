@@ -103,19 +103,24 @@ pub struct Config {
 pub struct DeviceConfig {
     pub name: String,
     /// A file holding the device seed, for secret managers (decision 26); without it the seed
-    /// lives in the state directory.
+    /// lives where `key_backend` puts it.
     pub key_file: Option<PathBuf>,
     /// `key_backend`: where the device seed is kept.
     pub key_backend: KeySource,
 }
 
-/// The `device.key_backend` setting (decision 48).
+/// The `device.key_backend` setting (decisions 25, 48).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeySource {
-    /// `device.key_file`, or `device.key` in the state directory when it is unset.
+    /// `device.key_file` when set; else the backend the index store records; else, at first
+    /// start, the OS keychain when one is available, or `device.key` in the state directory.
     #[default]
+    Auto,
+    /// `device.key_file`, or `device.key` in the state directory when it is unset.
     File,
+    /// The OS keychain (macOS Keychain, Secret Service on Linux); an error when there is none.
+    Keychain,
     /// A TPM2-sealed systemd credential named `device-key`, which syncroh never creates.
     Tpm,
 }
@@ -329,6 +334,13 @@ impl RawConfig {
                     .to_owned(),
             ));
         }
+        if self.device.key_backend == KeySource::Keychain && self.device.key_file.is_some() {
+            return Err(invalid(
+                "device.key_file cannot be set with key_backend = \"keychain\", which keeps the \
+                 device key in the OS keychain"
+                    .to_owned(),
+            ));
+        }
         let cluster_root = parse_fingerprint(&self.cluster.root)
             .map_err(|error| invalid(format!("cluster.root: {error}")))?;
         let cluster_id = match &self.cluster.id {
@@ -522,5 +534,27 @@ mod tests {
 
         let error = parse(&format!("root = {root:?}\nid = \"sha384:12\"\n")).unwrap_err();
         assert!(error.to_string().contains("cluster.id"), "{error}");
+    }
+
+    /// An M1/M2 config without `key_backend` parses as `auto`; `keychain` keeps no key file.
+    #[test]
+    fn key_backend_defaults_to_auto() {
+        let root = fingerprint_text("ab");
+        let device = |extra: &str| {
+            let text = format!("[device]\nname = \"a\"\n{extra}\n[cluster]\nroot = {root:?}\n");
+            Config::parse(&text, Path::new("syncroh.toml"))
+        };
+        assert_eq!(device("").unwrap().device.key_backend, KeySource::Auto);
+        for (text, source) in [
+            ("auto", KeySource::Auto),
+            ("file", KeySource::File),
+            ("keychain", KeySource::Keychain),
+            ("tpm", KeySource::Tpm),
+        ] {
+            let config = device(&format!("key_backend = {text:?}")).unwrap();
+            assert_eq!(config.device.key_backend, source);
+        }
+        let error = device("key_backend = \"keychain\"\nkey_file = \"/k\"").unwrap_err();
+        assert!(error.to_string().contains("OS keychain"), "{error}");
     }
 }

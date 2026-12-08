@@ -49,7 +49,7 @@ pub use client::{ClientError, call};
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 12;
+pub const API_VERSION: u32 = 13;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -76,6 +76,8 @@ pub enum Command {
     Status,
     /// This device's fingerprint and EndpointId.
     DeviceKey,
+    /// Moves the device key from the state directory into the OS keychain (decision 16).
+    KeyStoreInKeychain,
     DeviceList,
     /// Removes a device from the cluster spec and applies it.
     DeviceRemove {
@@ -212,6 +214,11 @@ impl ApiError {
 pub enum Reply {
     Status(StatusReply),
     DeviceKey(DeviceKey),
+    /// For [`Command::KeyStoreInKeychain`]: the keychain entry that now holds the key.
+    KeyStoredInKeychain {
+        service: String,
+        account: String,
+    },
     Devices(Vec<DeviceRow>),
     Folders(Vec<FolderRow>),
     Spec(ClusterSpec),

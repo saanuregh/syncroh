@@ -218,6 +218,10 @@
           inherit pkgs;
           module = self.nixosModules.syncroh;
         };
+        syncroh-keychain = import ./nix/vm-keychain.nix {
+          inherit pkgs;
+          module = self.nixosModules.syncroh;
+        };
       });
 
       devShells = forAllSystems (

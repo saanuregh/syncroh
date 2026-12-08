@@ -51,7 +51,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, ConfigError, FolderConfig};
-use crate::keys::{KeyBackend, KeyError};
+use crate::keys::{KeyBackend, KeyError, Keychain};
 use crate::scan::WatchSettings;
 use crate::storage::{StorageError, TrashEntry, TrashId};
 use crate::store::{Store, StoreError};
@@ -87,6 +87,9 @@ pub struct NodeOptions {
     /// `transport::bind_endpoint`).
     pub bind: Option<EndpointBinder>,
     pub watch: WatchSettings,
+    /// The OS keychain for `key_backend = "auto"` and `"keychain"`; none by default, so tests
+    /// and embedders never touch the user's keychain. The daemon passes the platform's.
+    pub keychain: Arc<Keychain>,
 }
 
 impl NodeOptions {
@@ -96,6 +99,7 @@ impl NodeOptions {
             state_dir: state_dir.into(),
             bind: None,
             watch: WatchSettings::default(),
+            keychain: Arc::new(Keychain::none()),
         }
     }
 }
@@ -179,7 +183,10 @@ pub struct Node {
     transport: Transport,
     key: Arc<SigningKey>,
     device: Fingerprint,
-    key_backend: KeyBackend,
+    /// Changes only when `store_key_in_keychain` moves the key, which holds the lock.
+    key_backend: Mutex<KeyBackend>,
+    state_dir: PathBuf,
+    keychain: Arc<Keychain>,
     /// The device name from the config the node started with; a reload keeps it.
     name: String,
     root: Fingerprint,
@@ -221,10 +228,12 @@ impl Node {
             state_dir,
             bind,
             watch,
+            keychain,
         } = options;
         let (config, store, keys) = {
-            let config_path = config_path.clone();
-            blocking(move || state_dir::open_state(&config_path, &state_dir)).await?
+            let (config_path, state_dir, keychain) =
+                (config_path.clone(), state_dir.clone(), keychain.clone());
+            blocking(move || state_dir::open_state(&config_path, &state_dir, &keychain)).await?
         };
         if config.network.relay_token_file.is_some() {
             return Err(NodeError::RelayTokenUnsupported);
@@ -280,7 +289,9 @@ impl Node {
             transport,
             key,
             device,
-            key_backend: keys.backend(),
+            key_backend: Mutex::new(keys.backend()),
+            state_dir,
+            keychain,
             name,
             root,
             applying: Mutex::new(()),
@@ -296,9 +307,32 @@ impl Node {
     /// ready: a key file moved into the TPM counts as moved only from then on (decision 17),
     /// so a sealed start that fails earlier can still go back to the key file.
     pub async fn confirm_key_backend(&self) -> Result<(), NodeError> {
-        let (store, backend, device) = (self.store.clone(), self.key_backend, self.device);
+        let backend = *self.key_backend.lock().await;
+        let (store, device) = (self.store.clone(), self.device);
         blocking(move || crate::keys::confirm_backend(&store, backend, device)).await?;
         Ok(())
+    }
+
+    /// Moves the device key from the state directory into the OS keychain (decision 16; see
+    /// [`crate::keys::store_in_keychain`]), checked against the config the next start reads.
+    /// Returns the keychain account.
+    pub async fn store_key_in_keychain(&self) -> Result<String, NodeError> {
+        let mut backend = self.key_backend.lock().await;
+        let (config_path, store, keychain, state_dir, device) = (
+            self.config_path.clone(),
+            self.store.clone(),
+            self.keychain.clone(),
+            self.state_dir.clone(),
+            self.device,
+        );
+        let account = blocking(move || {
+            let config = Config::load(&config_path)?;
+            crate::keys::store_in_keychain(&state_dir, &config.device, &store, &keychain, device)
+                .map_err(NodeError::from)
+        })
+        .await?;
+        *backend = KeyBackend::Keychain;
+        Ok(account)
     }
 
     /// This device's name, as the config the node started with gives it.
@@ -324,7 +358,9 @@ impl Node {
     }
 
     pub async fn status(&self) -> Result<NodeStatus, NodeError> {
-        self.call(Control::Status).await
+        let mut status: NodeStatus = self.call(Control::Status).await?;
+        status.key_backend = *self.key_backend.lock().await;
+        Ok(status)
     }
 
     /// The index entry at `path`, if the folder runs and has one.

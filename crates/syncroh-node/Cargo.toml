@@ -30,9 +30,20 @@ serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 toml_edit.workspace = true
 zeroize.workspace = true
+keyring-core.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { workspace = true, features = ["rt-async-io-crypto-rust"] }
+secret-service = { workspace = true, features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { workspace = true, features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

@@ -78,9 +78,13 @@ impl Device {
     }
 
     /// `syncroh.toml` without `[cluster]`, for `init` to complete. `key_file` and the peers'
-    /// (EndpointId, port) pairs are optional.
+    /// (EndpointId, port) pairs are optional. The key stays in a file (`key_backend =
+    /// "file"`), so no test touches the OS keychain of the user running it.
     pub fn write_config(&self, key_file: Option<&Path>, peers: &[(&str, u16)], root: Option<&str>) {
-        let mut text = format!("# test device\n[device]\nname = {:?}\n", self.name);
+        let mut text = format!(
+            "# test device\n[device]\nname = {:?}\nkey_backend = \"file\"\n",
+            self.name
+        );
         if let Some(key_file) = key_file {
             text += &format!("key_file = {:?}\n", key_file.to_str().unwrap());
         }
@@ -123,6 +127,11 @@ impl Device {
             .env("XDG_STATE_HOME", self.path("home/state"))
             .env("XDG_CACHE_HOME", self.path("home/cache"))
             .env("XDG_RUNTIME_DIR", self.path("home/run"))
+            // A config `init` writes uses `key_backend = "auto"`: no Secret Service here.
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", self.path("no-session-bus").display()),
+            )
             .env_remove("JOURNAL_STREAM")
             .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null());

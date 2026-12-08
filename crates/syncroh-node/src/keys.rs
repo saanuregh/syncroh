@@ -17,6 +17,12 @@
 //!   in `$CREDENTIALS_DIRECTORY`, sealed to the TPM with `systemd-creds encrypt
 //!   --with-key=tpm2` and decrypted by systemd (`LoadCredentialEncrypted=`) before syncroh
 //!   starts. syncroh never creates it; the NixOS module's sealing unit does.
+//! - [`KeyBackend::Keychain`]: an entry in the OS keychain (see [`keychain`]), created at
+//!   first start like the state directory's file.
+//!
+//! `key_backend = "auto"`, the default, picks `KeyFile` when `key_file` is set, else the
+//! recorded backend, else at first start the state directory's file when one is there, else
+//! the keychain when [`Keychain`] has one for `auto`, else the state directory's file.
 //!
 //! All use the same format: the line `syncroh-device-seed 1`, then the seed as 64 lowercase
 //! hex digits on the next line. A key file must be a regular file (a symlink to one is fine)
@@ -29,26 +35,37 @@
 //! The backend and the device fingerprint are recorded in the index store at first start.
 //! Later starts must use the same backend kind and find the key there: a missing key is a hard
 //! error, never a reason to make a new identity, and a key that does not match the recorded
-//! fingerprint is refused. The key file path itself may change. One switch is allowed: from
-//! `KeyFile` to `Tpm` when the sealed key has the recorded fingerprint, which is how an
+//! fingerprint is refused. The key file path itself may change. Two switches are allowed. At
+//! start, from `KeyFile` to `Tpm` when the sealed key has the recorded fingerprint, which is how an
 //! existing key is moved into the TPM (decision 17). The switch is recorded only by
 //! [`confirm_backend`] once the daemon is ready, which is also when the NixOS module deletes
 //! the plain key file. Until then the record still names `KeyFile`, so a sealed start that
 //! fails later leaves the admin free to turn the TPM off again and start from the intact key
-//! file.
+//! file. From `File` to `Keychain`, only through [`store_in_keychain`] on a running node
+//! (decision 16).
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use syncroh_core::crypto::{CryptoError, Fingerprint, Seed, SigningKey};
-use zeroize::Zeroizing;
 
 use crate::config::{DeviceConfig, KeySource};
 use crate::store::{Store, StoreError};
+
+mod key_file;
+mod keychain;
+
+#[cfg(all(test, unix))]
+use key_file::read_key_file_with;
+pub use key_file::{CREDENTIALS_DIRECTORY, read_key_file, read_owner_only_file, write_key_file};
+use key_file::{key_file_text, parse_key_file};
+pub use keychain::{
+    KEYCHAIN_SERVICE, Keychain, keychain_account, read_keychain_seed, store_in_keychain,
+};
 
 pub const KEY_FILE_NAME: &str = "device.key";
 /// The credential name the TPM backend reads, as given to `systemd-creds encrypt --name`.
@@ -56,15 +73,13 @@ pub const TPM_CREDENTIAL_NAME: &str = "device-key";
 pub const DEVICE_KEY_LABEL: &str = "device";
 pub const ENDPOINT_KEY_LABEL: &str = "iroh-endpoint";
 
-const HEADER: &str = "syncroh-device-seed 1";
-/// Header, newline, 64 hex digits, newline; anything longer is not a key file.
-const MAX_FILE_LEN: u64 = 128;
-
+/// Stored in the device record by variant index: new variants go last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyBackend {
     File,
     KeyFile,
     Tpm,
+    Keychain,
 }
 
 impl fmt::Display for KeyBackend {
@@ -73,7 +88,30 @@ impl fmt::Display for KeyBackend {
             KeyBackend::File => "file in the state directory",
             KeyBackend::KeyFile => "device.key_file",
             KeyBackend::Tpm => "TPM2-sealed systemd credential",
+            KeyBackend::Keychain => "OS keychain",
         })
+    }
+}
+
+/// Where a device key lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyLocation {
+    Path(PathBuf),
+    /// An OS keychain entry.
+    Keychain {
+        service: String,
+        account: String,
+    },
+}
+
+impl fmt::Display for KeyLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyLocation::Path(path) => write!(f, "{}", path.display()),
+            KeyLocation::Keychain { service, account } => {
+                write!(f, "the OS keychain entry {service}/{account}")
+            }
+        }
     }
 }
 
@@ -137,6 +175,48 @@ pub enum KeyError {
     BadRecord,
     #[error("key files need Unix permissions, which this platform lacks")]
     Unsupported,
+    #[error("the OS keychain is not available ({reason}); {why}")]
+    KeychainUnavailable { why: &'static str, reason: String },
+    #[error(
+        "the device key is missing from its recorded backend (OS keychain), entry \
+         {KEYCHAIN_SERVICE}/{account}; restore it, or move this device to a new identity on \
+         purpose"
+    )]
+    KeychainMissing { account: String },
+    #[error("the OS keychain entry {KEYCHAIN_SERVICE}/{account} is not a syncroh device key")]
+    KeychainBadFormat { account: String },
+    #[error(
+        "the OS keychain did not return the device key just written to entry \
+         {KEYCHAIN_SERVICE}/{account}"
+    )]
+    KeychainReadBack { account: String },
+    #[error(
+        "the OS keychain entry {KEYCHAIN_SERVICE}/{account} holds another device key; it is \
+         never overwritten. Check what it belongs to and delete it to go on"
+    )]
+    KeychainEntryTaken { account: String },
+    #[error("OS keychain: cannot {action}")]
+    Keychain {
+        action: &'static str,
+        #[source]
+        source: keyring_core::Error,
+    },
+    #[error(
+        "the OS keychain account is named after the state directory {path}, which cannot be \
+         resolved"
+    )]
+    KeychainAccount {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "the device key is in device.key_file ({path}), which syncroh never deletes; \
+         store-in-keychain moves only the key in the state directory"
+    )]
+    KeyFileNotMoved { path: PathBuf },
+    #[error("cannot store the device key in the OS keychain: {reason}")]
+    NotMovable { reason: &'static str },
 }
 
 /// What the store keeps about the key (decision 37).
@@ -192,31 +272,59 @@ impl DeviceKeys {
 }
 
 /// Loads the device keys for a node whose state directory is `state_dir`, checking the
-/// backend recorded in `store` and recording it at first start. Blocks.
+/// backend recorded in `store` and recording it at first start. Blocks; the first use of the
+/// platform keychain may block for its probe.
 pub fn load(
     state_dir: &Path,
     device: &DeviceConfig,
     store: &Store,
+    keychain: &Keychain,
 ) -> Result<DeviceKeys, KeyError> {
-    let (backend, path) = key_location(state_dir, device)?;
-    load_from(backend, &path, store)
+    let recorded = store.device_record::<DeviceRecord>()?;
+    let credentials = std::env::var_os(CREDENTIALS_DIRECTORY).map(PathBuf::from);
+    let (backend, location) = key_location_with(
+        state_dir,
+        device,
+        recorded.map(|record| record.backend),
+        keychain,
+        credentials.as_deref(),
+    )?;
+    load_from(backend, &location, store, keychain)
 }
 
-fn load_from(backend: KeyBackend, path: &Path, store: &Store) -> Result<DeviceKeys, KeyError> {
+fn load_from(
+    backend: KeyBackend,
+    location: &KeyLocation,
+    store: &Store,
+    keychain: &Keychain,
+) -> Result<DeviceKeys, KeyError> {
     let recorded: Option<DeviceRecord> = store.device_record()?;
     let Some(recorded) = recorded else {
-        let seed = match (backend, read_key_file(path)) {
-            (KeyBackend::File, Err(KeyError::Io { source, .. }))
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                let seed = Seed::generate()?;
-                write_key_file(path, &seed)?;
-                seed
+        let seed = match location {
+            KeyLocation::Path(path) => match (backend, read_key_file(path)) {
+                (KeyBackend::File, Err(KeyError::Io { source, .. }))
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    let seed = Seed::generate()?;
+                    write_key_file(path, &seed)?;
+                    seed
+                }
+                (KeyBackend::Tpm, result) => {
+                    result.map_err(|error| missing_error(backend, path, error))?
+                }
+                (_, result) => result?,
+            },
+            KeyLocation::Keychain { account, .. } => {
+                let keychain_store = keychain.required("key_backend picked it")?;
+                match keychain::read_seed(keychain_store, account)? {
+                    Some(seed) => seed,
+                    None => {
+                        let seed = Seed::generate()?;
+                        keychain::write_seed(keychain_store, account, &seed)?;
+                        seed
+                    }
+                }
             }
-            (KeyBackend::Tpm, result) => {
-                result.map_err(|error| missing_error(backend, path, error))?
-            }
-            (_, result) => result?,
         };
         let keys = DeviceKeys::from_seed(seed, backend);
         store.set_device_record(&DeviceRecord {
@@ -234,7 +342,20 @@ fn load_from(backend: KeyBackend, path: &Path, store: &Store) -> Result<DeviceKe
             configured: backend,
         });
     }
-    let seed = read_key_file(path).map_err(|error| missing_error(backend, path, error))?;
+    let seed = match location {
+        KeyLocation::Path(path) => {
+            read_key_file(path).map_err(|error| missing_error(backend, path, error))?
+        }
+        KeyLocation::Keychain { account, .. } => {
+            let keychain_store =
+                keychain.required("the index store records the device key there")?;
+            keychain::read_seed(keychain_store, account)?.ok_or_else(|| {
+                KeyError::KeychainMissing {
+                    account: account.clone(),
+                }
+            })?
+        }
+    };
     let keys = DeviceKeys::from_seed(seed, backend);
     let found = check_fingerprint(&recorded, keys.fingerprint()?)?;
     if sealing {
@@ -302,273 +423,78 @@ fn missing_error(backend: KeyBackend, path: &Path, error: KeyError) -> KeyError 
         KeyBackend::Tpm => KeyError::TpmCredentialMissing {
             detail: format!("no file at {}", path.display()),
         },
-        KeyBackend::File | KeyBackend::KeyFile => KeyError::Missing {
+        KeyBackend::File | KeyBackend::KeyFile | KeyBackend::Keychain => KeyError::Missing {
             backend,
             path: path.to_owned(),
         },
     }
 }
 
-/// The backend and file the device key lives in: the sealed credential with
-/// `key_backend = "tpm"`, else `key_file` when set, else `device.key` in the state directory.
+/// The backend and place the device key lives in: the sealed credential with
+/// `key_backend = "tpm"`, the keychain with `"keychain"`, else `key_file` when set, else
+/// `device.key` in the state directory, except that `"auto"` follows the `recorded` backend
+/// and may pick the keychain at first start (see the module docs). Without the record (the
+/// CLI, which does not open the index store) `auto` finds a key the same way as at first
+/// start. Errors when the keychain is needed but not available.
 pub fn key_location(
     state_dir: &Path,
     device: &DeviceConfig,
-) -> Result<(KeyBackend, PathBuf), KeyError> {
+    recorded: Option<KeyBackend>,
+    keychain: &Keychain,
+) -> Result<(KeyBackend, KeyLocation), KeyError> {
     let credentials = std::env::var_os(CREDENTIALS_DIRECTORY).map(PathBuf::from);
-    key_location_with(state_dir, device, credentials.as_deref())
+    key_location_with(
+        state_dir,
+        device,
+        recorded,
+        keychain,
+        credentials.as_deref(),
+    )
 }
 
 fn key_location_with(
     state_dir: &Path,
     device: &DeviceConfig,
+    recorded: Option<KeyBackend>,
+    keychain: &Keychain,
     credentials: Option<&Path>,
-) -> Result<(KeyBackend, PathBuf), KeyError> {
+) -> Result<(KeyBackend, KeyLocation), KeyError> {
+    let state_file = state_dir.join(KEY_FILE_NAME);
+    let in_keychain = |why| {
+        keychain.required(why)?;
+        Ok::<_, KeyError>((KeyBackend::Keychain, keychain::location(state_dir)?))
+    };
     Ok(match (device.key_backend, &device.key_file) {
         (KeySource::Tpm, _) => {
             let dir = credentials.ok_or_else(|| KeyError::TpmCredentialMissing {
                 detail: format!("{CREDENTIALS_DIRECTORY} is not set"),
             })?;
-            (KeyBackend::Tpm, dir.join(TPM_CREDENTIAL_NAME))
+            (
+                KeyBackend::Tpm,
+                KeyLocation::Path(dir.join(TPM_CREDENTIAL_NAME)),
+            )
         }
-        (KeySource::File, Some(path)) => (KeyBackend::KeyFile, path.clone()),
-        (KeySource::File, None) => (KeyBackend::File, state_dir.join(KEY_FILE_NAME)),
-    })
-}
-
-/// Writes a new key file readable by its owner only (`syncroh device keygen`); fails if the
-/// file exists.
-pub fn write_key_file(path: &Path, seed: &Seed) -> Result<(), KeyError> {
-    let io_error = |source: io::Error| match source.kind() {
-        io::ErrorKind::AlreadyExists => KeyError::Exists {
-            path: path.to_owned(),
+        (KeySource::Keychain, _) => {
+            in_keychain("key_backend = \"keychain\" keeps the device key there")?
+        }
+        (KeySource::File | KeySource::Auto, Some(path)) => {
+            (KeyBackend::KeyFile, KeyLocation::Path(path.clone()))
+        }
+        (KeySource::File, None) => (KeyBackend::File, KeyLocation::Path(state_file)),
+        (KeySource::Auto, None) => match recorded {
+            Some(KeyBackend::Keychain) => {
+                in_keychain("the index store records the device key there")?
+            }
+            // A key recorded elsewhere is looked for where M2's default looked, so a
+            // config that dropped `key_file` or `key_backend` gets the same error as before.
+            Some(_) => (KeyBackend::File, KeyLocation::Path(state_file)),
+            None if fs::symlink_metadata(&state_file).is_ok() => {
+                (KeyBackend::File, KeyLocation::Path(state_file))
+            }
+            None if keychain.picked_by_auto() => in_keychain("key_backend = \"auto\" picked it")?,
+            None => (KeyBackend::File, KeyLocation::Path(state_file)),
         },
-        _ => KeyError::Io {
-            path: path.to_owned(),
-            source,
-        },
-    };
-    let mut text = Zeroizing::new(String::with_capacity(MAX_FILE_LEN as usize));
-    text.push_str(HEADER);
-    text.push('\n');
-    for byte in seed.as_bytes() {
-        text.push(hex_digit(byte >> 4));
-        text.push(hex_digit(byte & 0xf));
-    }
-    text.push('\n');
-    let mut file = create_owner_only(path).map_err(io_error)?;
-    file.write_all(text.as_bytes()).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    crate::files::sync_parent(path).map_err(io_error)
-}
-
-/// Reads a key file after checking that only its owner may access it, or that it is a
-/// systemd credential in `$CREDENTIALS_DIRECTORY` (see the module docs).
-pub fn read_key_file(path: &Path) -> Result<Seed, KeyError> {
-    let credentials = std::env::var_os(CREDENTIALS_DIRECTORY).map(PathBuf::from);
-    read_key_file_with(path, credentials.as_deref())
-}
-
-/// The environment variable in which systemd names a service's credentials directory.
-pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
-
-fn read_key_file_with(path: &Path, credentials: Option<&Path>) -> Result<Seed, KeyError> {
-    let io_error = |source| KeyError::Io {
-        path: path.to_owned(),
-        source,
-    };
-    // Non-blocking, so a FIFO or device at the path cannot hold the open; `fstat` then
-    // refuses anything but a regular file before a byte is read.
-    let mut file = open_nonblocking(path).map_err(io_error)?;
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(KeyError::NotAFile {
-            path: path.to_owned(),
-        });
-    }
-    check_owner_only(path, &meta, credentials)?;
-    let mut text = Zeroizing::new(Vec::with_capacity(MAX_FILE_LEN as usize));
-    (&mut file)
-        .take(MAX_FILE_LEN + 1)
-        .read_to_end(&mut text)
-        .map_err(io_error)?;
-    parse_key_file(&text).ok_or_else(|| KeyError::BadFormat {
-        path: path.to_owned(),
     })
-}
-
-/// Reads a secret that is not a device key, such as the recovery words of `--words-file`,
-/// with the key file's checks but no credential exception: a regular file, opened without
-/// blocking (so a FIFO cannot hang the read), owned by this user or root, and closed to group
-/// and others. Reads at most `max_len` bytes.
-pub fn read_owner_only_file(path: &Path, max_len: u64) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-    let io_error = |source| KeyError::Io {
-        path: path.to_owned(),
-        source,
-    };
-    let mut file = open_nonblocking(path).map_err(io_error)?;
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(KeyError::NotAFile {
-            path: path.to_owned(),
-        });
-    }
-    check_owner_only(path, &meta, None)?;
-    let mut data = Zeroizing::new(Vec::new());
-    (&mut file)
-        .take(max_len)
-        .read_to_end(&mut data)
-        .map_err(io_error)?;
-    Ok(data)
-}
-
-fn parse_key_file(text: &[u8]) -> Option<Seed> {
-    let rest = text.strip_prefix(HEADER.as_bytes())?.strip_prefix(b"\n")?;
-    let digits = rest.strip_suffix(b"\n").unwrap_or(rest);
-    if digits.len() != 64 {
-        return None;
-    }
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    let (pairs, _) = digits.as_chunks::<2>();
-    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
-        *byte = (hex_value(*high)? << 4) | hex_value(*low)?;
-    }
-    Some(Seed::from_bytes(&bytes))
-}
-
-fn hex_digit(nibble: u8) -> char {
-    char::from(b"0123456789abcdef"[usize::from(nibble)])
-}
-
-fn hex_value(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    }
-}
-
-#[cfg(unix)]
-fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
-    fs::File::open(path)
-}
-
-/// The file must belong to this user (or root) and be closed to group and others, unless
-/// [`allow_systemd_credential`] accepts it.
-#[cfg(unix)]
-fn check_owner_only(
-    path: &Path,
-    meta: &fs::Metadata,
-    credentials: Option<&Path>,
-) -> Result<(), KeyError> {
-    let (uid, mode) = crate::files::owner_and_mode(meta);
-    if uid != crate::files::effective_uid() && uid != 0 {
-        return Err(KeyError::WrongOwner {
-            path: path.to_owned(),
-            uid,
-        });
-    }
-    if mode & 0o077 == 0 {
-        return Ok(());
-    }
-    allow_systemd_credential(path, meta, credentials)
-}
-
-/// The one exception to owner-only key files (decision 25), for systemd's `LoadCredential=`:
-/// systemd copies a credential as a root-owned file of mode 0400 into a per-unit directory
-/// made 0700 then read-only (0500), and grants the service's user read access with ACL
-/// entries, which show in the group bits (0440 and 0550); without ACL support it hands both to
-/// the user instead (`src/core/exec-credential.c`). So a file may have group read here when
-/// all of these hold, else it is refused:
-///
-/// - its path, resolved once, lies below `$CREDENTIALS_DIRECTORY`, resolved once;
-/// - that directory belongs to this user or root, group and others cannot write it, and
-///   others have no access to it;
-/// - the resolved path is the very file that was opened (device and inode);
-/// - only its owner may write it, and others have no access.
-///
-/// Removing this function and its call (and the `$CREDENTIALS_DIRECTORY` lookup in
-/// [`read_key_file`]) restores owner-only key files everywhere.
-#[cfg(unix)]
-fn allow_systemd_credential(
-    path: &Path,
-    opened: &fs::Metadata,
-    credentials: Option<&Path>,
-) -> Result<(), KeyError> {
-    use std::os::unix::fs::MetadataExt;
-    let (_, mode) = crate::files::owner_and_mode(opened);
-    let loose = || KeyError::LoosePermissions {
-        path: path.to_owned(),
-        mode,
-    };
-    let Some(dir) = credentials else {
-        return Err(loose());
-    };
-    let (Ok(resolved), Ok(dir)) = (fs::canonicalize(path), fs::canonicalize(dir)) else {
-        return Err(loose());
-    };
-    if resolved == dir || !resolved.starts_with(&dir) {
-        return Err(loose());
-    }
-    let refuse = |reason| KeyError::CredentialRefused {
-        path: path.to_owned(),
-        reason,
-    };
-    let dir_meta = fs::metadata(&dir).map_err(|_| refuse("the directory cannot be read"))?;
-    let (dir_uid, dir_mode) = crate::files::owner_and_mode(&dir_meta);
-    if !dir_meta.is_dir() {
-        return Err(refuse("$CREDENTIALS_DIRECTORY is not a directory"));
-    }
-    if dir_uid != crate::files::effective_uid() && dir_uid != 0 {
-        return Err(refuse("the directory belongs to another user"));
-    }
-    if dir_mode & 0o027 != 0 {
-        return Err(refuse(
-            "group may write the directory, or others may access it",
-        ));
-    }
-    let found = fs::metadata(&resolved).map_err(|_| refuse("the file cannot be read"))?;
-    if (found.dev(), found.ino()) != (opened.dev(), opened.ino()) {
-        return Err(refuse("the file changed while it was opened"));
-    }
-    if mode & 0o027 != 0 {
-        return Err(refuse(
-            "only its owner may write it and only owner and group read it",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_owner_only(_: &Path, _: &fs::Metadata, _: Option<&Path>) -> Result<(), KeyError> {
-    Err(KeyError::Unsupported)
-}
-
-#[cfg(unix)]
-fn create_owner_only(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_owner_only(_: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "key files need Unix permissions",
-    ))
 }
 
 #[cfg(all(test, unix))]

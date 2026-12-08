@@ -14,11 +14,13 @@ use syncroh_node::api::{
     TrashRow, fingerprint_text,
 };
 use syncroh_node::config::{self, Config, KeySource};
-use syncroh_node::keys::{self, DeviceKeys, KeyBackend};
+use syncroh_node::keys::{self, DeviceKeys, KeyBackend, KeyLocation, Keychain};
 use syncroh_node::syncroh_core::crypto::Seed;
 use syncroh_node::text::hex;
 
-use crate::cli::{AdminCommand, ConflictCommand, DeviceCommand, StoreCommand, TrashCommand};
+use crate::cli::{
+    AdminCommand, ConflictCommand, DeviceCommand, KeyCommand, StoreCommand, TrashCommand,
+};
 use crate::client::{request, try_request, unexpected};
 use crate::paths::Paths;
 
@@ -96,7 +98,10 @@ pub fn status(paths: &Paths, verbose: bool) -> Result<()> {
 
 pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
     match command {
-        DeviceCommand::Key => device_key(paths),
+        DeviceCommand::Key { command: None } => device_key(paths),
+        DeviceCommand::Key {
+            command: Some(KeyCommand::StoreInKeychain),
+        } => store_in_keychain(paths),
         DeviceCommand::Keygen { file, name } => keygen(&file, name.as_deref()),
         DeviceCommand::List => {
             let Reply::Devices(devices) = request(paths, Command::DeviceList)? else {
@@ -184,8 +189,34 @@ fn device_key(paths: &Paths) -> Result<()> {
              as the service user inside the unit that loads the credential"
         );
     }
-    let (backend, path) = keys::key_location(&paths.state_dir, &config.device)?;
-    // The TPM backend was refused above, so the key is a file.
+    let state_file = paths.state_dir.join(keys::KEY_FILE_NAME);
+    if config.device.key_file.is_none()
+        && config.device.key_backend != KeySource::Keychain
+        && !paths.state_dir.exists()
+    {
+        bail!(
+            "no device key at {} yet; `syncroh run` creates it at first start",
+            state_file.display()
+        );
+    }
+    let keychain = Keychain::platform();
+    let (backend, location) =
+        keys::key_location(&paths.state_dir, &config.device, None, &keychain)?;
+    let path = match location {
+        KeyLocation::Path(path) => path,
+        KeyLocation::Keychain { service, account } => {
+            let Some(seed) = keys::read_keychain_seed(&keychain, &account)? else {
+                bail!(
+                    "no device key in the OS keychain (entry {service}/{account}) yet; `syncroh \
+                     run` creates it at first start"
+                );
+            };
+            let device = DeviceKeys::from_seed(seed, backend);
+            print_device_entry(&device_entry(config.device.name, &device)?);
+            return Ok(());
+        }
+    };
+    // The TPM backend was refused above and the keychain handled, so the key is a file.
     if !path.exists() && backend == KeyBackend::File {
         bail!(
             "no device key at {} yet; `syncroh run` creates it at first start",
@@ -200,11 +231,7 @@ fn device_key(paths: &Paths) -> Result<()> {
         );
     }
     let device = DeviceKeys::from_seed(keys::read_key_file(&path)?, backend);
-    print_device_entry(&DeviceKey {
-        name: config.device.name,
-        fingerprint: fingerprint_text(&device.fingerprint()?),
-        endpoint_id: hex(&device.endpoint_id()?),
-    });
+    print_device_entry(&device_entry(config.device.name, &device)?);
     Ok(())
 }
 
@@ -216,12 +243,31 @@ fn keygen(file: &Path, name: Option<&str>) -> Result<()> {
         "wrote a new device key to {}; set `key_file` in that device's syncroh.toml",
         file.display()
     );
-    print_device_entry(&DeviceKey {
-        name: name.unwrap_or("NAME").to_owned(),
+    print_device_entry(&device_entry(name.unwrap_or("NAME").to_owned(), &device)?);
+    Ok(())
+}
+
+/// `device key store-in-keychain`: only the daemon moves the key, as it must check the key
+/// against the one it runs with and record the new backend in the index store it holds.
+fn store_in_keychain(paths: &Paths) -> Result<()> {
+    let reply = request(paths, Command::KeyStoreInKeychain)?;
+    let Reply::KeyStoredInKeychain { service, account } = reply else {
+        return Err(unexpected(reply));
+    };
+    out!(
+        "the device key is now in the OS keychain (service {service}, account {account}); \
+         {} is deleted",
+        paths.state_dir.join(keys::KEY_FILE_NAME).display()
+    );
+    Ok(())
+}
+
+fn device_entry(name: String, device: &DeviceKeys) -> Result<DeviceKey> {
+    Ok(DeviceKey {
+        name,
         fingerprint: fingerprint_text(&device.fingerprint()?),
         endpoint_id: hex(&device.endpoint_id()?),
-    });
-    Ok(())
+    })
 }
 
 /// The device as a `[[device]]` table for `cluster.toml`.
