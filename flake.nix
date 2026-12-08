@@ -85,9 +85,6 @@
                   "CXXFLAGS_${u}" = "-Wno-error";
                 }
               ) zigTargets;
-              exports = pkgs.lib.concatStrings (
-                pkgs.lib.mapAttrsToList (name: value: "export ${name}=${pkgs.lib.escapeShellArg value}\n") crossEnv
-              );
             in
             {
               shell = pkgs.mkShell (
@@ -99,34 +96,6 @@
                   ];
                 }
               );
-              check = pkgs.writeShellApplication {
-                name = "cross-check";
-                runtimeInputs = [
-                  crossToolchain
-                  pkgs.zig
-                  pkgs.stdenv.cc
-                ];
-                text = exports + ''
-                  if [ ! -f crates/syncroh/Cargo.toml ]; then
-                    echo "run this from the syncroh checkout" >&2
-                    exit 1
-                  fi
-                  export RUSTFLAGS="-D warnings"
-                  failed=0
-                  results=()
-                  for target in aarch64-apple-darwin x86_64-pc-windows-gnu; do
-                    echo "cross check: $target"
-                    if cargo check --locked --workspace --all-targets --target "$target"; then
-                      results+=("$target: OK")
-                    else
-                      results+=("$target: FAILED")
-                      failed=1
-                    fi
-                  done
-                  printf 'cross check %s\n' "''${results[@]}"
-                  exit "$failed"
-                '';
-              };
             };
         in
         {
@@ -156,12 +125,10 @@
       apps = forAllSystems (
         pkgs:
         let
+          # Runs the cargo on the caller's PATH (the toolchain pinned in rust-toolchain.toml), so a
+          # cargo wrapper such as a shared build cache keeps working.
           sweep = pkgs.writeShellApplication {
             name = "sim-sweep";
-            runtimeInputs = [
-              (setup pkgs).toolchain
-              pkgs.stdenv.cc
-            ];
             text = ''
               if [ ! -f crates/syncroh-core/tests/sim/main.rs ]; then
                 echo "run this from the syncroh checkout" >&2
@@ -185,11 +152,6 @@
           };
         in
         {
-          cross-check = {
-            type = "app";
-            program = "${(setup pkgs).cross.check}/bin/cross-check";
-            meta.description = "Check the workspace for macOS and Windows with zig as the C compiler";
-          };
           sim-sweep = {
             type = "app";
             program = "${sweep}/bin/sim-sweep";

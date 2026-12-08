@@ -117,8 +117,8 @@ file; a `key_file` you manage is never moved or deleted.
 
 Linux is supported. macOS builds and passes the test suite in CI; its socket path may be at
 most 103 bytes. Windows only compiles: the daemon, `init`, folders, key files and hidden word
-prompts refuse with "not supported on this platform yet". `nix run .#cross-check` checks both
-from Linux.
+prompts refuse with "not supported on this platform yet". The `cross` dev shell checks both from
+Linux (see Development).
 
 ## Headless setup on NixOS
 
@@ -276,8 +276,11 @@ nix build .#checks.x86_64-linux.syncroh-tpm         # TPM-sealed device key in a
 nix build .#checks.x86_64-linux.syncroh-keychain    # device key in a GNOME keyring
 nix build .#checks.x86_64-linux.syncroh-pairing     # two VMs pair with an invite link
 nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager user service
-nix run .#cross-check                               # cargo check for macOS and Windows
-nix run .#sim-sweep                                 # large simulator sweep, before a release
+# cargo check for macOS and Windows; zig compiles the C code in build scripts
+for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
+  RUSTFLAGS='-D warnings' nix develop .#cross -c cargo check --locked --workspace --all-targets --target $t
+done
+nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
 
 ## License
