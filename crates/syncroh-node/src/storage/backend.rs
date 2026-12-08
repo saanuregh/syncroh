@@ -60,6 +60,21 @@ pub(crate) enum Rename {
     Replace,
 }
 
+/// Why [`Backend::copy_file`] failed, by step, so callers can name the path that failed.
+#[derive(Debug)]
+pub(crate) enum CopyError {
+    /// Opening the source failed.
+    Open(FsError),
+    /// Creating the target failed; nothing was created.
+    Create(FsError),
+    /// Copying or syncing failed; the partial target was removed.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only the unix backend can fail mid-copy")
+    )]
+    Copy(io::Error),
+}
+
 pub(crate) trait FileRead: Send {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
     /// The open file's metadata (`fstat`).
@@ -94,6 +109,11 @@ pub(crate) trait Backend: Send + Sync {
     /// Sets or clears the execute bits of a file, where it has read bits.
     fn set_exec(&self, path: &[u8], exec: bool) -> Result<(), FsError>;
     fn sync_dir(&self, dir: &[u8]) -> Result<(), FsError>;
+    /// Copies the regular file `from` to a new file `to` (created as by
+    /// [`Backend::create_new`]), syncs it and returns the bytes copied. The copy may share
+    /// extents with the source where the filesystem can (reflink); callers that need the
+    /// content to match must hash the copy.
+    fn copy_file(&self, from: &[u8], to: &[u8]) -> Result<u64, CopyError>;
 }
 
 /// Reads a whole regular file.
@@ -119,4 +139,112 @@ pub(crate) fn write_new(backend: &dyn Backend, path: &[u8], data: &[u8]) -> Resu
     file.write_at(0, data)
         .and_then(|()| file.sync())
         .map_err(FsError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::storage::{FolderHandle, FolderSettings, MemFs, Storage};
+
+    fn memory_folder() -> FolderHandle {
+        let fs = MemFs::new();
+        let root = Path::new("/folder");
+        fs.user_create_dir(root, ".syncroh").unwrap();
+        fs.open_folder(root, FolderSettings::default()).unwrap()
+    }
+
+    /// Runs `check` against a memory folder and, on unix, a local one.
+    fn on_each_backend(check: impl Fn(&dyn Backend)) {
+        check(memory_folder().backend());
+        #[cfg(unix)]
+        {
+            use crate::storage::LocalFs;
+            let root = tempfile::tempdir().unwrap();
+            LocalFs::create_marker(root.path()).unwrap();
+            let folder = LocalFs::new()
+                .open_folder(root.path(), FolderSettings::default())
+                .unwrap();
+            check(folder.backend());
+        }
+    }
+
+    #[test]
+    fn copy_file_copies_bytes_and_returns_the_size() {
+        on_each_backend(|backend| {
+            let data: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+            write_new(backend, b"source", &data).unwrap();
+            assert_eq!(backend.copy_file(b"source", b"copy").unwrap(), 300_000);
+            assert_eq!(read_all(backend, b"copy").unwrap(), data);
+            write_new(backend, b"empty", b"").unwrap();
+            assert_eq!(backend.copy_file(b"empty", b"empty-copy").unwrap(), 0);
+            assert_eq!(read_all(backend, b"empty-copy").unwrap(), b"");
+        });
+    }
+
+    #[test]
+    fn copy_file_refuses_an_existing_target() {
+        on_each_backend(|backend| {
+            write_new(backend, b"source", b"new").unwrap();
+            write_new(backend, b"target", b"old").unwrap();
+            let result = backend.copy_file(b"source", b"target");
+            assert!(
+                matches!(result, Err(CopyError::Create(FsError::Exists))),
+                "{result:?}"
+            );
+            assert_eq!(read_all(backend, b"target").unwrap(), b"old");
+        });
+    }
+
+    #[test]
+    fn copy_file_refuses_symlinks_and_dot_dot() {
+        on_each_backend(|backend| {
+            backend.mkdir(b"dir").unwrap();
+            write_new(backend, b"dir/source", b"bytes").unwrap();
+            backend.symlink(b"dir", b"link").unwrap();
+            backend.symlink(b"dir/source", b"file-link").unwrap();
+            for (from, to) in [
+                (&b"file-link"[..], &b"copy"[..]),
+                (b"link/source", b"copy"),
+                (b"dir/source", b"link/copy"),
+                (b"dir/../dir/source", b"copy"),
+                (b"dir/source", b"dir/../copy"),
+            ] {
+                let result = backend.copy_file(from, to);
+                assert!(result.is_err(), "{from:?} -> {to:?}: {result:?}");
+            }
+            // A symlinked parent opened as a directory without following reports `NotDir`
+            // on Linux, as it does for `create_new`.
+            for (from, to) in [
+                (&b"file-link"[..], &b"copy"[..]),
+                (b"link/source", b"copy"),
+                (b"dir/source", b"link/copy"),
+            ] {
+                let result = backend.copy_file(from, to);
+                assert!(
+                    matches!(
+                        result,
+                        Err(CopyError::Open(FsError::SymlinkInPath)
+                            | CopyError::Create(FsError::SymlinkInPath | FsError::NotDir))
+                    ),
+                    "{from:?} -> {to:?}: {result:?}"
+                );
+            }
+            assert_eq!(backend.lstat(b"copy").unwrap(), None);
+            assert_eq!(backend.lstat(b"dir/copy").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn copy_file_without_a_source_creates_nothing() {
+        on_each_backend(|backend| {
+            let result = backend.copy_file(b"missing", b"copy");
+            assert!(
+                matches!(result, Err(CopyError::Open(FsError::NotFound))),
+                "{result:?}"
+            );
+            assert_eq!(backend.lstat(b"copy").unwrap(), None);
+        });
+    }
 }

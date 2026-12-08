@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
-use super::backend::{Backend, FileRead, FileWrite, FsError, Rename};
+use super::backend::{Backend, CopyError, FileRead, FileWrite, FsError, Rename};
 use super::{EntryKind, FolderHandle, FolderSettings, Meta, Storage, StorageError};
 
 /// The local filesystem. [`LocalFs::without_exchange`] behaves as on a filesystem without
@@ -237,6 +237,16 @@ impl LocalBackend {
         Ok(file)
     }
 
+    /// Creates a new, empty regular file; fails with [`FsError::Exists`].
+    fn create_file(&self, path: &[u8]) -> Result<File, FsError> {
+        let (dir, leaf) = self.parent(path)?;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd =
+            rustix::fs::openat(&dir, leaf, flags, Mode::from_raw_mode(0o666)).map_err(map_errno)?;
+        Ok(File::from(fd))
+    }
+
     fn rename_noreplace(
         &self,
         from: (&OwnedFd, &[u8]),
@@ -345,12 +355,7 @@ impl Backend for LocalBackend {
     }
 
     fn create_new(&self, path: &[u8]) -> Result<Box<dyn FileWrite>, FsError> {
-        let (dir, leaf) = self.parent(path)?;
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd =
-            rustix::fs::openat(&dir, leaf, flags, Mode::from_raw_mode(0o666)).map_err(map_errno)?;
-        Ok(Box::new(LocalFile(File::from(fd))))
+        Ok(Box::new(LocalFile(self.create_file(path)?)))
     }
 
     fn open_write(&self, path: &[u8]) -> Result<Box<dyn FileWrite>, FsError> {
@@ -410,6 +415,24 @@ impl Backend for LocalBackend {
     fn sync_dir(&self, dir: &[u8]) -> Result<(), FsError> {
         let fd = self.open(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
         rustix::fs::fsync(&fd).map_err(map_errno)
+    }
+
+    /// `io::copy` between two files uses `copy_file_range` on Linux, which reflinks on
+    /// filesystems that can, and falls back to reading and writing elsewhere.
+    fn copy_file(&self, from: &[u8], to: &[u8]) -> Result<u64, CopyError> {
+        let mut source = self
+            .open_file(from, OFlags::RDONLY)
+            .map_err(CopyError::Open)?;
+        let mut target = self.create_file(to).map_err(CopyError::Create)?;
+        let copied = io::copy(&mut source, &mut target).and_then(|copied| {
+            target.sync_all()?;
+            Ok(copied)
+        });
+        drop(target);
+        copied.map_err(|error| {
+            let _ = self.remove(to);
+            CopyError::Copy(error)
+        })
     }
 }
 

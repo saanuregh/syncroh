@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::backend::{Backend, FileRead, FileWrite, FsError, Rename};
+use super::backend::{Backend, CopyError, FileRead, FileWrite, FsError, Rename};
 use super::{EntryKind, FolderHandle, FolderSettings, Meta, Storage, StorageError};
 use crate::sync_util::lock;
 
@@ -513,6 +513,23 @@ impl Backend for MemBackend {
         tree.get(dir)?;
         tree.synced.push(dir.to_vec());
         Ok(())
+    }
+
+    fn copy_file(&self, from: &[u8], to: &[u8]) -> Result<u64, CopyError> {
+        let mut tree = self.tree();
+        let bytes = match &tree.get(from).map_err(CopyError::Open)?.data {
+            Data::File { bytes, .. } => bytes.clone(),
+            Data::Symlink(_) => return Err(CopyError::Open(FsError::SymlinkInPath)),
+            Data::Dir => {
+                return Err(CopyError::Open(FsError::Io(
+                    io::ErrorKind::IsADirectory.into(),
+                )));
+            }
+        };
+        let size = bytes.len() as u64;
+        let data = Data::File { bytes, exec: false };
+        tree.create(to, data).map_err(CopyError::Create)?;
+        Ok(size)
     }
 }
 

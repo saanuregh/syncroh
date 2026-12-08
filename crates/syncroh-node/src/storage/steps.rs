@@ -36,6 +36,7 @@ use syncroh_core::index::Kind;
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{DiskState, MetadataPlan, OldFile, ReplacePlan, TrashPlan};
 
+use super::backend::CopyError;
 use super::check::stat_matches;
 use super::content::content_name;
 use super::names::{Found, ensure_parents, lookup, parent_of, refused};
@@ -168,33 +169,15 @@ fn stage_content(
 ) -> Result<Vec<u8>, StorageError> {
     let backend = folder.backend();
     let raw = join(TMP_DIR, format!("stage-{}", unique_suffix()).as_bytes());
-    let reader = backend
-        .open_read(from)
-        .map_err(|error| error.into_storage("open", &display(from)))?;
-    let mut writer = backend
-        .create_new(&raw)
-        .map_err(|error| error.into_storage("create", &display(&raw)))?;
-    let copied = (|| {
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0u8; HASH_BUFFER];
-        let mut offset = 0u64;
-        loop {
-            let read = reader.read_at(&mut buffer, offset)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            writer.write_at(offset, &buffer[..read])?;
-            offset += read as u64;
-        }
-        writer.sync()?;
-        Ok::<_, io::Error>((offset, *hasher.finalize().as_bytes()))
-    })();
-    drop(writer);
-    let outcome = match copied {
-        Ok((len, hash)) if len == size && hash == *content => return Ok(raw),
+    let len = backend.copy_file(from, &raw).map_err(|error| match error {
+        CopyError::Open(error) => error.into_storage("open", &display(from)),
+        CopyError::Create(error) => error.into_storage("create", &display(&raw)),
+        CopyError::Copy(source) => io_error("copy", &display(from), source),
+    })?;
+    let outcome = match hash_file(folder, &raw) {
+        Ok(hash) if len == size && hash == *content => return Ok(raw),
         Ok(_) => StorageError::ContentMissing { content: *content },
-        Err(source) => io_error("copy", &display(from), source),
+        Err(error) => error,
     };
     let _ = backend.remove(&raw);
     Err(outcome)

@@ -376,3 +376,25 @@ fn replace_syncs_the_parents_of_created_directories() {
         .collect();
     assert_eq!(synced, ["a", "", "a/b"]);
 }
+
+#[test]
+fn replace_refuses_content_changed_before_staging_in_memory() {
+    let fs = MemFs::new();
+    let root = PathBuf::from("/folder");
+    fs.user_create_dir(&root, ".syncroh").unwrap();
+    let folder = fs.open_folder(&root, FolderSettings::default()).unwrap();
+    let wanted = b"remote bytes";
+    prepare(&folder, wanted);
+    let ready = format!(".syncroh/tmp/content-{}", hex(&hash(wanted)));
+    fs.user_write(&root, &ready, b"forged bytes", T1).unwrap();
+    let result = folder.replace(&ReplacePlan {
+        record: file_record("x.txt", wanted, T1, false),
+        expected: DiskState::Absent,
+        old: OldFile::Trash,
+    });
+    assert!(
+        matches!(result, Err(StorageError::ContentMissing { .. })),
+        "{result:?}"
+    );
+    assert_eq!(fs.user_read(&root, "x.txt"), None);
+}
