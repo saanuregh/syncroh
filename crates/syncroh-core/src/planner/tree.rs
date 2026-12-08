@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::apply::{Below, Step, children};
-use super::{Command, Planner};
+use super::{Command, Planner, is_under};
 use crate::conflict::conflict_copy_name;
 use crate::guard::DeleteSource;
 use crate::index::{FileRecord, Kind, LocalState, VersionVector};
@@ -129,10 +129,14 @@ impl Planner {
             && !self.waiting.contains_key(path)
     }
 
-    /// No step or record waits below `path`, such as deletes the guard holds, that could
-    /// still empty it.
+    /// No step or record waits below `path`, such as deletes the guard holds or gathers, that
+    /// could still empty it.
     fn settled_below(&self, path: &NfcPath) -> bool {
         children(&self.held, path).next().is_none()
+            && !self
+                .guard
+                .gathered()
+                .any(|gathered| gathered != path && is_under(gathered, path))
             && children(&self.blocked, path).next().is_none()
             && children(&self.waiting, path).next().is_none()
     }

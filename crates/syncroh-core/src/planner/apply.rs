@@ -11,11 +11,11 @@ use std::ops::Bound;
 use std::time::Duration;
 
 use super::{
-    BlockRequest, Command, DiskState, MetadataPlan, OldFile, PauseReason, Planner, ReplacePlan,
-    StatusEvent, TrashPlan, is_under,
+    BlockRequest, Command, DiskState, MetadataPlan, OldFile, Planner, ReplacePlan, StatusEvent,
+    TrashPlan, is_under,
 };
 use crate::conflict::{Resolution, Side, conflict_copy_name};
-use crate::guard::{DeleteSource, GuardDecision};
+use crate::guard::DeleteSource;
 use crate::index::{FileRecord, IndexEntry, Kind, LocalState};
 use crate::paths::NfcPath;
 
@@ -137,13 +137,6 @@ pub(super) fn children<'a, V>(
 }
 
 impl Planner {
-    /// Drops a delete the guard holds for a file gone from disk; a held remote step stays.
-    pub(super) fn release_local_delete(&mut self, path: &NfcPath) {
-        if matches!(self.held.get(path), Some(Held::LocalDelete)) {
-            self.held.remove(path);
-        }
-    }
-
     pub(super) fn ancestor_busy(&self, path: &NfcPath) -> bool {
         self.ops
             .keys()
@@ -317,37 +310,6 @@ impl Planner {
         }
     }
 
-    /// Holds `deletes` when the guard trips, and returns the ones that may go ahead.
-    pub(super) fn hold_if_tripped(
-        &mut self,
-        now: Duration,
-        source: DeleteSource,
-        deletes: Vec<(NfcPath, Held)>,
-        out: &mut Vec<Command>,
-    ) -> Vec<(NfcPath, Held)> {
-        if deletes.is_empty() {
-            return deletes;
-        }
-        let was_paused = self.guard.paused_by().is_some();
-        let count = u64::try_from(deletes.len()).unwrap_or(u64::MAX);
-        let live = self.live_files();
-        if self.guard.check(now, source, count, live) == GuardDecision::Allow {
-            return deletes;
-        }
-        if !was_paused {
-            out.push(Command::PauseFolder(PauseReason::DeleteGuard(source)));
-        }
-        for (path, held) in deletes {
-            // A held remote step keeps its record; the local delete it meets waits behind it.
-            let keeps_remote = matches!(held, Held::LocalDelete)
-                && matches!(self.held.get(&path), Some(Held::Remote(_)));
-            if !keeps_remote {
-                self.held.insert(path, held);
-            }
-        }
-        Vec::new()
-    }
-
     /// What is below the directory the step would replace or remove, if it does either.
     pub(super) fn below(&self, step: &Step) -> Below {
         let target = &step.target;
@@ -392,7 +354,21 @@ impl Planner {
         let path = step.target.path.clone();
         let expected = self.step_disk(&step);
         let believed = self.on_disk_record(&path).cloned();
-        // The remote record wins over a delete the guard is holding.
+        if self.keeps_local_delete(&step) {
+            // The index takes the merge unpublished; the pending delete then covers it.
+            let disk_name = self
+                .index
+                .get(&path)
+                .and_then(|entry| entry.disk_name.clone());
+            self.commit(IndexEntry {
+                record: step.target,
+                local: LocalState::Present,
+                disk_name,
+            });
+            return;
+        }
+        // The remote record wins over a delete the guard is holding or gathering.
+        let local_deleted = self.local_delete_pending(&path);
         self.release_local_delete(&path);
         if let Some(copy) = step.remote_copy {
             self.start_remote_copy(&path, copy, out);
@@ -402,7 +378,10 @@ impl Planner {
             .get(&path)
             .and_then(|entry| entry.disk_name.clone());
         let target = step.target;
-        let resolution = step.resolution;
+        // A local loser its user deleted cannot be kept as a copy here, so this device does not
+        // publish the merge as a resolution: devices that still hold the loser resolve the
+        // conflict themselves and keep it (decision 64).
+        let resolution = step.resolution && !(local_deleted && step.keep_old_as.is_some());
         let entry = IndexEntry {
             record: target.clone(),
             local: LocalState::Present,

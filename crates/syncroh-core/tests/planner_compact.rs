@@ -20,9 +20,11 @@ fn peer_history(world: &World) -> (Planner, Vec<SignedBatch>) {
         at(0),
         full_scan(vec![file("a.jpg", 1, 10), file("b.jpg", 2, 10)]),
     )));
-    batches.extend(sent(
-        &peer.handle(at(10), full_scan(vec![file("a.jpg", 3, 20)])),
-    ));
+    batches.extend(sent(&handle_and_judge(
+        &mut peer,
+        at(10),
+        full_scan(vec![file("a.jpg", 3, 20)]),
+    )));
     (peer, batches)
 }
 
@@ -333,7 +335,7 @@ fn a_record_its_authors_base_left_out_is_an_orphan_and_goes_to_the_trash() {
 
     // Away from local, peer deletes c.jpg, compacts, and prunes the tombstone; its next base
     // leaves c.jpg out.
-    sent(&peer.handle(at(10), full_scan(Vec::new())));
+    sent(&handle_and_judge(&mut peer, at(10), full_scan(Vec::new())));
     let acks = |next| {
         Event::Acks(vec![
             ack(&world.local, &[(&world.peer, 7, next)]),
@@ -409,7 +411,11 @@ fn an_edit_over_an_orphan_survives_as_a_newer_version() {
     complete(&mut local, 1, commands);
     let old = local.entry(&path("c.jpg")).unwrap().record.clone();
 
-    sent(&peer.handle(at(10), full_scan(vec![file("d.jpg", 6, 10)])));
+    sent(&handle_and_judge(
+        &mut peer,
+        at(10),
+        full_scan(vec![file("d.jpg", 6, 10)]),
+    ));
     let only_local = |next| {
         Event::Acks(vec![
             ack(&world.local, &[(&world.peer, 7, next)]),

@@ -207,22 +207,24 @@ fn remote_edit_of_a_held_delete_expects_absent_and_drops_the_hold() {
         at(0),
         full_scan(names.iter().map(|name| file(name, 1, 10)).collect()),
     );
-    assert!(paused(
-        &planner.handle(at(1), full_scan(vec![file("d.jpg", 1, 10)]))
-    ));
+    assert!(paused(&handle_and_judge(
+        &mut planner,
+        at(1),
+        full_scan(vec![file("d.jpg", 1, 10)])
+    )));
 
     let remote = edit(&world.peer, &current(&planner, "a.jpg"), Some(7), 100, 1);
-    planner.handle(at(2), batch(&world, &world.peer, 1, vec![remote]));
-    let commands = planner.handle(at(3), Event::BlocksReady { content: hash(7) });
+    planner.handle(at(4), batch(&world, &world.peer, 1, vec![remote]));
+    let commands = planner.handle(at(5), Event::BlocksReady { content: hash(7) });
     assert_eq!(replaces(&commands)[0].expected, DiskState::Absent);
     planner.handle(
-        at(4),
+        at(6),
         Event::Applied {
             path: path("a.jpg"),
         },
     );
 
-    let commands = planner.handle(at(5), Event::GuardConfirmed);
+    let commands = planner.handle(at(7), Event::GuardConfirmed);
     let mut sent = sent_paths(&commands);
     sent.sort();
     assert_eq!(

@@ -25,6 +25,7 @@ mod check;
 mod compaction;
 mod compaction_sweep;
 mod fs;
+mod guard_gather;
 mod guard_lift;
 mod history;
 mod lifecycle;
@@ -39,6 +40,7 @@ mod review_sweep;
 mod sched;
 mod sim;
 mod spec;
+mod split_delete;
 mod watch;
 
 use proptest::prelude::*;

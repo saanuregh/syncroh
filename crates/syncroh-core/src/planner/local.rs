@@ -11,7 +11,7 @@ use super::publish::Change;
 use super::receive::publishes;
 use super::unmerged::awaits_holding;
 use super::{
-    Command, DiskState, Held, MetadataPlan, Op, Phase, Planner, ScanResult, ScanScope, ScannedFile,
+    Command, DiskState, MetadataPlan, Op, Phase, Planner, ScanResult, ScanScope, ScannedFile,
     StatusEvent, Step,
 };
 use crate::conflict::{Resolution, Side, conflict_copy_name};
@@ -156,7 +156,7 @@ impl Planner {
             self.unsent.remove(&path);
         }
 
-        self.local_deletes(now, deletes, &mut plan.changes, out);
+        self.local_deletes(now, deletes, out);
         self.commit_local(plan.changes, out);
         self.run_steps(now, pulls, None, out);
         self.run_steps(now, plan.resync_steps, Some(DeleteSource::Incoming), out);
@@ -402,33 +402,20 @@ impl Planner {
             && (record.kind == Kind::Dir || !self.mtime_differs(record.mtime_ns, file.mtime_ns))
     }
 
-    /// Refused deletes stay local and are never counted; the guard may hold the others.
-    fn local_deletes(
-        &mut self,
-        now: Duration,
-        deletes: Vec<NfcPath>,
-        changes: &mut Vec<Change>,
-        out: &mut Vec<Command>,
-    ) {
+    /// Refused deletes stay local and are never counted; the others go to the delete guard.
+    fn local_deletes(&mut self, now: Duration, deletes: Vec<NfcPath>, out: &mut Vec<Command>) {
         let mut allowed = Vec::new();
         for path in deletes {
             let Some(entry) = self.index.get(&path).cloned() else {
                 continue;
             };
             if self.allowed(&self.me, &path, true) {
-                allowed.push((path, Held::LocalDelete));
+                allowed.push(path);
             } else if let Some(tombstone) = self.tombstone(now, &entry.record, out) {
                 self.keep_unsent(tombstone, out);
             }
         }
-        for (path, _) in self.hold_if_tripped(now, DeleteSource::Local, allowed, out) {
-            let Some(entry) = self.index.get(&path).cloned() else {
-                continue;
-            };
-            if let Some(tombstone) = self.tombstone(now, &entry.record, out) {
-                changes.push((tombstone, entry.disk_name));
-            }
-        }
+        self.gather_local_deletes(now, allowed, out);
     }
 
     pub(super) fn scanned_record(&self, file: &ScannedFile, version: VersionVector) -> FileRecord {

@@ -110,6 +110,11 @@ device relays them. It can still read the folder.
 - It can write only where it may. Within that, the receiving side keeps what it replaces in
   `.syncroh/trash`, makes conflict copies for concurrent edits, and pauses a folder when deletes
   pass the delete guard threshold until a user confirms (decisions 3, 15, 55, 64).
+- Local deletes are judged together: the guard waits until no new local delete came for 2 s (at
+  most 10 s after the first) and counts them against the folder's size before the first, so one
+  `rm -r` that the watcher reports in several scans cannot send a first part under the
+  threshold. Each local delete reaches peers about 2 s later. Deletes not yet judged are not
+  saved; after a restart the full scan finds the missing files again.
 - Protocol input is bounded: frame sizes per message type (memory grows only as a frame's
   bytes arrive), log entry and batch limits, a few streams per peer, one session per device,
   and a few enrollment setups at once on a device that is not enrolled yet.
@@ -122,6 +127,11 @@ device relays them. It can still read the folder.
 - Delete markers are dropped only once every member has applied them. A member silent for
   `absence_limit_days` stops counting; when it returns, files whose deletes it missed and whose
   history was compacted go to its trash under the delete guard rather than coming back.
+- Known limit: a receive-only device that still holds a delete the writers have already pruned
+  can merge that delete with a writer's new version of the file. It cannot publish the merge, so
+  its version for that path differs from the writers' until the path changes again, and a later
+  edit may reach it as a conflict there. No content is lost; the writers' copies stay correct.
+  The ignored simulator test `gather_seed_99_converges` reproduces it.
 - Acknowledgements of applied changes are signed by each device and bound to the cluster ID, so a
   peer cannot forge another device's progress to make history be dropped early.
 

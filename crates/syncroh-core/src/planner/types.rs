@@ -152,6 +152,11 @@ pub enum Event {
     /// one entry per member it holds any for. A member missing here has acknowledged nothing.
     /// The planner then compacts its own history and prunes tombstones where it is safe.
     Acks(Vec<MemberAck>),
+    /// Time passed. The driver sends it once [`Planner::wake_at`] is reached, so that local
+    /// deletes gathered for the delete guard are judged (M3 decision 22).
+    ///
+    /// [`Planner::wake_at`]: super::Planner::wake_at
+    Tick,
 }
 
 /// The latest acknowledged progress of one member of the folder.

@@ -24,7 +24,8 @@ pub struct Heard {
     pub progress: BTreeMap<(Fingerprint, u64), u64>,
 }
 
-/// A tombstone some node published, and the nodes whose index held it or a newer record.
+/// A tombstone some node published, and the nodes whose index held it or a newer record. A
+/// node that loses its index leaves `committed`; after settling, nodes are only removed.
 #[derive(Clone, Debug)]
 pub struct Tombstone {
     pub record: FileRecord,
@@ -283,6 +284,13 @@ impl Sim {
     }
 
     /// The node lost its index or restarted from an older save: what it dropped is unknown.
+    /// The node lost its index (decision 62), and with it the tombstones it had committed.
+    pub(crate) fn tombstones_lost_by(&mut self, node: usize) {
+        for tombstone in &mut self.history.tombstones {
+            tombstone.committed.remove(&node);
+        }
+    }
+
     pub(crate) fn forget_dropped(&mut self, node: usize) {
         self.history_for(node);
         self.history.forgotten[node].clear();

@@ -357,7 +357,7 @@ fn guard_pause_holds_deletes_until_confirmed() {
     planner.handle(at(0), full_scan(all));
 
     // Three of four files vanish: over 50% and over 2 files.
-    let commands = planner.handle(at(60), full_scan(vec![file("d.jpg", 1, 10)]));
+    let commands = handle_and_judge(&mut planner, at(60), full_scan(vec![file("d.jpg", 1, 10)]));
     assert_eq!(
         commands,
         vec![Command::PauseFolder(PauseReason::DeleteGuard(
@@ -366,7 +366,7 @@ fn guard_pause_holds_deletes_until_confirmed() {
     );
 
     // Still held after another scan, and an incoming delete is held too.
-    let again = planner.handle(at(61), full_scan(vec![file("d.jpg", 1, 10)]));
+    let again = planner.handle(at(62), full_scan(vec![file("d.jpg", 1, 10)]));
     assert!(again.is_empty(), "{again:?}");
     let mut tombstone = record(&world.peer, "d.jpg", None, 70);
     let local_device = DeviceShort::of(&world.local.public().fingerprint());

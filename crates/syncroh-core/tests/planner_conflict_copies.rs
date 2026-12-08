@@ -50,6 +50,51 @@ fn resolution_waits_for_the_remote_losers_copy() {
     assert_eq!(resolution.records[0].content, Some(hash(2)));
 }
 
+/// Simulator `sim_never_loses_content`, seed 77 at 16384 cases: two remote losers at one
+/// path. This device keeps its own `b.jpg` against `desk`'s and `peer`'s concurrent, older
+/// edits and fetches both as conflict copies. The resolution waits for both copies: once out,
+/// the other devices replace their versions, and a copy that had not landed would have no
+/// source left.
+#[test]
+fn resolution_waits_for_every_remote_losers_copy() {
+    for desk_first in [true, false] {
+        let world = World::new();
+        let mut planner = world.planner();
+        planner.handle(at(0), full_scan(vec![file("b.jpg", 2, 20)]));
+        let desks = record(&world.desk, "b.jpg", Some(3), 10);
+        let commands = planner.handle(at(1), batch(&world, &world.desk, 1, vec![desks]));
+        let desk_copy = fetched(&commands);
+        let peers = record(&world.peer, "b.jpg", Some(4), 5);
+        let commands = planner.handle(at(2), batch(&world, &world.peer, 1, vec![peers]));
+        let peer_copy = fetched(&commands);
+        assert_eq!((desk_copy.len(), peer_copy.len()), (1, 1), "{commands:?}");
+        let order = if desk_first {
+            [desk_copy[0].clone(), peer_copy[0].clone()]
+        } else {
+            [peer_copy[0].clone(), desk_copy[0].clone()]
+        };
+
+        let mut sent = Vec::new();
+        for (step, (copy, content)) in order.into_iter().enumerate() {
+            let commands = planner.handle(at(3), Event::BlocksReady { content });
+            assert_eq!(replaces(&commands).len(), 1, "{commands:?}");
+            let commands = planner.handle(at(4), Event::Applied { path: path(&copy) });
+            if step == 0 {
+                assert!(
+                    sent_paths(&commands).is_empty(),
+                    "desk first {desk_first}: published before the second copy: {commands:?}"
+                );
+            }
+            sent.extend(sent_paths(&commands));
+        }
+        assert_eq!(
+            sent,
+            vec![("b.jpg".to_owned(), false)],
+            "desk first {desk_first}"
+        );
+    }
+}
+
 /// Found by the corrected `sim_never_loses_content` (C7). This device published `x` and then
 /// lost its index; meanwhile `peer` made a concurrent `x` that won, and published the
 /// resolution, but could not fetch this device's losing version for the copy. After the

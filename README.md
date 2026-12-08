@@ -12,7 +12,8 @@ Status: third milestone, not released. The wire and storage formats may still ch
   the OS keychain where one is available.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
-  them (`folder reject`).
+  them (`folder reject`). Local deletes are judged together a couple of seconds after the last
+  one, so a large delete is caught as a whole.
 - Trust operations: rotate the recovery words (`root rotate`), require several admins for
   changes (`approvals`, `cluster proposals`, `cluster approve`), snapshot the membership log
   (`cluster snapshot`), send-only folders (`send_only`, `folder override`), and automatic

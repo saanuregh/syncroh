@@ -126,12 +126,15 @@ impl Planner {
         self.cancel_unwanted(cancelled, out);
     }
 
-    /// Nothing is in flight at or above `path`, and no step waits there.
+    /// Nothing is in flight at or above `path`, no step waits there, and no local delete there
+    /// waits for the delete guard's judgement: records merge against the tombstone it records,
+    /// or against the file if it comes back.
     pub(super) fn settled(&self, path: &NfcPath) -> bool {
         !self.ops.contains_key(path)
             && !self.ancestor_busy(path)
             && !self.blocked.contains_key(path)
             && !matches!(self.held.get(path), Some(Held::Remote(_)))
+            && !self.guard.is_gathered(path)
     }
 
     /// A record for a path whose step the guard holds or a full directory blocks. A newer

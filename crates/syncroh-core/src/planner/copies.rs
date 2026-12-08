@@ -53,26 +53,37 @@ impl Planner {
         }
     }
 
-    /// Queues a committed resolution for publishing, or keeps it until its copy is here.
+    /// Queues a committed resolution for publishing, or keeps it until its copies are here:
+    /// every wait at its path holds the latest one.
     pub(super) fn queue_resolution(&mut self, entry: IndexEntry) {
-        let waiting = self
-            .copy_waits
-            .values_mut()
-            .find(|wait| wait.main == entry.record.path);
-        match waiting {
-            Some(wait) => wait.resolution = Some(entry),
-            None => self.resolutions.push(entry),
+        let mut waiting = false;
+        for wait in self.copy_waits.values_mut() {
+            if wait.main == entry.record.path {
+                wait.resolution = Some(entry.clone());
+                waiting = true;
+            }
+        }
+        if !waiting {
+            self.resolutions.push(entry);
         }
     }
 
     /// The copy at `copy` landed, or failed because no device holds its content: the
     /// resolution waiting for it goes out, unless a newer step at its path is in flight,
-    /// whose record will replace it.
+    /// whose record will replace it, or another remote loser's copy at that path is not here
+    /// yet (that wait holds it too): once out, the losing devices replace their versions.
     pub(super) fn copy_done(&mut self, copy: &NfcPath) {
-        if let Some(wait) = self.copy_waits.remove(copy)
-            && let Some(entry) = wait.resolution
-            && !self.ops.contains_key(&entry.record.path)
-        {
+        let Some(wait) = self.copy_waits.remove(copy) else {
+            return;
+        };
+        let Some(entry) = wait.resolution else {
+            return;
+        };
+        let other_copy_waits = self
+            .copy_waits
+            .values()
+            .any(|other| other.main == wait.main);
+        if !other_copy_waits && !self.ops.contains_key(&entry.record.path) {
             self.resolutions.push(entry);
         }
     }

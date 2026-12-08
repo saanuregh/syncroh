@@ -269,6 +269,7 @@ impl Engine {
                 Some(event) = events.recv() => self.on_session_event(event).await,
                 Some(message) = internal.recv() => self.on_internal(message).await,
                 _ = save.tick() => {
+                    self.wake_planners();
                     self.save_dirty().await;
                     self.events.flush();
                     self.send_acks(false).await;

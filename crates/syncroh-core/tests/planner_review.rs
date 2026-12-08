@@ -44,9 +44,9 @@ fn restart_keeps_the_guard_pause_and_its_held_deletes() {
     let all = names(200);
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(files(&all)));
-    let commands = planner.handle(at(60), full_scan(files(&all[80..])));
+    let commands = handle_and_judge(&mut planner, at(60), full_scan(files(&all[80..])));
     assert_eq!(deletes_sent(&commands), 80);
-    let commands = planner.handle(at(120), full_scan(files(&all[160..])));
+    let commands = handle_and_judge(&mut planner, at(120), full_scan(files(&all[160..])));
     assert!(commands.contains(&LOCAL_PAUSE), "{commands:?}");
     assert_eq!(deletes_sent(&commands), 0);
 
@@ -77,14 +77,14 @@ fn restart_keeps_the_guard_window() {
     let all = names(200);
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(files(&all)));
-    let commands = planner.handle(at(60), full_scan(files(&all[80..])));
+    let commands = handle_and_judge(&mut planner, at(60), full_scan(files(&all[80..])));
     assert_eq!(deletes_sent(&commands), 80);
 
     let spec = world.spec(Vec::new());
     let (mut restored, commands) = restore(&world, world.config(), &spec, planner.state());
     assert!(!commands.contains(&LOCAL_PAUSE), "{commands:?}");
     restored.handle(at(70), full_scan(files(&all[80..])));
-    let commands = restored.handle(at(120), full_scan(files(&all[160..])));
+    let commands = handle_and_judge(&mut restored, at(120), full_scan(files(&all[160..])));
     assert!(commands.contains(&LOCAL_PAUSE), "{commands:?}");
     assert_eq!(deletes_sent(&commands), 0);
 }

@@ -109,6 +109,12 @@ pub enum Op {
         node: usize,
         days: u64,
     },
+    /// The user of `node` deletes every file at once, and the deletes reach its planner in
+    /// `parts` scans within the delete guard's quiet period (M3 decision 22).
+    SplitDelete {
+        node: usize,
+        parts: usize,
+    },
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
@@ -218,6 +224,7 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
         3 => (0..4usize).prop_map(|node| Op::Compact { node }),
         1 => (0..4usize, prop_oneof![Just(30u64), Just(120u64)])
             .prop_map(|(node, days)| Op::Absent { node, days }),
+        1 => (writer(), 2..4usize).prop_map(|(node, parts)| Op::SplitDelete { node, parts }),
     ]
 }
 
@@ -361,6 +368,7 @@ pub fn apply(sim: &mut Sim, op: &Op) {
         Op::Ack { node } => sim.send_ack(node),
         Op::Compact { node } => sim.feed_acks(node),
         Op::Absent { node, days } => sim.absent(node, days),
+        Op::SplitDelete { node, parts } => sim.split_delete(node, parts),
         Op::RejectPaused => {
             for node in 0..sim.nodes.len() {
                 if matches!(sim.nodes[node].paused, Some(PauseReason::DeleteGuard(_))) {

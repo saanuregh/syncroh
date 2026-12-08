@@ -16,7 +16,9 @@
 //!   are reported in [`SyncReport::still_changing`] instead of waited for;
 //! - its pull round, and any round in progress, finished;
 //! - no disk step is in flight and no fetch is busy (a fetch counts only while it runs or can
-//!   be retried with a connected peer).
+//!   be retried with a connected peer);
+//! - no local delete waits for the delete guard to judge it (M3 decision 22), so a delete the
+//!   call found has been sent or held when it returns.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -169,6 +171,7 @@ impl Engine {
             && runtime.round.is_none()
             && runtime.rounds_finished >= wait.round
             && runtime.steps.is_empty()
+            && !runtime.deletes_gathered()
             && !runtime
                 .fetches
                 .values()

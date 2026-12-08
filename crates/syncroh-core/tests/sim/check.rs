@@ -307,7 +307,8 @@ fn disk_matches_index(
 /// conflict copy name. The fake folder loses content only to a user or to a trash, so content
 /// that is in no folder and in no such trash went to a user, or to a trash under another path
 /// whose own record is checked on its own. Content in a trash counts as lost unless a later
-/// record supersedes it. Paths where an author that lost write access during the run
+/// record supersedes it. A version its user renamed counts as replaced once its bytes are
+/// replaced at the new name. Paths where an author that lost write access during the run
 /// published are left out ([`Sim::revoked_at`]).
 ///
 /// Weak spot: once a user edits a path after a conflict, the edit includes the loser's
@@ -367,7 +368,20 @@ pub fn no_content_lost(sim: &Sim) -> Vec<String> {
             })
         };
         let superseded = superseded_at(&record.path) || superseded_at(&copy_name);
-        if !in_a_folder && !superseded && !overridden(sim, record) {
+        // A version its user renamed moved with its bytes: what replaced them at the new name
+        // replaced it too.
+        let replaced_after_move = sim.nodes.iter().any(|node| {
+            node.fs.user_moved.iter().any(|(from, to, moved)| {
+                let at_new_name = FileRecord {
+                    path: to.clone(),
+                    ..record.clone()
+                };
+                *moved == content
+                    && node.fs.same_name(from.as_str(), record.path.as_str())
+                    && (superseded_at(to) || overridden(sim, &at_new_name))
+            })
+        });
+        if !in_a_folder && !superseded && !replaced_after_move && !overridden(sim, record) {
             broken.push(format!(
                 "content {:02x} of {} ({:?}) is in no folder and nothing replaced it",
                 content[0], record.path, record.version
@@ -414,12 +428,15 @@ pub fn storage_misuse(sim: &Sim) -> Vec<String> {
 /// M2 decision 6: once every counted node committed a tombstone, no node later holds a live
 /// record that the tombstone dominates; a newer edit is not dominated. Left out: a node absent
 /// past the limit that missed the tombstone before it settled (the known limit of decision 4),
-/// and tombstones whose author lost write access ([`Sim::lost_write`]). A node that drops a
-/// path and later takes an older record there is caught as it happens
-/// (`history::note_forgotten`, in `sim.violations`).
+/// tombstones whose author lost write access ([`Sim::lost_write`]), and tombstones every node
+/// that committed them lost with its index (decision 62): no device holds them any more, so
+/// the pull after a reset cannot bring them back. A node that drops a path and later takes an
+/// older record there is caught as it happens (`history::note_forgotten`, in
+/// `sim.violations`).
 pub fn deleted_stays_deleted(sim: &Sim) -> Vec<String> {
     let mut broken = Vec::new();
-    for tombstone in sim.history.tombstones.iter().filter(|t| t.settled) {
+    let held = |t: &&crate::history::Tombstone| t.settled && !t.committed.is_empty();
+    for tombstone in sim.history.tombstones.iter().filter(held) {
         let gone = &tombstone.record;
         if sim.lost_write(gone) {
             continue;

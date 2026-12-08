@@ -22,7 +22,7 @@ fn files(names: &[String]) -> Vec<ScannedFile> {
 fn tripped_by_local_deletes(world: &World, all: &[String]) -> Planner {
     let mut planner = world.planner();
     planner.handle(at(0), full_scan(files(all)));
-    let commands = planner.handle(at(60), full_scan(files(&all[160..])));
+    let commands = handle_and_judge(&mut planner, at(60), full_scan(files(&all[160..])));
     assert!(
         commands.contains(&Command::PauseFolder(PauseReason::DeleteGuard(
             DeleteSource::Local
@@ -46,7 +46,7 @@ fn pause_lifts_when_every_held_delete_is_gone() {
     assert_eq!(planner.delete_guard_paused(), None);
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
 
-    let commands = planner.handle(at(80), full_scan(files(&all[1..])));
+    let commands = handle_and_judge(&mut planner, at(80), full_scan(files(&all[1..])));
     assert_eq!(sent_paths(&commands), vec![(all[0].clone(), true)]);
 }
 
@@ -71,7 +71,7 @@ fn rejecting_local_deletes_pulls_the_files_back() {
     );
 
     let deleted: Vec<&str> = all[..160].iter().map(String::as_str).collect();
-    let commands = planner.handle(at(71), scan_of(&deleted, Vec::new()));
+    let commands = handle_and_judge(&mut planner, at(71), scan_of(&deleted, Vec::new()));
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
     let mut pulled: Vec<String> = fetched(&commands)
         .into_iter()
@@ -152,7 +152,7 @@ fn replaced_held_delete_keeps_the_pause() {
     assert!(planner.delete_guard_paused().is_some());
 
     let paths: Vec<&str> = held.iter().map(String::as_str).collect();
-    let commands = planner.handle(at(40), scan_of(&paths, Vec::new()));
+    let commands = handle_and_judge(&mut planner, at(40), scan_of(&paths, Vec::new()));
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
     assert!(planner.delete_guard_paused().is_some());
 }

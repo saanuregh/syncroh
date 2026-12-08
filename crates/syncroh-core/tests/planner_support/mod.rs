@@ -12,7 +12,7 @@ pub use std::time::Duration;
 
 pub use syncroh_core::conflict::DEFAULT_MTIME_TOLERANCE_NS;
 pub use syncroh_core::crypto::{Fingerprint, Seed, SigningKey};
-pub use syncroh_core::guard::{DeleteSource, GuardSettings};
+pub use syncroh_core::guard::{DeleteSource, GATHER_QUIET, GuardSettings};
 pub use syncroh_core::index::{DeviceShort, FileRecord, Kind, SignedBatch, VersionVector};
 pub use syncroh_core::paths::{InvalidReason, NfcPath, Target};
 pub use syncroh_core::planner::{
@@ -213,6 +213,14 @@ pub fn batch_in(
     )
     .unwrap();
     Event::RemoteBatch(signed)
+}
+
+/// Handles `event`, then [`Event::Tick`] once the delete guard's quiet period has passed, so
+/// the local deletes the event found are judged (M3 decision 22); the commands of both.
+pub fn handle_and_judge(planner: &mut Planner, now: Duration, event: Event) -> Vec<Command> {
+    let mut commands = planner.handle(now, event);
+    commands.extend(planner.handle(now + GATHER_QUIET, Event::Tick));
+    commands
 }
 
 pub fn sent_paths(commands: &[Command]) -> Vec<(String, bool)> {

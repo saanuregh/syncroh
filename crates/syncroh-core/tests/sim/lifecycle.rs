@@ -69,6 +69,7 @@ impl Sim {
         entry.seen_progress.clear();
         entry.store.clear();
         self.forget_dropped(node);
+        self.tombstones_lost_by(node);
         if let Some(acks) = self.history.acks.get_mut(node) {
             acks.clear();
         }

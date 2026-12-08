@@ -249,8 +249,14 @@ impl FolderRuntime {
         fetch.running || (fetch.failures < MAX_FETCH_ATTEMPTS && fetch.has_candidate(members))
     }
 
+    /// Local deletes wait for the delete guard to judge them (M3 decision 22).
+    pub(super) fn deletes_gathered(&self) -> bool {
+        self.planner.as_ref().and_then(Planner::wake_at).is_some()
+    }
+
     pub(super) fn is_idle(&self, members: &[syncroh_core::crypto::Fingerprint]) -> bool {
-        !self.scan_running
+        !self.deletes_gathered()
+            && !self.scan_running
             && self.scan_queue.is_empty()
             && self.delayed_rescans == 0
             && self.steps.is_empty()
@@ -306,6 +312,18 @@ impl FolderRuntime {
 }
 
 impl Engine {
+    /// Queues [`Event::Tick`] for every folder whose planner waits to be woken, so local
+    /// deletes it gathered are judged once due; called from the event loop's one-second tick.
+    /// Every second rather than at [`Planner::wake_at`] only, because the planner also judges
+    /// at once after the wall clock was set back.
+    pub(super) fn wake_planners(&mut self) {
+        for (id, runtime) in &self.folders {
+            if runtime.deletes_gathered() {
+                self.pending.push_back((id.clone(), Event::Tick));
+            }
+        }
+    }
+
     /// Opens the folder, restores its planner and starts its watcher. A folder that cannot
     /// start is kept with its error or pause in the status.
     pub(super) async fn start_folder(&mut self, config: FolderConfig) {

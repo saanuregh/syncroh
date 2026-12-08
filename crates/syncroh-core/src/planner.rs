@@ -11,11 +11,11 @@
 //! content has not touched the disk, so a newer record or a scan that finds the user changed
 //! the path drops it instead ([`Command::CancelFetch`]). The index changes only when a
 //! step completes, so for a present path it describes the disk; the only other beliefs about
-//! the disk are this device's refused changes (`unsent`), deletes the guard holds, and the
-//! directories that hold present entries. After [`Event::ApplyFailed`] the path is rescanned:
-//! if the disk changed, the scan records the local change and the waiting records merge
-//! against it, so a concurrent edit becomes a conflict (decision 36); if not, the path is
-//! reported and parked, and retried on the next full scan, when a step above or below it
+//! the disk are this device's refused changes (`unsent`), deletes the guard holds or gathers,
+//! and the directories that hold present entries. After [`Event::ApplyFailed`] the path is
+//! rescanned: if the disk changed, the scan records the local change and the waiting records
+//! merge against it, so a concurrent edit becomes a conflict (decision 36); if not, the path
+//! is reported and parked, and retried on the next full scan, when a step above or below it
 //! completes, or when a new record for it arrives.
 //!
 //! A device that merges concurrent records with different payloads publishes the result as its
@@ -28,6 +28,7 @@ mod apply;
 mod committed;
 mod compact;
 mod copies;
+mod delete_guard;
 mod fetch;
 mod history;
 mod local;
@@ -281,11 +282,14 @@ impl Planner {
             Event::PullDone { answered } => self.pull_done(answered, &mut out),
             Event::Override => self.override_requested = true,
             Event::Acks(acks) => self.on_acks(now, acks, &mut out),
+            // Gathered deletes due now are judged below, as after every event.
+            Event::Tick => {}
         }
         if self.override_requested && self.phase == Phase::Running {
             self.override_requested = false;
             self.override_out_of_sync(now, &mut out);
         }
+        self.judge_gathered_deletes(now, &mut out);
         self.lift_guard_if_released(scan_with_holds);
         // Resolutions are published before waiting records merge, so those merge against the
         // published record rather than the unsigned one it replaces.
@@ -296,22 +300,6 @@ impl Planner {
         }
         self.prune_committed();
         out
-    }
-
-    /// A scan found every file whose delete the guard held back on disk: nothing is left to
-    /// confirm, so the pause lifts. Only a scan does this, so the disk is known to hold them; a
-    /// newer record that replaced a held delete leaves the pause, since applying it may still
-    /// fail and the next scan see the file gone again. Incoming deletes waiting to merge again
-    /// (as after a restart, before they are held) keep it too.
-    fn lift_guard_if_released(&mut self, scan_with_holds: bool) {
-        let incoming_delete_waits = self.waiting.values().flatten().any(|record| record.deleted);
-        if scan_with_holds
-            && self.held.is_empty()
-            && !incoming_delete_waits
-            && self.guard.paused_by().is_some()
-        {
-            self.guard.resume();
-        }
     }
 
     fn stop(&mut self, reason: PauseReason, out: &mut Vec<Command>) {
@@ -536,9 +524,9 @@ impl Planner {
     }
 
     /// The live version believed to be on disk: a refused local change, else the index
-    /// record of a present path. A delete the guard holds is already gone from disk.
+    /// record of a present path. A delete the guard holds or gathers is already gone from disk.
     fn on_disk_record(&self, path: &NfcPath) -> Option<&FileRecord> {
-        if matches!(self.held.get(path), Some(Held::LocalDelete)) {
+        if matches!(self.held.get(path), Some(Held::LocalDelete)) || self.guard.is_gathered(path) {
             return None;
         }
         let record = match self.unsent.get(path) {

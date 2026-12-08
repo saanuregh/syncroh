@@ -219,17 +219,39 @@ impl Sim {
         });
     }
 
-    /// Runs one piece of queued work, chosen at random; false when nothing is queued.
+    /// Runs one piece of queued work, chosen at random, after waking the planners whose time
+    /// came. With nothing queued, the clock moves to the next planner wake (M3 decision 22);
+    /// false when there is none either.
     pub fn step(&mut self) -> bool {
         if self.queue.is_empty() {
-            return false;
+            let Some(next) = self.nodes.iter().filter_map(|n| n.planner.wake_at()).min() else {
+                return false;
+            };
+            self.steps += 1;
+            self.now = self.now.max(next);
+            self.wake_due();
+            return true;
         }
         self.steps += 1;
         self.advance(400);
+        self.wake_due();
         let index = usize::try_from(self.rng.below(self.queue.len() as u64)).unwrap();
         let work = self.queue.swap_remove(index);
         self.run(work);
         true
+    }
+
+    /// Sends [`Event::Tick`] to every planner whose wake time has come, as the node's timer.
+    fn wake_due(&mut self) {
+        for node in 0..self.nodes.len() {
+            if self.nodes[node]
+                .planner
+                .wake_at()
+                .is_some_and(|at| at <= self.now)
+            {
+                self.handle(node, Event::Tick);
+            }
+        }
     }
 
     pub fn run_steps(&mut self, count: u64) {
@@ -446,7 +468,7 @@ impl Sim {
         self.queue_event(node, event);
     }
 
-    fn scan(&mut self, node: usize, scope: ScanScope) {
+    pub(crate) fn scan(&mut self, node: usize, scope: ScanScope) {
         let mut found = self.nodes[node].fs.scan(&scope);
         let mut busy = Vec::new();
         for file in &mut found {

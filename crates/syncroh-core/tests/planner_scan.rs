@@ -52,7 +52,8 @@ fn unknown_paths_are_kept_not_deleted() {
     assert!(!current(&planner, "top.txt").deleted);
 
     // Seen again and really gone, the files are deleted as usual.
-    let commands = planner.handle(
+    let commands = handle_and_judge(
+        &mut planner,
         at(3),
         full_scan(vec![dir("photos", 10), file("top.txt", 3, 10)]),
     );
@@ -77,9 +78,9 @@ fn directory_only_ignore_pattern_keeps_files_of_that_name() {
     let mut planner = world.build(config, world.local.clone());
     let commands = planner.handle(at(0), full_scan(vec![file("build", 1, 10)]));
     assert_eq!(sent_paths(&commands), vec![("build".to_owned(), false)]);
-    let commands = planner.handle(at(1), full_scan(Vec::new()));
+    let commands = handle_and_judge(&mut planner, at(1), full_scan(Vec::new()));
     assert_eq!(sent_paths(&commands), vec![("build".to_owned(), true)]);
-    let commands = planner.handle(at(2), full_scan(vec![dir("build", 20)]));
+    let commands = planner.handle(at(4), full_scan(vec![dir("build", 20)]));
     assert!(sent_paths(&commands).is_empty(), "{commands:?}");
 }
 

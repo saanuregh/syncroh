@@ -127,6 +127,7 @@ impl Planner {
         if self.phase != Phase::Running
             || !self.settled(path)
             || self.held.contains_key(path)
+            || self.guard.is_gathered(path)
             || self.unsent.contains_key(path)
         {
             return false;
@@ -268,10 +269,10 @@ impl Planner {
         kept
     }
 
-    /// [`Event::Override`](super::Event::Override). Paths with a step in flight or a held
-    /// delete, ignored paths and names this device cannot hold stay out of sync. A delete
-    /// where nothing is live elsewhere deletes nothing, so the guard does not count it, but
-    /// it waits while the guard holds deletes.
+    /// [`Event::Override`](super::Event::Override). Paths with a step in flight or a held or
+    /// gathered delete, ignored paths and names this device cannot hold stay out of sync. A
+    /// delete where nothing is live elsewhere deletes nothing, so the guard does not count it,
+    /// but it waits while the guard holds deletes.
     pub(super) fn override_out_of_sync(&mut self, now: Duration, out: &mut Vec<Command>) {
         let paths: Vec<NfcPath> = self
             .out_of_sync
@@ -279,6 +280,7 @@ impl Planner {
             .filter(|(path, records)| {
                 self.settled(path)
                     && !self.held.contains_key(*path)
+                    && !self.guard.is_gathered(path)
                     && !self.ignored_at(path, records)
             })
             .map(|(path, _)| path.clone())

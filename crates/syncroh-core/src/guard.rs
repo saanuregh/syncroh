@@ -2,11 +2,31 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Mass-delete guard over a sliding window (decisions 41 and 55).
+//! Mass-delete guard over a sliding window (decisions 41 and 55), and the gathering of local
+//! deletes before it judges them (M3 decision 22).
+//!
+//! One `rm -r` can reach the planner as several scans: the watcher's debounce splits events
+//! that straddle a tick, and a rescan of files the daemon just wrote lands on a later delete.
+//! Judged scan by scan, a first part at or under the threshold would go out before the folder
+//! pauses. So local deletes are gathered, unsent, until the folder has had no new local delete
+//! for [`GATHER_QUIET`], or [`GATHER_LONGEST`] after the first, and then judged as one batch
+//! against the folder's file count before the first of them. Incoming deletes are judged per
+//! batch: a remote batch is already one unit. Gathered deletes are not saved: after a restart
+//! the full scan finds the missing files again.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::paths::NfcPath;
+
+/// How long a folder must go without a new local delete before the gathered ones are judged;
+/// longer than the watcher's 1 s debounce, so the scans of one `rm -r` fall within it.
+pub const GATHER_QUIET: Duration = Duration::from_secs(2);
+
+/// The longest a local delete waits to be judged, so a steady stream of deletes is still sent.
+pub const GATHER_LONGEST: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuardSettings {
@@ -54,6 +74,17 @@ pub struct GuardState {
     pub window: Vec<DeleteBatch>,
 }
 
+/// Local deletes not judged yet: files gone from disk whose tombstones are neither recorded
+/// nor sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Gathered {
+    paths: BTreeSet<NfcPath>,
+    first_at: Duration,
+    last_at: Duration,
+    /// The folder's live file count before the first of them.
+    live_before: u64,
+}
+
 /// One guard per folder. Local and incoming deletes share one window, so a mix of both also
 /// trips it, and once tripped every further delete in either direction is held.
 #[derive(Clone, Debug)]
@@ -61,6 +92,7 @@ pub struct DeleteGuard {
     settings: GuardSettings,
     window: Vec<DeleteBatch>,
     paused_by: Option<DeleteSource>,
+    gathered: Option<Gathered>,
 }
 
 impl DeleteGuard {
@@ -69,6 +101,7 @@ impl DeleteGuard {
             settings,
             window: Vec::new(),
             paused_by: None,
+            gathered: None,
         }
     }
 
@@ -116,13 +149,84 @@ impl DeleteGuard {
         }
     }
 
-    /// A guard that continues from `state`.
+    /// A guard that continues from `state`, with nothing gathered.
     pub fn restore(settings: GuardSettings, state: GuardState) -> DeleteGuard {
         DeleteGuard {
             settings,
             window: state.window,
             paused_by: state.paused_by,
+            gathered: None,
         }
+    }
+
+    /// Gathers local deletes a scan found, to be judged with the ones before and after them.
+    /// `live_files` is the folder's live file count before these deletes; only the first
+    /// gather's count is kept. Call only while not paused: a paused guard holds every delete.
+    pub fn gather(&mut self, now: Duration, paths: Vec<NfcPath>, live_files: u64) {
+        if paths.is_empty() {
+            return;
+        }
+        let gathered = self.gathered.get_or_insert_with(|| Gathered {
+            paths: BTreeSet::new(),
+            first_at: now,
+            last_at: now,
+            live_before: live_files,
+        });
+        gathered.paths.extend(paths);
+        gathered.last_at = now;
+    }
+
+    pub fn is_gathered(&self, path: &NfcPath) -> bool {
+        self.gathered
+            .as_ref()
+            .is_some_and(|gathered| gathered.paths.contains(path))
+    }
+
+    pub fn gathered(&self) -> impl Iterator<Item = &NfcPath> {
+        self.gathered
+            .iter()
+            .flat_map(|gathered| gathered.paths.iter())
+    }
+
+    /// Drops a gathered delete whose file is back on disk, or whose path a remote record took.
+    /// The gathering ends with its last delete, so the next one starts a new quiet period
+    /// against the count before it.
+    pub fn release_gathered(&mut self, path: &NfcPath) {
+        if let Some(gathered) = &mut self.gathered {
+            gathered.paths.remove(path);
+            if gathered.paths.is_empty() {
+                self.gathered = None;
+            }
+        }
+    }
+
+    /// When the gathered deletes are due to be judged: after the quiet period since the last
+    /// one, or the longest wait since the first, whichever comes first.
+    pub fn gathered_due_at(&self) -> Option<Duration> {
+        let gathered = self.gathered.as_ref()?;
+        Some((gathered.last_at + GATHER_QUIET).min(gathered.first_at + GATHER_LONGEST))
+    }
+
+    /// Takes the gathered deletes once they are due at `now`, with the folder's live file count
+    /// before the first of them, for [`DeleteGuard::check`]. The wall clock may jump: a
+    /// gathering dated in the future is due as well, so a clock set back never keeps deletes
+    /// unsent.
+    pub fn take_due(&mut self, now: Duration) -> Option<(Vec<NfcPath>, u64)> {
+        let gathered = self.gathered.as_ref()?;
+        let due = self.gathered_due_at().is_some_and(|due| now >= due) || now < gathered.last_at;
+        if !due {
+            return None;
+        }
+        let gathered = self.gathered.take()?;
+        Some((gathered.paths.into_iter().collect(), gathered.live_before))
+    }
+
+    /// Takes every gathered delete at once, as when the guard pauses and holds them all.
+    pub fn take_gathered(&mut self) -> Vec<NfcPath> {
+        self.gathered
+            .take()
+            .map(|gathered| gathered.paths.into_iter().collect())
+            .unwrap_or_default()
     }
 
     pub fn state(&self) -> GuardState {
