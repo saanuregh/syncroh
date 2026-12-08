@@ -134,9 +134,16 @@ impl Device {
         &self,
         adjust: impl FnOnce(&mut NodeOptions),
     ) -> Result<Node, NodeError> {
+        let mut options = self.options();
+        adjust(&mut options);
+        Node::start(options).await
+    }
+
+    /// The options [`Device::launch`] starts the node with: a local endpoint that finds peers
+    /// through [`introduce`].
+    pub fn options(&self) -> NodeOptions {
         let lookup = self.lookup.clone();
         let mut options = NodeOptions::new(self.config_path(), self.state_dir());
-        adjust(&mut options);
         options.bind = Some(Box::new(move |secret| {
             Box::pin(async move {
                 Endpoint::builder(Empty)
@@ -151,7 +158,7 @@ impl Device {
                     .map_err(BindEndpointError::Bind)
             })
         }));
-        Node::start(options).await
+        options
     }
 
     pub fn write(&self, folder: &str, path: &str, bytes: &[u8]) {

@@ -7,9 +7,14 @@
 //! A new fetch first looks for the content on this device and copies it (`reuse.rs`); only
 //! when no copy there holds it does it go to a connected peer that shares the folder. Either
 //! way the content is verified and the temp file finished before `BlocksReady`. Each attempt
-//! goes to the connected member asked longest ago (one never asked first) among those that
-//! have not answered that they do not hold the content. A failed fetch is retried after a
-//! pause that doubles from [`FETCH_RETRY`] up to [`MAX_FETCH_RETRY`]. Once every connected
+//! takes pieces from as many connected members as the file has pieces, at most
+//! [`MAX_PEERS_PER_FETCH`](crate::transfer::MAX_PEERS_PER_FETCH) (`transfer/pieces.rs`), among
+//! those that have not answered that they do not hold the content: members never asked first,
+//! then those asked longest ago, taking turns among equals so that new fetches spread across
+//! the members. A member that connects while an attempt runs joins it, up to the same limit.
+//! An attempt fails once every member in it left; one that answered "not found" stays out of
+//! later attempts. A failed fetch is retried after a pause that doubles from [`FETCH_RETRY`]
+//! up to [`MAX_FETCH_RETRY`]. Once every connected
 //! member answered "not found", it waits for a new batch for its path or a member that has not
 //! answered so. A member's first session starts the pause and the failure count over, unless
 //! it answered "not found". After [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer
@@ -21,6 +26,7 @@
 //! it (`storage/steps.rs`). The content file is removed once the last step using it finished
 //! and no fetch of it runs; a step that needs it again later fetches it again.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use syncroh_core::crypto::Fingerprint;
@@ -31,9 +37,8 @@ use tracing::{debug, warn};
 
 use super::folder::{Fetch, MAX_FETCH_ATTEMPTS};
 use super::run::{Engine, Internal};
-use crate::protocol::BlocksRefusal;
-use crate::transfer::TransferError;
-use crate::transport::blocking;
+use crate::transfer::peers_for;
+use crate::transport::{Session, blocking};
 
 const FETCH_RETRY: Duration = Duration::from_secs(2);
 const MAX_FETCH_RETRY: Duration = Duration::from_secs(60);
@@ -41,9 +46,11 @@ const MAX_FETCH_RETRY: Duration = Duration::from_secs(60);
 /// Why a fetch attempt failed.
 pub(super) struct FetchFailure {
     pub(super) fetch: u64,
-    pub(super) peer: Fingerprint,
+    /// The member that left the attempt last, if any took part.
+    pub(super) peer: Option<Fingerprint>,
     pub(super) error: String,
-    pub(super) not_found: bool,
+    /// The members that answered they do not hold the content.
+    pub(super) not_found: Vec<Fingerprint>,
 }
 
 impl Engine {
@@ -75,6 +82,8 @@ impl Engine {
                 request,
                 running: local,
                 task: None,
+                joining: None,
+                working: Default::default(),
                 failures: 0,
                 attempts: 0,
                 asked: Default::default(),
@@ -162,18 +171,23 @@ impl Engine {
         }
     }
 
-    /// Starts every waiting fetch whose pause is over on the connected member it asked longest
-    /// ago, and schedules the next retry for the fetches still paused.
+    /// Starts every waiting fetch whose pause is over on the connected members it may use, hands
+    /// each running attempt the members that connected since, and schedules the next retry for
+    /// the fetches still paused.
     pub(super) fn pump_fetches(&mut self, folder: &str) {
         if self.stopping.is_some() {
             return;
         }
         self.fail_unfetchable(folder);
         let members = self.peers.connected_members(&self.spec, folder, &self.me);
+        let sessions: Vec<(Fingerprint, Arc<Session>)> = members
+            .iter()
+            .filter_map(|peer| Some((*peer, self.peers.session(peer)?)))
+            .collect();
         let Some(runtime) = self.folders.get_mut(folder).filter(|r| r.takes_work()) else {
             return;
         };
-        if members.is_empty() {
+        if sessions.is_empty() {
             return;
         }
         let generation = runtime.generation;
@@ -181,6 +195,7 @@ impl Engine {
         let mut next_retry: Option<tokio::time::Instant> = None;
         for (content, fetch) in &mut runtime.fetches {
             if fetch.running {
+                fetch.add_peers(&sessions, self.fetch_turn);
                 continue;
             }
             if !fetch.has_candidate(&members) {
@@ -190,20 +205,19 @@ impl Engine {
                 next_retry = Some(next_retry.map_or(at, |next| next.min(at)));
                 continue;
             }
-            let peer = members
-                .iter()
-                .filter(|peer| !fetch.not_found.contains(*peer))
-                .min_by_key(|peer| fetch.asked.get(*peer).copied())
-                .copied();
-            let Some(peer) = peer else {
+            let chosen = fetch.candidates(&sessions, self.fetch_turn);
+            let Some((_, first)) = chosen.first().cloned() else {
                 continue;
             };
-            let Some(session) = self.peers.session(&peer) else {
-                continue;
-            };
+            self.fetch_turn = self.fetch_turn.wrapping_add(1);
+            let (joining, sources) = tokio::sync::mpsc::unbounded_channel();
             fetch.running = true;
             fetch.attempts += 1;
-            fetch.asked.insert(peer, fetch.attempts);
+            fetch.joining = Some(joining);
+            fetch.working.clear();
+            for (peer, session) in chosen.iter().take(peers_for(fetch.request.size)) {
+                fetch.hand(*peer, session);
+            }
             let (request, internal, folder, content, id) = (
                 fetch.request.clone(),
                 self.internal.clone(),
@@ -212,21 +226,21 @@ impl Engine {
                 fetch.id,
             );
             let task = tokio::spawn(async move {
-                let message = match session.request_blocks(&folder, &request).await {
+                let message = match first.request_pieces(&folder, &request, sources).await {
                     Ok(_) => Internal::Fetched {
                         folder,
                         generation,
                         content,
                         fetch: id,
                     },
-                    Err(error) => Internal::FetchFailed {
+                    Err(failed) => Internal::FetchFailed {
                         folder,
                         generation,
                         content,
                         fetch: id,
-                        peer,
-                        not_found: matches!(error, TransferError::Refused(BlocksRefusal::NotFound)),
-                        error: crate::text::error_chain(&error),
+                        peer: failed.peer,
+                        not_found: failed.not_found,
+                        error: crate::text::error_chain(&failed.error),
                     },
                 };
                 let _ = internal.send(message);
@@ -279,10 +293,10 @@ impl Engine {
         };
         fetch.running = false;
         fetch.task = None;
+        fetch.joining = None;
+        fetch.working.clear();
         fetch.failures = fetch.failures.saturating_add(1);
-        if not_found {
-            fetch.not_found.insert(peer);
-        }
+        fetch.not_found.extend(not_found);
         let pause = FETCH_RETRY
             .saturating_mul(1 << (fetch.failures - 1).min(16))
             .min(MAX_FETCH_RETRY);
@@ -290,16 +304,16 @@ impl Engine {
         fetch.retry_at = Some(at);
         let path = &fetch.request.path;
         match fetch.failures {
-            1 => warn!(folder, %path, %peer, error, ?pause, "fetch failed; will retry"),
+            1 => warn!(folder, %path, ?peer, error, ?pause, "fetch failed; will retry"),
             MAX_FETCH_ATTEMPTS => warn!(
                 folder,
                 %path,
-                %peer,
+                ?peer,
                 error,
                 "fetch keeps failing; it no longer holds the folder busy but keeps retrying \
                  while a connected peer may hold the content"
             ),
-            _ => debug!(folder, %path, %peer, error, ?pause, "fetch failed again; will retry"),
+            _ => debug!(folder, %path, ?peer, error, ?pause, "fetch failed again; will retry"),
         }
         self.schedule_fetch_retry(at);
         self.fail_unfetchable(folder);
@@ -407,5 +421,64 @@ impl Engine {
             runtime.content_steps.remove(&content);
             self.discard_unwanted(folder, content);
         }
+    }
+}
+
+impl Fetch {
+    /// The connected members this fetch may still ask, in the order to ask them: never asked
+    /// first, then asked longest ago; equals take turns by `turn`.
+    fn candidates(
+        &self,
+        sessions: &[(Fingerprint, Arc<Session>)],
+        turn: usize,
+    ) -> Vec<(Fingerprint, Arc<Session>)> {
+        let mut candidates: Vec<(Fingerprint, Arc<Session>)> = sessions
+            .iter()
+            .filter(|(peer, _)| !self.not_found.contains(peer))
+            .cloned()
+            .collect();
+        if !candidates.is_empty() {
+            let start = turn % candidates.len();
+            candidates.rotate_left(start);
+        }
+        candidates.sort_by_key(|(peer, _)| self.asked.get(peer).copied());
+        candidates
+    }
+
+    /// Hands the running attempt the sessions it was not given yet, of members it may still
+    /// ask, while it has fewer than its file is worth; a member's new session replaces one it
+    /// was given before.
+    fn add_peers(&mut self, sessions: &[(Fingerprint, Arc<Session>)], turn: usize) {
+        if self.joining.is_none() {
+            return;
+        }
+        let limit = peers_for(self.request.size);
+        for (peer, session) in self.candidates(sessions, turn) {
+            let link = session.piece_source().link;
+            match self.working.get(&peer) {
+                Some(given) if *given == link => continue,
+                Some(_) => {}
+                None if self.working.len() >= limit => continue,
+                None => {}
+            }
+            if !self.hand(peer, &session) {
+                return;
+            }
+        }
+    }
+
+    /// Gives the running attempt `session`; false once the attempt has ended.
+    fn hand(&mut self, peer: Fingerprint, session: &Session) -> bool {
+        let Some(joining) = &self.joining else {
+            return false;
+        };
+        let source = session.piece_source();
+        let link = source.link;
+        if joining.send(source).is_err() {
+            return false;
+        }
+        self.working.insert(peer, link);
+        self.asked.insert(peer, self.attempts);
+        true
     }
 }

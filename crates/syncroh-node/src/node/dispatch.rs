@@ -53,10 +53,11 @@ pub(super) enum Internal {
         generation: u64,
         content: [u8; 32],
         fetch: u64,
-        peer: Fingerprint,
+        /// The member that left the attempt last, if any took part.
+        peer: Option<Fingerprint>,
         error: String,
-        /// The peer answered that it does not hold the content.
-        not_found: bool,
+        /// The members that answered they do not hold the content.
+        not_found: Vec<Fingerprint>,
     },
     /// A scan request made outside the planner.
     Rescan {

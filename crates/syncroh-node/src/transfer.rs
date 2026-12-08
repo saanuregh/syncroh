@@ -12,10 +12,12 @@
 //! validated while encoding, and ends with [`Message::BlocksEnd`] or
 //! [`Message::BlocksRefused`]. A peer has at most `MAX_BLOCK_STREAMS` streams served at once.
 //!
-//! The receiver decodes each frame against the content's root; bao-tree yields a 64 KiB group
-//! only after its hash checked, and only then is it written to the temp file and its range
-//! recorded as verified. A frame must cover only ranges asked for and not yet verified, and
-//! must arrive within [`FRAME_IDLE_TIMEOUT`]. A transfer that stops, for any reason, keeps its
+//! The receiver asks for one piece of [`PIECE_BYTES`] per stream, from several peers at once
+//! (`pieces.rs`). It decodes each frame against the content's root; bao-tree yields a 64 KiB
+//! group only after its hash checked, and only then is it written to the temp file, unless a
+//! copy from another peer was written there first, and its range recorded as verified. A frame
+//! must cover only ranges asked for on its stream and not received there yet, and must arrive
+//! within [`FRAME_IDLE_TIMEOUT`]. A transfer that stops, for any reason, keeps its
 //! temp file and verified ranges, and the next request for the content (from any peer, on any
 //! connection) asks only for the rest. Progress is kept in memory: after a restart the
 //! transfer starts over, and `clean_temp` (at open and daily) removes the old part file once
@@ -27,25 +29,35 @@
 //! finished file then not hash to the content, which per-group checks make unexpected, it is
 //! fetched again whole.
 
+mod crew;
 mod delta;
+mod pieces;
 mod progress;
 mod serve;
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
-use bao_tree::io::sync::DecodeResponseIter;
-use bao_tree::io::{BaoContentItem, DecodeError};
-use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges, blake3};
-use iroh::endpoint::{Connection, ConnectionError};
+use bao_tree::io::DecodeError;
+use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges};
+use iroh::endpoint::ConnectionError;
 use syncroh_core::planner::BlockRequest;
+use tokio::sync::mpsc;
 use tokio::time::error::Elapsed;
 use tracing::debug;
 
-use crate::protocol::{BlocksRefusal, FrameError, Message, Version, read_frame, write_frame};
+#[cfg(doc)]
+use crate::protocol::Message;
+use crate::protocol::{BlocksRefusal, FrameError};
 use crate::scan::CHUNK_GROUP_LOG;
 use crate::storage::{FolderHandle, StorageError, TempFile};
 use crate::transport::{Shared, blocking};
+use crew::Crew;
+pub(crate) use crew::{FetchFailed, Source};
+pub(crate) use pieces::peers_for;
+use pieces::{Job, PartFile};
+pub use pieces::{MAX_COPIES, MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
 pub(crate) use progress::{Transfers, discard_part_file};
 pub(crate) use serve::{OutboardCache, serve};
@@ -101,12 +113,49 @@ fn block_size() -> BlockSize {
 /// A transfer's or an outboard's key: the folder id and the content.
 type ContentKey = (String, [u8; 32]);
 
+/// Fetches `request` into the folder's `.syncroh/tmp` from one session; see [`fetch_from`].
 pub(crate) async fn fetch(
     shared: &Shared,
-    conn: &Connection,
-    version: Version,
+    source: Source,
     folder_id: &str,
     request: &BlockRequest,
+) -> Result<Fetched, TransferError> {
+    let (sources, joining) = mpsc::unbounded_channel();
+    let _ = sources.send(source);
+    drop(sources);
+    fetch_from(shared, folder_id, request, joining)
+        .await
+        .map_err(|failed| failed.error)
+}
+
+/// Fetches `request` into the folder's `.syncroh/tmp` from the sessions `joining` yields:
+/// those waiting there at the start, and any that arrive while it runs. Resumes from what an
+/// earlier attempt verified, keeps what the file at the request's path holds (from a
+/// `syncroh/3` peer, `delta.rs`), then takes the rest in pieces from every peer at once
+/// (`pieces.rs`). On success the content is verified and complete there.
+pub(crate) async fn fetch_from(
+    shared: &Shared,
+    folder_id: &str,
+    request: &BlockRequest,
+    joining: mpsc::UnboundedReceiver<Source>,
+) -> Result<Fetched, Box<FetchFailed>> {
+    let mut crew = Crew::new(joining);
+    crew.wait_for_one().await;
+    let result = fetch_with(shared, folder_id, request, &mut crew).await;
+    result.map_err(|error| {
+        Box::new(FetchFailed {
+            error,
+            peer: crew.last_peer,
+            not_found: crew.not_found.clone(),
+        })
+    })
+}
+
+async fn fetch_with(
+    shared: &Shared,
+    folder_id: &str,
+    request: &BlockRequest,
+    crew: &mut Crew,
 ) -> Result<Fetched, TransferError> {
     let folder = shared
         .folder(folder_id)
@@ -124,6 +173,11 @@ pub(crate) async fn fetch(
     };
     let tree = BaoTree::new(request.size, block_size());
     let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
+    let job = Job {
+        folder_id: folder_id.to_owned(),
+        content: request.content,
+        tree,
+    };
 
     let (opener, temp_name) = (folder.clone(), earlier.temp);
     let (mut temp, reopened) = blocking(move || open_or_create(&opener, temp_name)).await?;
@@ -135,10 +189,13 @@ pub(crate) async fn fetch(
     let resumed_from = byte_count(&attempt.verified, request.size);
 
     let mut reused = ChunkRanges::empty();
-    if version.has_outboards() && !attempt.delta_done {
+    if !attempt.delta_done
+        && let Some(source) = crew.outboard_source()
+    {
         let missing = &all - &attempt.verified;
+        let conn = source.conn.clone();
         let (returned, kept) =
-            delta::reuse_previous(conn, folder_id, &folder, request, tree, missing, temp).await;
+            delta::reuse_previous(&conn, folder_id, &folder, request, tree, missing, temp).await;
         temp = returned;
         if let Some(kept) = kept {
             attempt.delta_done = true;
@@ -146,7 +203,7 @@ pub(crate) async fn fetch(
             reused = kept;
         }
     }
-    temp = fetch_missing(conn, folder_id, request, tree, &mut attempt, temp).await?;
+    let temp = fetch_pieces(&job, crew, &mut attempt, temp).await?;
     // A failed finish removes or invalidates the part file, so the next attempt starts over.
     attempt.finished = true;
     match finish(&folder, temp, request.content).await {
@@ -163,7 +220,7 @@ pub(crate) async fn fetch(
             let creator = folder.clone();
             let temp = blocking(move || creator.create_temp()).await?;
             attempt.temp = Some(temp.name().to_owned());
-            let temp = fetch_missing(conn, folder_id, request, tree, &mut attempt, temp).await?;
+            let temp = fetch_pieces(&job, crew, &mut attempt, temp).await?;
             attempt.finished = true;
             finish(&folder, temp, request.content).await?;
         }
@@ -175,29 +232,19 @@ pub(crate) async fn fetch(
     })
 }
 
-/// Asks for everything not verified yet, in rounds of up to [`MAX_REQUEST_RANGES`] ranges; a
-/// round that verifies nothing ends the fetch.
-async fn fetch_missing(
-    conn: &Connection,
-    folder_id: &str,
-    request: &BlockRequest,
-    tree: BaoTree,
+/// Fetches every range not verified in `attempt` into `temp` from the crew's peers, and hands
+/// the file back once nothing else writes into it.
+async fn fetch_pieces(
+    job: &Job,
+    crew: &mut Crew,
     attempt: &mut Attempt<'_>,
-    mut temp: TempFile,
+    temp: TempFile,
 ) -> Result<TempFile, TransferError> {
-    let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
-    loop {
-        let missing = &all - &attempt.verified;
-        if missing.is_empty() {
-            return Ok(temp);
-        }
-        let ask = first_ranges(&missing, MAX_REQUEST_RANGES);
-        let before = attempt.verified.clone();
-        temp = fetch_round(conn, folder_id, request, tree, &ask, attempt, temp).await?;
-        if attempt.verified == before {
-            return Err(TransferError::Incomplete);
-        }
-    }
+    let part = Arc::new(PartFile::new(temp, attempt.verified.clone()));
+    pieces::run(job, crew, attempt, &part).await?;
+    blocking(move || part.take())
+        .await
+        .ok_or(TransferError::Unexpected("the part file was taken twice"))
 }
 
 /// Checks the whole part file against `content` and keeps it as that content.
@@ -209,57 +256,6 @@ async fn finish(
     let folder = folder.clone();
     blocking(move || folder.finish_temp(temp, &content)).await?;
     Ok(())
-}
-
-/// One block stream: asks for `ask` and writes what verifies. Returns the temp file, which
-/// moves through blocking decode work.
-async fn fetch_round(
-    conn: &Connection,
-    folder_id: &str,
-    request: &BlockRequest,
-    tree: BaoTree,
-    ask: &ChunkRanges,
-    attempt: &mut Attempt<'_>,
-    mut temp: TempFile,
-) -> Result<TempFile, TransferError> {
-    let (mut send, mut recv) = tokio::time::timeout(FRAME_IDLE_TIMEOUT, conn.open_bi())
-        .await
-        .map_err(TransferError::Stalled)??;
-    let get = Message::GetBlocks {
-        folder: folder_id.to_owned(),
-        content: request.content,
-        ranges: ranges_to_wire(ask),
-    };
-    write_frame(&mut send, &get).await?;
-    let _ = send.finish();
-    loop {
-        let frame = tokio::time::timeout(FRAME_IDLE_TIMEOUT, read_frame(&mut recv))
-            .await
-            .map_err(TransferError::Stalled)??;
-        match frame {
-            Some(Message::Blocks { ranges, encoded }) => {
-                let part = ranges_from_wire(&ranges)
-                    .ok_or(TransferError::Unexpected("malformed block ranges"))?;
-                if part.is_empty() || !(ask - &attempt.verified).is_superset(&part) {
-                    return Err(TransferError::Unrequested);
-                }
-                let content = request.content;
-                let (returned, written, result) = blocking(move || {
-                    let mut temp = temp;
-                    let (written, result) = decode_into(&mut temp, content, tree, &part, &encoded);
-                    (temp, written, result)
-                })
-                .await;
-                temp = returned;
-                attempt.verified |= written;
-                result?;
-            }
-            Some(Message::BlocksEnd) => return Ok(temp),
-            Some(Message::BlocksRefused(refusal)) => return Err(TransferError::Refused(refusal)),
-            Some(_) => return Err(TransferError::Unexpected("expected blocks")),
-            None => return Err(TransferError::Incomplete),
-        }
-    }
 }
 
 /// Reopens the earlier part file, or creates one when there was none or it was cleaned away.
@@ -283,35 +279,6 @@ fn open_or_create(
     Ok((folder.create_temp()?, false))
 }
 
-/// Decodes one frame, writing each verified group. Returns the ranges written, also when a
-/// later group failed.
-fn decode_into(
-    temp: &mut TempFile,
-    content: [u8; 32],
-    tree: BaoTree,
-    part: &ChunkRanges,
-    encoded: &[u8],
-) -> (ChunkRanges, Result<(), TransferError>) {
-    let mut written = ChunkRanges::empty();
-    let root = blake3::Hash::from_bytes(content);
-    for item in DecodeResponseIter::new(root, tree, encoded, part) {
-        match item {
-            Ok(BaoContentItem::Leaf(leaf)) => {
-                if let Err(error) = temp.write_at(leaf.offset, &leaf.data) {
-                    return (written, Err(error.into()));
-                }
-                let end = leaf.offset + leaf.data.len() as u64;
-                written |= ChunkRanges::from(
-                    ChunkNum(leaf.offset / CHUNK_BYTES)..ChunkNum(end.div_ceil(CHUNK_BYTES)),
-                );
-            }
-            Ok(BaoContentItem::Parent(_)) => {}
-            Err(error) => return (written, Err(TransferError::Corrupt(error))),
-        }
-    }
-    (written, Ok(()))
-}
-
 fn byte_count(ranges: &ChunkRanges, size: u64) -> u64 {
     ranges_to_wire(ranges)
         .into_iter()
@@ -320,15 +287,6 @@ fn byte_count(ranges: &ChunkRanges, size: u64) -> u64 {
             end.saturating_sub(start.saturating_mul(CHUNK_BYTES))
         })
         .sum()
-}
-
-/// The first `limit` ranges of `ranges`.
-fn first_ranges(ranges: &ChunkRanges, limit: usize) -> ChunkRanges {
-    let mut out = ChunkRanges::empty();
-    for (start, end) in ranges_to_wire(ranges).into_iter().take(limit) {
-        out |= ChunkRanges::from(ChunkNum(start)..ChunkNum(end));
-    }
-    out
 }
 
 fn ranges_to_wire(ranges: &ChunkRanges) -> Vec<(u64, u64)> {

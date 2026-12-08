@@ -232,8 +232,9 @@ async fn transfer_resumes_after_disconnect() {
         .collect();
     let request = node_a.share("video.mp4", &bytes);
 
-    // a's copy goes bad from 2 MiB + 10, so a stops serving there after two 1 MiB frames and
-    // answers that it does not hold this content, so fetchers stop asking it.
+    // a's copy goes bad from 2 MiB + 10. b asks for the four 1 MiB pieces at once; a serves
+    // pieces 0, 1 and 3 and answers the third that it does not hold this content, so fetchers
+    // stop asking it.
     let on_disk = node_a.folder.root().join("video.mp4");
     let mut damaged = bytes.clone();
     damaged[2 * MIB + 10] ^= 0xff;
@@ -248,7 +249,7 @@ async fn transfer_resumes_after_disconnect() {
     session.close();
     session.closed().await;
 
-    // After reconnecting to a repaired a, b asks only for what it has not verified.
+    // After reconnecting to a repaired a, b asks only for what it has not verified: piece 2.
     std::fs::write(&on_disk, &bytes).unwrap();
     let (dial, _accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
     let session = dial.unwrap();
@@ -256,7 +257,7 @@ async fn transfer_resumes_after_disconnect() {
     assert_eq!(
         fetched,
         Fetched {
-            resumed_from: 2 * MIB as u64,
+            resumed_from: 3 * MIB as u64,
             reused: 0,
         }
     );

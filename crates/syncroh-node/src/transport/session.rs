@@ -43,7 +43,7 @@ use crate::protocol::{
     FrameError, Hello, HelloError, Message, Party, Role, Transcript, Version, read_frame,
     sign_hello, verify_enrolling_hello, verify_hello, write_frame,
 };
-use crate::transfer::{self, Fetched, TransferError};
+use crate::transfer::{self, FetchFailed, Fetched, Source, TransferError};
 
 /// Messages the caller queues ([`Session::send_batch`], pushed log heads). Never awaited: a
 /// full queue closes the session.
@@ -83,6 +83,10 @@ pub(crate) struct Link {
     pub(crate) replaced: AtomicBool,
     /// This device's head when it last offered the peer its open proposals.
     pub(crate) proposals_offered_at: std::sync::Mutex<Option<LogHash>>,
+    /// Block streams this side may have open to the peer at once, as many as the peer serves
+    /// ([`MAX_BLOCK_STREAMS`](super::MAX_BLOCK_STREAMS)), so further ones wait here rather
+    /// than for the peer's stream credit under the frame timeout.
+    pub(crate) block_streams: Arc<tokio::sync::Semaphore>,
 }
 
 impl Link {
@@ -202,14 +206,30 @@ impl Session {
         folder_id: &str,
         request: &BlockRequest,
     ) -> Result<Fetched, TransferError> {
-        transfer::fetch(
-            &self.shared,
-            &self.link.conn,
-            self.link.version,
-            folder_id,
-            request,
-        )
-        .await
+        transfer::fetch(&self.shared, self.piece_source(), folder_id, request).await
+    }
+
+    /// [`Session::request_blocks`] from this session and every session `joining` yields
+    /// meanwhile, in pieces from all of them at once (`transfer::pieces`). `joining` should
+    /// hold this session's source to begin with.
+    pub(crate) async fn request_pieces(
+        &self,
+        folder_id: &str,
+        request: &BlockRequest,
+        joining: mpsc::UnboundedReceiver<Source>,
+    ) -> Result<Fetched, Box<FetchFailed>> {
+        transfer::fetch_from(&self.shared, folder_id, request, joining).await
+    }
+
+    /// What a fetch needs to take pieces from this session.
+    pub(crate) fn piece_source(&self) -> Source {
+        Source {
+            peer: self.link.peer,
+            link: self.link.id,
+            conn: self.link.conn.clone(),
+            version: self.link.version,
+            streams: self.link.block_streams.clone(),
+        }
     }
 
     pub fn close(&self) {
@@ -401,6 +421,7 @@ pub(super) fn start_link(
         serving_log: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
         proposals_offered_at: std::sync::Mutex::new(None),
+        block_streams: Arc::new(tokio::sync::Semaphore::new(super::MAX_BLOCK_STREAMS)),
     })
 }
 

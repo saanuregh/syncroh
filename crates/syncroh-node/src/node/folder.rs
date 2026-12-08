@@ -48,6 +48,10 @@ pub(super) struct Fetch {
     pub(super) running: bool,
     /// The running attempt, aborted when the fetch is cancelled.
     pub(super) task: Option<tokio::task::AbortHandle>,
+    /// Hands the running network attempt more peers' sessions, and which session of each
+    /// peer it was given.
+    pub(super) joining: Option<tokio::sync::mpsc::UnboundedSender<crate::transfer::Source>>,
+    pub(super) working: BTreeMap<syncroh_core::crypto::Fingerprint, u64>,
     /// Failed attempts since the fetch began or a peer last connected.
     pub(super) failures: u32,
     /// Attempts started, which number the entries of `asked`.
@@ -539,6 +543,8 @@ mod tests {
             },
             running: true,
             task: None,
+            joining: None,
+            working: BTreeMap::new(),
             failures: 0,
             attempts: 1,
             asked: BTreeMap::new(),

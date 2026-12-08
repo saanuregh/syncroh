@@ -84,6 +84,8 @@ pub(super) struct Engine {
     pub(super) fetch_retry_at: Option<tokio::time::Instant>,
     /// The id of the last fetch started (`Fetch::id`).
     pub(super) last_fetch: u64,
+    /// Network attempts started, which take turns among the peers (`fetches.rs`).
+    pub(super) fetch_turn: usize,
     /// Limits the local copies running at once (`reuse.rs`).
     pub(super) local_fills: Arc<tokio::sync::Semaphore>,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
@@ -124,6 +126,7 @@ impl Engine {
             stopping: None,
             fetch_retry_at: None,
             last_fetch: 0,
+            fetch_turn: 0,
             local_fills: Arc::new(tokio::sync::Semaphore::new(super::reuse::MAX_LOCAL_FILLS)),
             enroll_dials: None,
             events: Events::new(parts.events),

@@ -1,0 +1,154 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::path::Path;
+use std::time::Duration;
+
+use syncroh_core::crypto::FINGERPRINT_LEN;
+
+use super::*;
+use crate::storage::{FolderSettings, MemFs, Storage};
+
+const GROUP: u64 = 64 * 1024;
+
+fn peer(n: u8) -> Fingerprint {
+    Fingerprint::from_bytes([n; FINGERPRINT_LEN])
+}
+
+/// Chunk ranges of 64 KiB groups `first..end`.
+fn groups(first: u64, end: u64) -> ChunkRanges {
+    let per_group = GROUP / CHUNK_BYTES;
+    ChunkRanges::from(ChunkNum(first * per_group)..ChunkNum(end * per_group))
+}
+
+fn pending(queue: &PieceQueue) -> Vec<Piece> {
+    queue.pending.iter().copied().collect()
+}
+
+/// 3.5 pieces.
+fn chunks() -> ChunkNum {
+    ChunkNum(3 * PIECE_CHUNKS + PIECE_CHUNKS / 2)
+}
+
+#[test]
+fn the_queue_holds_every_piece_with_something_missing() {
+    let missing = &ChunkRanges::from(ChunkNum(0)..chunks()) - &piece_chunks(1, chunks());
+    let queue = PieceQueue::new(&missing, chunks());
+    assert_eq!(pending(&queue), [0, 2, 3]);
+    assert_eq!(
+        piece_chunks(3, chunks()),
+        ChunkRanges::from(ChunkNum(3 * PIECE_CHUNKS)..chunks())
+    );
+    assert_eq!(peers_for(0), 1);
+    assert_eq!(peers_for(PIECE_BYTES), 1);
+    assert_eq!(peers_for(PIECE_BYTES + 1), 2);
+    assert_eq!(peers_for(100 * PIECE_BYTES), MAX_PEERS_PER_FETCH);
+}
+
+/// Once nothing waits, an idle peer copies the piece in flight longest that it does not hold,
+/// up to two copies of a piece.
+#[test]
+fn the_endgame_copies_the_oldest_piece_a_peer_does_not_hold() {
+    let all = ChunkRanges::from(ChunkNum(0)..ChunkNum(2 * PIECE_CHUNKS));
+    let mut queue = PieceQueue::new(&all, ChunkNum(2 * PIECE_CHUNKS));
+    let t0 = Instant::now();
+    assert_eq!(queue.next_for(&peer(1)), Some(0));
+    queue.start(0, 1, peer(1), t0);
+    assert_eq!(queue.next_for(&peer(2)), Some(1));
+    queue.start(1, 2, peer(2), t0 + Duration::from_secs(1));
+
+    assert_eq!(queue.next_for(&peer(3)), Some(0), "the oldest piece first");
+    assert_eq!(
+        queue.next_for(&peer(1)),
+        Some(1),
+        "not a piece the peer holds"
+    );
+    queue.start(0, 3, peer(3), t0 + Duration::from_secs(2));
+    assert_eq!(queue.next_for(&peer(4)), Some(1), "piece 0 has two copies");
+    queue.start(1, 4, peer(4), t0 + Duration::from_secs(3));
+    assert_eq!(queue.next_for(&peer(5)), None);
+
+    // The first copy of piece 0 verified: it leaves the queue, and later copies with it.
+    queue.complete(0);
+    assert_eq!(queue.next_for(&peer(5)), None);
+    queue.release(0, 3);
+    assert_eq!(
+        pending(&queue),
+        Vec::<Piece>::new(),
+        "piece 0 does not come back"
+    );
+    queue.release(1, 2);
+    assert_eq!(
+        pending(&queue),
+        Vec::<Piece>::new(),
+        "piece 1 is still held"
+    );
+    queue.release(1, 4);
+    assert_eq!(pending(&queue), [1], "nobody holds piece 1 any more");
+    queue.complete(1);
+    assert!(queue.is_done());
+}
+
+/// A peer that leaves gives up its pieces: those nobody else holds wait again, first, in order.
+#[test]
+fn a_leaving_peer_returns_the_pieces_only_it_held() {
+    let all = ChunkRanges::from(ChunkNum(0)..chunks());
+    let mut queue = PieceQueue::new(&all, chunks());
+    let now = Instant::now();
+    queue.start(0, 1, peer(1), now);
+    queue.start(1, 2, peer(1), now);
+    queue.start(2, 3, peer(2), now);
+    queue.start(1, 4, peer(2), now);
+    assert_eq!(pending(&queue), [3]);
+
+    queue.drop_peer(&peer(1));
+    assert_eq!(
+        pending(&queue),
+        [0, 3],
+        "piece 1 still has peer 2's request"
+    );
+    assert_eq!(queue.next_for(&peer(3)), Some(0));
+}
+
+/// Data that verified is never written over, and nothing is written once the file was taken
+/// to be finished.
+#[test]
+fn the_part_file_keeps_what_verified_first() {
+    let fs = MemFs::new();
+    let root = Path::new("/folder");
+    fs.user_create_dir(root, ".syncroh").unwrap();
+    let folder = fs.open_folder(root, FolderSettings::default()).unwrap();
+    let mut temp = folder.create_temp().unwrap();
+    let name = format!(".syncroh/tmp/{}", temp.name());
+    let len = usize::try_from(3 * GROUP).unwrap();
+    let group = usize::try_from(GROUP).unwrap();
+    temp.write_at(GROUP, &vec![b'f'; group]).unwrap();
+    let part = PartFile::new(temp, groups(1, 2));
+
+    assert!(
+        part.write_verified(0, &vec![b's'; len], &groups(0, 3))
+            .unwrap()
+    );
+    let mut expected = vec![b's'; len];
+    expected[group..2 * group].fill(b'f');
+    assert_eq!(fs.user_read(root, &name), Some(expected.clone()));
+
+    // A later copy of the same groups changes nothing.
+    assert!(
+        part.write_verified(0, &vec![b'l'; len], &groups(0, 3))
+            .unwrap()
+    );
+    assert_eq!(fs.user_read(root, &name), Some(expected.clone()));
+
+    let taken = part.take().unwrap();
+    assert!(part.take().is_none());
+    let tail = vec![b'x'; group];
+    assert!(
+        !part
+            .write_verified(3 * GROUP, &tail, &groups(3, 4))
+            .unwrap()
+    );
+    assert_eq!(fs.user_read(root, &name), Some(expected));
+    drop(taken);
+}

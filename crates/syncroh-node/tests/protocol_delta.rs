@@ -113,7 +113,8 @@ async fn an_outboard_that_does_not_verify_leaves_a_whole_fetch() {
     };
     let (fetched, served) = setup.fetch_through_x(Some(bad), false).await;
     assert_eq!(fetched.reused, 0);
-    assert_eq!(served, ["outboard", "blocks"]);
+    // One block stream per 1 MiB piece.
+    assert_eq!(served, ["outboard", "blocks", "blocks", "blocks", "blocks"]);
     assert_eq!(
         fetched_bytes(&setup.node_b, &setup.request.content),
         setup.new
@@ -127,7 +128,11 @@ async fn a_result_that_does_not_hash_is_fetched_again_whole() {
     let setup = Setup::new().await;
     let (fetched, served) = setup.fetch_through_x(None, true).await;
     assert_eq!(fetched.reused, 0);
-    assert_eq!(served, ["outboard", "blocks", "blocks"]);
+    // The piece with the changed group, then the four pieces of the whole file.
+    assert_eq!(
+        served,
+        ["outboard", "blocks", "blocks", "blocks", "blocks", "blocks"]
+    );
     assert_eq!(
         fetched_bytes(&setup.node_b, &setup.request.content),
         setup.new
