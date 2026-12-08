@@ -356,6 +356,11 @@ fn init_refuses_before_writing() {
     assert!(!a.config_path().exists());
 
     // A clean run then works, and the config is written last with the escaped-safe name.
+    // Without a config, `key_backend = "auto"` picks the macOS login keychain, which a test
+    // must not write to, so this last step runs where auto falls back to a file here.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     a.ok(&["init", "--words-file", words_arg, "--name", "a"]);
     assert!(
         fs::read_to_string(a.config_path())
