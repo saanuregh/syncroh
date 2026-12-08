@@ -108,48 +108,18 @@ let
     exec ${pkgs.util-linux}/bin/runuser -u ${lib.escapeShellArg cfg.user} -- "$real" --system "$@"
   '';
 
-  dropNulls = lib.filterAttrs (_: value: value != null);
+  shared = import ./options.nix {
+    inherit lib pkgs;
+    systemService = true;
+  };
 
-  folderSettings = lib.mapAttrsToList (
-    id: folder:
-    dropNulls {
-      inherit id;
-      inherit (folder) path ignore;
-      trash_days = folder.trashDays;
-      mtime_tolerance_s = folder.mtimeToleranceS;
-      delete_guard =
-        let
-          guard = dropNulls {
-            inherit (folder.deleteGuard) percent;
-            min_files = folder.deleteGuard.minFiles;
-            window_s = folder.deleteGuard.windowS;
-          };
-        in
-        if guard == { } then null else guard;
-    }
-  ) cfg.folders;
+  settings = shared.settings cfg (
+    lib.optionalAttrs (cfg.tpm.enable) { key_backend = "tpm"; }
+    // lib.optionalAttrs (!cfg.tpm.enable && cfg.keyBackend != null) { key_backend = cfg.keyBackend; }
+    // lib.optionalAttrs (cfg.keyFile != null && !cfg.tpm.enable) { key_file = keyFileSetting; }
+  );
 
-  networkSettings = {
-    inherit (cfg.network) relays port;
-    local_discovery = cfg.network.localDiscovery;
-  }
-  // lib.optionalAttrs (cfg.network.addresses != { }) { inherit (cfg.network) addresses; };
-
-  settings = lib.recursiveUpdate {
-    device = {
-      name = cfg.deviceName;
-    }
-    // lib.optionalAttrs (cfg.tpm.enable) { key_backend = "tpm"; }
-    // lib.optionalAttrs (cfg.keyFile != null && !cfg.tpm.enable) { key_file = keyFileSetting; };
-    cluster = {
-      root = cfg.clusterRoot;
-    }
-    // lib.optionalAttrs (cfg.clusterId != null) { id = cfg.clusterId; };
-    network = networkSettings;
-    folder = folderSettings;
-  } cfg.extraSettings;
-
-  configFile = (pkgs.formats.toml { }).generate "syncroh.toml" settings;
+  configFile = shared.generate settings;
 
   folderPaths = lib.mapAttrsToList (_: folder: folder.path) cfg.folders;
   isUnder = prefix: path: path == prefix || lib.hasPrefix "${prefix}/" path;
@@ -160,63 +130,12 @@ let
       "/run/user"
     ]
   ) folderPaths;
-
-  folderType = types.submodule {
-    options = {
-      path = mkOption {
-        type = types.path;
-        description = ''
-          Absolute path of the folder on this device. A missing directory is created owned by
-          the service user with mode 0750; an existing one keeps its owner and mode, and the
-          service user must be able to read and write it. The daemon starts only once every
-          folder's file system is mounted, and makes the `.syncroh` marker itself the first
-          time the folder runs. A folder that synced before stops when the directory's
-          `.syncroh/identity` is missing or names another folder, as after a restore without
-          it; `sudo syncroh folder rebind <id>` binds it again once the files are in place.
-        '';
-      };
-      ignore = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = "Gitignore-style patterns left unsynced on this device.";
-      };
-      trashDays = mkOption {
-        type = types.nullOr types.ints.unsigned;
-        default = null;
-        description = "Days replaced and deleted files stay in `.syncroh/trash`; null keeps the daemon default.";
-      };
-      mtimeToleranceS = mkOption {
-        type = types.nullOr types.ints.unsigned;
-        default = null;
-        description = "Seconds of modification-time difference treated as equal; null keeps the daemon default.";
-      };
-      deleteGuard = {
-        percent = mkOption {
-          type = types.nullOr (types.ints.between 1 100);
-          default = null;
-          description = "Pause when a scan deletes this share of the folder's files; null keeps the default.";
-        };
-        minFiles = mkOption {
-          type = types.nullOr types.ints.unsigned;
-          default = null;
-          description = "Pause only when the deletes also number more than this many files; null keeps the default.";
-        };
-        windowS = mkOption {
-          type = types.nullOr types.ints.unsigned;
-          default = null;
-          description = "Seconds over which deletes are counted; null keeps the default.";
-        };
-      };
-    };
-  };
 in
 {
-  options.services.syncroh = {
-    enable = lib.mkEnableOption "syncroh, post-quantum peer-to-peer file sync";
-
-    package = mkOption {
-      type = types.package;
-      description = "The syncroh package.";
+  options.services.syncroh = shared.options // {
+    deviceName = shared.options.deviceName // {
+      default = config.networking.hostName;
+      defaultText = lib.literalExpression "config.networking.hostName";
     };
 
     user = mkOption {
@@ -229,47 +148,6 @@ in
       type = types.str;
       default = "syncroh";
       description = "Group the daemon runs as; created when left at the default.";
-    };
-
-    deviceName = mkOption {
-      type = types.strMatching "[A-Za-z0-9._-]{1,64}";
-      default = config.networking.hostName;
-      defaultText = lib.literalExpression "config.networking.hostName";
-      description = "This device's name in the cluster spec.";
-    };
-
-    clusterRoot = mkOption {
-      type = types.strMatching "sha384:[0-9a-f]{96}";
-      description = ''
-        The cluster root fingerprint, printed by `syncroh init`. To create a cluster on this
-        machine, run `syncroh --system init --words-file <file>` as the service user with the
-        daemon stopped; the words must belong to this root.
-      '';
-    };
-
-    clusterId = mkOption {
-      type = types.nullOr (types.strMatching "sha384:[0-9a-f]{96}");
-      default = null;
-      description = ''
-        The cluster ID: the genesis root fingerprint, which `syncroh init` printed as the first
-        root and which never changes. Needed only to enroll a new device after `syncroh root
-        rotate`, when `clusterRoot` is the rotated root; otherwise the ID is `clusterRoot`
-        before enrollment and the log's genesis root after it, which this must match.
-      '';
-    };
-
-    keyFile = mkOption {
-      type = types.nullOr (types.strMatching "/.+");
-      default = null;
-      example = "/run/agenix/syncroh-key";
-      description = ''
-        Absolute path of a device key written by `syncroh device keygen`, for example from sops
-        or agenix, with mode 0600. It must not be a Nix path, which would copy it into the
-        world-readable store. See `keyFileViaCredential` for who must own it. When null, the
-        daemon creates a key in its state directory on first start. The key backend is recorded
-        at first start; the only switch allowed later is sealing this same key with
-        `tpm.enable`.
-      '';
     };
 
     keyFileViaCredential = mkOption {
@@ -313,45 +191,6 @@ in
       };
     };
 
-    folders = mkOption {
-      type = types.attrsOf folderType;
-      default = { };
-      example = lib.literalExpression ''{ photos.path = "/srv/photos"; }'';
-      description = "Folders on this device, by folder id. The cluster spec decides who shares them.";
-    };
-
-    network = {
-      relays = mkOption {
-        type = types.either (types.enum [
-          "n0"
-          "none"
-        ]) (types.nonEmptyListOf types.str);
-        default = "n0";
-        description = ''
-          `"n0"` for the public relays and discovery, a list of relay URLs, or `"none"` for
-          no relays and no n0 discovery (devices found by mDNS or `addresses`).
-        '';
-      };
-      localDiscovery = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Find devices on the local network by mDNS.";
-      };
-      port = mkOption {
-        type = types.port;
-        default = 0;
-        description = "UDP port for QUIC; 0 picks one at start. Set a fixed port to use `openFirewall`.";
-      };
-      addresses = mkOption {
-        type = types.attrsOf (types.listOf types.str);
-        default = { };
-        example = {
-          "7194b63ac24a4b6df294cd08b640b849e07c10aaa93f2c07c6e06df55c206cdf" = [ "192.168.1.20:4100" ];
-        };
-        description = "Fixed `ip:port` addresses of other devices, by EndpointId (64 hex digits).";
-      };
-    };
-
     openFirewall = mkOption {
       type = types.bool;
       default = false;
@@ -359,12 +198,6 @@ in
         Open `network.port` (UDP) and mDNS (UDP 5353) for direct connections and discovery on
         the local network. Not needed for NAT traversal through relays.
       '';
-    };
-
-    extraSettings = mkOption {
-      type = (pkgs.formats.toml { }).type;
-      default = { };
-      description = "Merged over the generated syncroh.toml, for settings without an option.";
     };
   };
 
@@ -386,6 +219,10 @@ in
           !cfg.tpm.enable
           || !(cfg.extraSettings ? device && cfg.extraSettings.device ? key_file);
         message = "services.syncroh.tpm.enable reads the sealed key; do not set device.key_file in extraSettings.";
+      }
+      {
+        assertion = !cfg.tpm.enable || cfg.keyBackend == null;
+        message = "services.syncroh.tpm.enable sets the key backend; leave services.syncroh.keyBackend null.";
       }
     ];
 
@@ -448,14 +285,7 @@ in
       # The daemon re-reads syncroh.toml on change and SIGHUP; the cluster root, the key file
       # and network settings take effect only after a restart.
       reloadTriggers = [ configFile ];
-      restartTriggers = [
-        (builtins.toJSON {
-          inherit (settings) cluster;
-          network = settings.network or { };
-          key_file = settings.device.key_file or null;
-          key_backend = settings.device.key_backend or null;
-        })
-      ];
+      restartTriggers = [ (shared.restartTrigger settings) ];
       serviceConfig = {
         Type = "notify";
         NotifyAccess = "main";

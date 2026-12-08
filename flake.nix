@@ -8,6 +8,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    home-manager = {
+      url = "github:nix-community/home-manager/84b10ba48b25ae0e8a87867684e5f025f550db58";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -16,6 +20,7 @@
       nixpkgs,
       crane,
       rust-overlay,
+      home-manager,
       ...
     }:
     let
@@ -205,6 +210,18 @@
         default = self.nixosModules.syncroh;
       };
 
+      homeManagerModules = {
+        syncroh =
+          { lib, pkgs, ... }:
+          {
+            imports = [ ./nix/hm-module.nix ];
+            services.syncroh.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+          };
+        default = self.homeManagerModules.syncroh;
+      };
+
       checks = forAllSystems (pkgs: {
         syncroh-two-nodes = import ./nix/vm-test.nix {
           inherit pkgs;
@@ -221,6 +238,11 @@
         syncroh-keychain = import ./nix/vm-keychain.nix {
           inherit pkgs;
           module = self.nixosModules.syncroh;
+        };
+        syncroh-home = import ./nix/vm-home.nix {
+          inherit pkgs;
+          homeManager = home-manager.nixosModules.home-manager;
+          module = self.homeManagerModules.syncroh;
         };
       });
 
