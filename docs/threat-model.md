@@ -62,7 +62,10 @@ ML-DSA-87 hello of a key the spec lists.
 - The thief has the device key and every file the device synced, in clear. syncroh does not
   encrypt files at rest; use disk encryption. A TPM-sealed key (NixOS `tpm.enable`) cannot be
   read from a copied disk image, only on that machine; plain key files from before sealing may
-  remain in backups. A secret manager (sops-nix, agenix) that recreates `keyFile` puts the key
+  remain in backups. A key in the OS keychain is encrypted at rest under the login password
+  but readable by any program running as the user while the keychain is unlocked, the same
+  exposure as an owner-only file; `store-in-keychain` deletes the old file without a secure
+  wipe. A secret manager (sops-nix, agenix) that recreates `keyFile` puts the key
   back in clear on every activation until syncroh removes it again, and its encrypted copy
   unlocks the key without the TPM, so sealing protects such a key only as well as that
   secret manager does.
@@ -126,6 +129,26 @@ device relays them. It can still read the folder.
 
 Two running devices with one key are detected and the folder stops (decision 30). Peers that see
 two versions of the same signed sequence refuse that author until the spec changes.
+
+### Pairing
+
+- An invite is a 128-bit secret, never stored or logged, valid for 10 minutes and one use. The
+  inviter listens on a temporary endpoint whose key derives from the secret, so only someone
+  holding the secret can find and be that endpoint. Its key is published to discovery like any
+  endpoint's, unlinkable to the cluster except by IP address and timing.
+- Both sides prove the secret with HMAC-SHA-384, keyed from it, over a transcript bound to the
+  TLS session that also names both device keys, the joiner's endpoint, the root and the cluster
+  ID; each side also signs the transcript with its ML-DSA-87 device key. There is no PAKE
+  (decision 11), so the secret must stay as private as a password while the invite is open.
+- A failed proof is logged and the invite stays open; proofs are checked at most once per
+  second per invite, which bounds online guessing of a 128-bit secret to nothing useful.
+- A link pins the root, so the joiner refuses any other cluster. With the 12 words the user
+  confirms the root shown; on that path the device is already in the spec before the user
+  confirms, so a declined confirm leaves an entry to `device remove`.
+- Invites are admin-only. With `approvals` above 1 an invite opens a proposal and the device
+  enrolls only once enough admins approve.
+- Residual risk: anyone who learns the temporary endpoint can hold its 4 connection slots and
+  delay the real joiner until the invite expires (denial of service only).
 
 ### Other users on the same machine
 

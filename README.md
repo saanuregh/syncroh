@@ -4,11 +4,12 @@ Post-quantum peer-to-peer folder sync. Devices sync folders directly over
 [iroh](https://iroh.computer) with ML-KEM-1024 and ML-DSA-87. Membership and sharing are
 declared in a signed cluster spec, and access is policy as code with Cedar.
 
-Status: second milestone, not released. The wire and storage formats may still change.
+Status: third milestone, not released. The wire and storage formats may still change.
 
 - Declarative: each device has a `syncroh.toml`; the cluster is a `cluster.toml` plus `*.cedar`
   files you can keep in git.
-- One binary, CLI first; a local API for future UIs.
+- One binary, CLI first; pairing with an invite link, QR code or 12 words; the device key in
+  the OS keychain where one is available.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
   them (`folder reject`).
@@ -39,7 +40,33 @@ syncroh folder add photos ~/Photos
 
 Write the recovery words down. They are the only way to make another device an admin.
 
-On the second machine, pin the cluster's root fingerprint (printed by `init`) in
+On the first machine, invite the second one and share the folder with it in the same step:
+
+```sh
+syncroh device invite nas --folder photos   # prints a link, 12 words, the root and a QR code
+```
+
+On the second machine, with the daemon running and no `[cluster]` in its `syncroh.toml`:
+
+```sh
+syncroh run &
+syncroh device join 'syncroh://join?…'      # or: syncroh device join --words
+syncroh folder add photos /srv/photos
+```
+
+An invite works once, within 10 minutes; at most 4 are open at a time. With the 12 words,
+`join` shows the cluster root and asks you to confirm it matches the one the inviter printed
+(`--root sha384:…` answers without asking). The new device writes `[cluster] root` and the
+inviter's address to its `syncroh.toml` and enrolls itself; with `approvals` above 1 the invite
+opens a proposal and the device enrolls once enough admins approve. Check progress with
+`syncroh status` (`--watch` follows changes) and `syncroh sync`.
+
+With relays off (`[network] relays = "none"`), the inviting machine must accept inbound UDP on
+the invite's random port as well as on the sync port.
+
+### Without an invite
+
+Pin the cluster's root fingerprint (printed by `init`) in the second machine's
 `~/.config/syncroh/syncroh.toml`:
 
 ```toml
@@ -68,8 +95,30 @@ syncroh folder share photos nas    # shares photos between this device and nas, 
 ```
 
 The second machine enrolls itself when the first one connects; no secret moves. Add the folder
-there with `syncroh folder add photos /srv/photos`. Check progress with `syncroh status` and
-`syncroh sync`.
+there with `syncroh folder add photos /srv/photos`.
+
+### Where the device key lives
+
+`[device] key_backend` (default `auto`) picks it once, at first start, and syncroh records the
+choice; it never switches silently:
+
+| Value | Where |
+| --- | --- |
+| `auto` | A configured `key_file`; else what was recorded; else an existing `device.key` in the state directory; else the OS keychain when one is available; else `device.key` in the state directory. |
+| `keychain` | The macOS Keychain, or on Linux the Secret Service (needs `DBUS_SESSION_BUS_ADDRESS` and an unlocked default collection, so a desktop session, not a system service). |
+| `file` | `key_file`, or `device.key` in the state directory. |
+| `tpm` | A TPM2-sealed systemd credential (NixOS `tpm.enable`). |
+
+`syncroh status` names the store in use. `syncroh device key store-in-keychain` moves a
+state-directory key into the keychain without changing the device's identity, then deletes the
+file; a `key_file` you manage is never moved or deleted.
+
+### Platforms
+
+Linux is supported. macOS builds and passes the test suite in CI; its socket path may be at
+most 103 bytes. Windows only compiles: the daemon, `init`, folders, key files and hidden word
+prompts refuse with "not supported on this platform yet". `nix run .#cross-check` checks both
+from Linux.
 
 ## Headless setup on NixOS
 
@@ -190,10 +239,31 @@ owned by `syncroh` with mode 0600) or leave `keyFile` unset.
 
 `syncroh config check spec/` validates a spec directory offline, for example in CI.
 
+A host whose `syncroh.toml` the module manages cannot `device join` an invite: the config is
+read-only and `clusterRoot` is required. Pin the root as above instead.
+
 ### After rotating the recovery words
 
 `syncroh root rotate` updates the pin on the machine that runs it. On every other device set
 `[cluster] root` (NixOS: `clusterRoot`) to the printed new root; until then `status` warns.
+
+## Home Manager (Linux)
+
+```nix
+imports = [ inputs.syncroh.homeManagerModules.default ];
+services.syncroh = {
+  enable = true;
+  deviceName = "laptop";
+  clusterRoot = "sha384:…";
+  folders.notes.path = "/home/alice/notes";
+};
+```
+
+This runs `syncroh run` as a systemd user service with its config in
+`~/.config/syncroh/syncroh.toml`; run the CLI as yourself, without `--system`. For the daemon
+to start at boot without a login, turn on lingering (`users.users.<name>.linger = true` on
+NixOS). `keyBackend` defaults to `auto`, so the key goes to the keychain when one is reachable.
+A macOS launchd agent comes later.
 
 ## Development
 
@@ -203,6 +273,10 @@ nix develop -c sh -c 'PROPTEST_CASES=1024 cargo test --release -p syncroh-core -
 nix build .#checks.x86_64-linux.syncroh-two-nodes   # NixOS VM test
 nix build .#checks.x86_64-linux.syncroh-trial       # two-VM trial: poor link, cut link, sleep, power cut, mass delete, rotation, send-only
 nix build .#checks.x86_64-linux.syncroh-tpm         # TPM-sealed device key in a VM
+nix build .#checks.x86_64-linux.syncroh-keychain    # device key in a GNOME keyring
+nix build .#checks.x86_64-linux.syncroh-pairing     # two VMs pair with an invite link
+nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager user service
+nix run .#cross-check                               # cargo check for macOS and Windows
 nix run .#sim-sweep                                 # large simulator sweep, before a release
 ```
 

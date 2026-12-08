@@ -65,6 +65,10 @@ Unknown fields are errors, so a misspelt field cannot be silently ignored.
 
 A device that is not listed is refused at connect, and its updates are rejected.
 
+`syncroh device invite <name> [--folder <id>]` on an admin writes this entry (and the folder
+memberships) itself once the new device proves the invite secret, as one spec change, or as a
+proposal when `approvals` is above 1.
+
 ## `[[folder]]`
 
 | Field | Required | Meaning |
