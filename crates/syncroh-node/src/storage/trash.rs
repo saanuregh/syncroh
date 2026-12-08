@@ -25,6 +25,7 @@
 //!
 //! The id is `<trashed_at_s>-<pid>-<nanoseconds>-<counter>`.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use syncroh_core::index::Kind;
@@ -251,6 +252,86 @@ pub(crate) fn list(folder: &FolderHandle) -> Result<Vec<TrashEntry>, StorageErro
         .collect();
     entries.sort_by(|a, b| (a.trashed_at_s, &a.id).cmp(&(b.trashed_at_s, &b.id)));
     Ok(entries)
+}
+
+/// Which trash entries name which content, kept between lookups
+/// ([`FolderHandle::trash_holding`]) so that one in an unchanged trash reads only the trash
+/// directory's metadata, and one after a change reads only the new entries.
+#[derive(Default)]
+pub struct TrashContents {
+    /// The trash directory's inode and ctime when the entries below were listed, kept only
+    /// when the listing saw no unfinished entry and came more than [`SETTLED_NS`] after the
+    /// directory's last change, so a later change cannot share its timestamp.
+    listed: Option<(u64, i64)>,
+    /// Finished entries and the file content their metadata names; their metadata never
+    /// changes.
+    finished: HashMap<TrashId, Option<[u8; 32]>>,
+}
+
+const SETTLED_NS: i64 = 1_000_000_000;
+
+impl FolderHandle {
+    /// Trash entries whose metadata says they hold the file `content`, newest first,
+    /// unfinished ones included: a trash step that just moved the file may not have finished
+    /// its entry yet. The metadata is only a hint; whoever uses the data checks its hash.
+    pub(crate) fn trash_holding(
+        &self,
+        contents: &mut TrashContents,
+        content: &[u8; 32],
+    ) -> Result<Vec<TrashId>, StorageError> {
+        let Some(dir) = self
+            .backend()
+            .lstat(TRASH_DIR)
+            .map_err(|error| error.into_storage("stat", ".syncroh/trash"))?
+        else {
+            return Ok(Vec::new());
+        };
+        let stamp = (dir.ino, dir.ctime_ns);
+        let mut found: Vec<TrashId> = Vec::new();
+        if contents.listed != Some(stamp) {
+            let listed_ns = now_unix_ns();
+            let mut finished = HashMap::new();
+            let mut settled = listed_ns.saturating_sub(dir.ctime_ns) > SETTLED_NS;
+            for id in entry_ids(self)? {
+                if let Some(known) = contents.finished.remove(&id) {
+                    finished.insert(id, known);
+                    continue;
+                }
+                let Ok((entry, pending)) = read_any(self, &id) else {
+                    settled = false;
+                    continue;
+                };
+                let held = entry.content.filter(|_| entry.kind == Kind::File);
+                if pending.is_none() {
+                    finished.insert(id, held);
+                } else {
+                    settled = false;
+                    if held.as_ref() == Some(content) {
+                        found.push(id);
+                    }
+                }
+            }
+            contents.finished = finished;
+            contents.listed = settled.then_some(stamp);
+        }
+        found.extend(
+            contents
+                .finished
+                .iter()
+                .filter(|(_, held)| held.as_ref() == Some(content))
+                .map(|(id, _)| id.clone()),
+        );
+        found.sort_by(|a, b| b.cmp(a));
+        Ok(found)
+    }
+}
+
+fn now_unix_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        })
 }
 
 /// What a purge did; an entry that could not be removed does not stop the others.

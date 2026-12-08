@@ -47,6 +47,18 @@ impl Locator {
         })
     }
 
+    /// Every folder's path holding `content` (whole-file reuse, M4 decision 3).
+    pub(super) fn places_of(&self, content: &[u8; 32]) -> Vec<(String, ContentPlace)> {
+        let Ok(folders) = self.0.read() else {
+            return Vec::new();
+        };
+        folders
+            .places
+            .iter()
+            .filter_map(|(folder, paths)| Some((folder.clone(), paths.get(content)?.clone())))
+            .collect()
+    }
+
     /// Replaces the folder's paths with `Planner::content_paths`, with each record's size and
     /// mtime.
     pub(super) fn set(&self, folder: &str, planner: &Planner) {

@@ -6,6 +6,7 @@
 //! folder root with `/` separators, already spelled as on disk; the empty path is the root. No
 //! primitive follows a symlink or leaves the folder's filesystem.
 
+use std::fs::File;
 use std::io;
 
 use super::{Meta, StorageError, io_error};
@@ -79,12 +80,20 @@ pub(crate) trait FileRead: Send {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
     /// The open file's metadata (`fstat`).
     fn meta(&self) -> io::Result<Meta>;
+    /// The open file, when it is a local one, for [`copy_into`].
+    fn as_file(&self) -> Option<&File> {
+        None
+    }
 }
 
 pub(crate) trait FileWrite: Send {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
     fn sync(&mut self) -> io::Result<()>;
+    /// The open file, when it is a local one, for [`copy_into`].
+    fn as_file(&self) -> Option<&File> {
+        None
+    }
 }
 
 pub(crate) trait Backend: Send + Sync {
@@ -132,6 +141,35 @@ pub(crate) fn read_all(backend: &dyn Backend, path: &[u8]) -> Result<Vec<u8>, Fs
     data.truncate(filled);
     Ok(data)
 }
+
+/// Copies `source`, up to `limit` bytes, into the new, empty `target`, which may belong to
+/// another folder, and returns the bytes copied. Between two local files this is `io::copy`,
+/// which uses `copy_file_range` on Linux (a reflink where the filesystem can); otherwise it
+/// reads and writes. The caller syncs and checks the copy.
+pub(crate) fn copy_into(
+    source: &dyn FileRead,
+    target: &mut dyn FileWrite,
+    limit: u64,
+) -> io::Result<u64> {
+    if let (Some(from), Some(mut to)) = (source.as_file(), target.as_file()) {
+        return io::copy(&mut io::Read::take(from, limit), &mut to);
+    }
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut offset = 0u64;
+    while offset < limit {
+        let want =
+            usize::try_from(limit - offset).map_or(COPY_BUFFER, |left| left.min(COPY_BUFFER));
+        let read = source.read_at(&mut buffer[..want], offset)?;
+        if read == 0 {
+            break;
+        }
+        target.write_at(offset, &buffer[..read])?;
+        offset += read as u64;
+    }
+    Ok(offset)
+}
+
+const COPY_BUFFER: usize = 1 << 20;
 
 /// Creates a new file holding `data` and syncs it.
 pub(crate) fn write_new(backend: &dyn Backend, path: &[u8], data: &[u8]) -> Result<(), FsError> {

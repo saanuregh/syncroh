@@ -64,7 +64,7 @@ pub use content::TempFile;
 #[cfg(unix)]
 pub use local::LocalFs;
 pub use memory::MemFs;
-pub use trash::{PurgeOutcome, TrashEntry, TrashId, TrashReason};
+pub use trash::{PurgeOutcome, TrashContents, TrashEntry, TrashId, TrashReason};
 
 #[cfg(not(unix))]
 mod local_unsupported;

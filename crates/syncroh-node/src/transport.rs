@@ -432,6 +432,11 @@ impl Transport {
         self.shared.trust().spec.clone()
     }
 
+    /// Whether every device that may read `folder` may also read `other`.
+    pub fn readers_may_read(&self, folder: &str, other: &str) -> bool {
+        self.shared.trust().readers_may_read(folder, other)
+    }
+
     /// A late entry for pruned history this device refused, which freezes cluster changes
     /// until a merge names it ([`syncroh_core::log::Log::refused_late`]).
     pub fn refused_late(&self) -> Option<LogHash> {

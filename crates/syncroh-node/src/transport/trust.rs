@@ -44,6 +44,15 @@ impl Trust {
             == Decision::Allow
     }
 
+    /// Whether every device that may read `folder` may also read `other`, so content from
+    /// `other` put into `folder` reaches nobody who could not read it already.
+    pub(crate) fn readers_may_read(&self, folder: &str, other: &str) -> bool {
+        self.spec
+            .devices
+            .keys()
+            .all(|device| !self.may_read(device, folder) || self.may_read(device, other))
+    }
+
     /// Whether `author` may write or delete in `folder` as a whole; a batch from an author
     /// who may do neither is never stored or relayed.
     pub(crate) fn may_change(&self, author: &Fingerprint, folder: &str) -> bool {

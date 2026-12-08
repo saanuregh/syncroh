@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::{BlockRequest, Event, PauseReason, Planner, ScanScope, StatusEvent};
@@ -30,7 +31,7 @@ use super::scans::KnownMap;
 use super::{Detail, FolderState, FolderStatus};
 use crate::config::FolderConfig;
 use crate::scan::{FolderWatcher, IgnoreRules};
-use crate::storage::FolderHandle;
+use crate::storage::{FolderHandle, TrashContents};
 use crate::transport::blocking;
 
 const MAX_REPORTS: usize = 100;
@@ -128,6 +129,8 @@ pub(super) struct FolderRuntime {
     /// Disk steps in flight, by path.
     pub(super) steps: BTreeSet<NfcPath>,
     pub(super) fetches: BTreeMap<[u8; 32], Fetch>,
+    /// What the trash holds, for whole-file reuse (`reuse.rs`).
+    pub(super) trash_contents: Arc<Mutex<TrashContents>>,
     /// Replace steps in flight that copy each fetched content from `.syncroh/tmp`.
     pub(super) content_steps: BTreeMap<[u8; 32], usize>,
     pub(super) round: Option<PullRound>,
@@ -171,6 +174,7 @@ impl FolderRuntime {
             unhashed_tries: BTreeMap::new(),
             steps: BTreeSet::new(),
             fetches: BTreeMap::new(),
+            trash_contents: Arc::default(),
             content_steps: BTreeMap::new(),
             round: None,
             dirty: false,

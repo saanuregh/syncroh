@@ -162,6 +162,16 @@ two versions of the same signed sequence refuse that author until the spec chang
   cannot block an invite. Once a proof is accepted, the joiner gets its reply (within 10 s)
   even if the invite expires meanwhile.
 
+### Reusing content already on this device
+
+Whole-file reuse copies content already on this device (another path, another folder, or a
+trash entry) instead of fetching it. Every reused copy is hashed in full against the record's
+BLAKE3 root before use, like fetched content, so a stale index, an edited file or tampered trash
+metadata only costs a fallback to the network. Sources are opened beneath their folder root
+without following symlinks. Content is copied from another folder only when every device that
+may read the receiving folder may also read the source folder; otherwise a member who knows a
+hash could have this device fill a shared folder from a private one and then fetch it.
+
 ### The local web UI
 
 - It listens on loopback only; a non-loopback `[ui] address` is refused by `config check` and

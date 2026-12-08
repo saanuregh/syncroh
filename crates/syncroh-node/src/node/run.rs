@@ -75,6 +75,13 @@ pub(super) enum Internal {
         content: [u8; 32],
         fetch: u64,
     },
+    /// Whole-file reuse found no copy of the content on this device (`reuse.rs`).
+    NotLocal {
+        folder: String,
+        generation: u64,
+        content: [u8; 32],
+        fetch: u64,
+    },
     FetchFailed {
         folder: String,
         generation: u64,
@@ -162,6 +169,8 @@ pub(super) struct Engine {
     pub(super) fetch_retry_at: Option<tokio::time::Instant>,
     /// The id of the last fetch started (`Fetch::id`).
     pub(super) last_fetch: u64,
+    /// Limits the local copies running at once (`reuse.rs`).
+    pub(super) local_fills: Arc<tokio::sync::Semaphore>,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
     pub(super) enroll_dials: Option<JoinHandle<()>>,
     pub(super) events: Events,
@@ -200,6 +209,7 @@ impl Engine {
             stopping: None,
             fetch_retry_at: None,
             last_fetch: 0,
+            local_fills: Arc::new(tokio::sync::Semaphore::new(super::reuse::MAX_LOCAL_FILLS)),
             enroll_dials: None,
             events: Events::new(parts.events),
         };
@@ -448,6 +458,12 @@ impl Engine {
                 content,
                 fetch,
             } => self.on_fetched(&folder, generation, content, fetch).await,
+            Internal::NotLocal {
+                folder,
+                generation,
+                content,
+                fetch,
+            } => self.on_not_local(&folder, generation, content, fetch),
             Internal::FetchFailed {
                 folder,
                 generation,

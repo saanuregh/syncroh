@@ -4,16 +4,18 @@
 
 //! Fetching content for the event loop, and the fetched content's life in `.syncroh/tmp`.
 //!
-//! Fetches go to a connected peer that shares the folder; the transport verifies the content
-//! and finishes the temp file, then reports `BlocksReady`. Each attempt goes to the connected
-//! member asked longest ago (one never asked first) among those that have not answered that
-//! they do not hold the content. A failed fetch is retried after a pause that doubles from
-//! [`FETCH_RETRY`] up to [`MAX_FETCH_RETRY`]. Once every connected member answered "not
-//! found", it waits for a new batch for its path or a member that has not answered so. A
-//! member's first session starts the pause and the failure count over, unless it answered
-//! "not found". After [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer holds the
-//! folder busy. Once every other member of the folder answered "not found", the fetch is given
-//! up and the planner gets `ApplyFailed` for its paths ([`Engine::fail_unfetchable`]).
+//! A new fetch first looks for the content on this device and copies it (`reuse.rs`); only
+//! when no copy there holds it does it go to a connected peer that shares the folder. Either
+//! way the content is verified and the temp file finished before `BlocksReady`. Each attempt
+//! goes to the connected member asked longest ago (one never asked first) among those that
+//! have not answered that they do not hold the content. A failed fetch is retried after a
+//! pause that doubles from [`FETCH_RETRY`] up to [`MAX_FETCH_RETRY`]. Once every connected
+//! member answered "not found", it waits for a new batch for its path or a member that has not
+//! answered so. A member's first session starts the pause and the failure count over, unless
+//! it answered "not found". After [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer
+//! holds the folder busy. Once every other member of the folder answered "not found", the
+//! fetch is given up and the planner gets `ApplyFailed` for its paths
+//! ([`Engine::fail_unfetchable`]).
 //!
 //! One fetched content serves every replace step that puts it at some path: each step copies
 //! it (`storage/steps.rs`). The content file is removed once the last step using it finished
@@ -58,13 +60,20 @@ impl Engine {
             return;
         }
         self.last_fetch += 1;
+        let id = self.last_fetch;
+        // Looking on this device first holds the fetch as running, so it neither goes to the
+        // network nor fails for want of a member meanwhile.
+        let local = self.stopping.is_none() && self.fill_locally(folder, &request, id);
+        let Some(runtime) = self.folders.get_mut(folder) else {
+            return;
+        };
         runtime.fetches.insert(
             request.content,
             Fetch {
-                id: self.last_fetch,
+                id,
                 paths: vec![request.path.clone()],
                 request,
-                running: false,
+                running: local,
                 task: None,
                 failures: 0,
                 attempts: 0,
@@ -73,14 +82,38 @@ impl Engine {
                 not_found: Default::default(),
             },
         );
+        if !local {
+            self.pump_fetches(folder);
+        }
+    }
+
+    /// No copy of the content is on this device: the fetch goes to the network.
+    pub(super) fn on_not_local(
+        &mut self,
+        folder: &str,
+        generation: u64,
+        content: [u8; 32],
+        id: u64,
+    ) {
+        let Some(fetch) = self
+            .folders
+            .get_mut(folder)
+            .filter(|runtime| runtime.generation == generation)
+            .and_then(|runtime| runtime.fetches.get_mut(&content))
+            .filter(|fetch| fetch.id == id)
+        else {
+            return;
+        };
+        fetch.running = false;
         self.pump_fetches(folder);
     }
 
     /// Gives up each fetch that every other member of the folder answered it does not hold
     /// (`Command::RequestBlocks`): the planner gets `ApplyFailed` for each path that asked
     /// for the content, and what was fetched of it is dropped. A folder with no other member
-    /// has nobody to fetch from, so its fetches fail at once. While a member that has not
-    /// answered so is unreachable, the fetch keeps waiting.
+    /// has nobody to fetch from, so its fetches fail once no copy on this device held the
+    /// content. While a member that has not answered so is unreachable, the fetch keeps
+    /// waiting.
     pub(super) fn fail_unfetchable(&mut self, folder: &str) {
         let others: Vec<Fingerprint> = self
             .spec

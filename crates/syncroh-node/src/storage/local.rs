@@ -448,6 +448,10 @@ impl FileRead for LocalFile {
             .map(|stat| meta_of(&stat))
             .map_err(io::Error::from)
     }
+
+    fn as_file(&self) -> Option<&File> {
+        Some(&self.0)
+    }
 }
 
 impl FileWrite for LocalFile {
@@ -461,5 +465,9 @@ impl FileWrite for LocalFile {
 
     fn sync(&mut self) -> io::Result<()> {
         self.0.sync_all()
+    }
+
+    fn as_file(&self) -> Option<&File> {
+        Some(&self.0)
     }
 }

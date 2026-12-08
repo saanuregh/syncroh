@@ -27,6 +27,7 @@ mod locator;
 mod open;
 mod peers;
 mod proposals;
+mod reuse;
 mod rotation;
 mod run;
 mod scans;
