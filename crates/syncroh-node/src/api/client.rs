@@ -22,8 +22,9 @@ pub enum ClientError {
     /// The path is too long for a Unix socket address (`SUN_LEN`), so no daemon can listen
     /// there.
     #[error(
-        "the socket path {path} is too long for a Unix socket (at most 107 bytes); choose a \
-         shorter --socket"
+        "the socket path {path} is too long for a Unix socket (at most {max} bytes); choose a \
+         shorter --socket",
+        max = super::MAX_SOCKET_PATH_BYTES
     )]
     UnusableSocketPath {
         path: PathBuf,

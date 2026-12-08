@@ -58,6 +58,12 @@ pub const PAGE_BYTES: usize = 256 * 1024;
 pub const SOCKET_FILE_NAME: &str = "api.sock";
 /// The lock file in the state directory that one daemon holds while it runs.
 pub const LOCK_FILE_NAME: &str = "daemon.lock";
+/// The longest socket path the OS accepts, in bytes: `sun_path` less its closing NUL.
+#[cfg(target_vendor = "apple")]
+pub const MAX_SOCKET_PATH_BYTES: usize = 103;
+/// The longest socket path the OS accepts, in bytes: `sun_path` less its closing NUL.
+#[cfg(not(target_vendor = "apple"))]
+pub const MAX_SOCKET_PATH_BYTES: usize = 107;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {

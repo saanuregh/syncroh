@@ -6,6 +6,9 @@
 //! own entry, the first adds it to the spec and shares the folder with `folder share`; the
 //! spec exported before the share is then stale.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

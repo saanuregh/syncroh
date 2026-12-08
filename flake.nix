@@ -45,9 +45,87 @@
             strictDeps = true;
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          cross =
+            let
+              crossToolchain = toolchain.override {
+                targets = [
+                  "aarch64-apple-darwin"
+                  "x86_64-apple-darwin"
+                  "x86_64-pc-windows-gnu"
+                  "x86_64-pc-windows-msvc"
+                ];
+              };
+              # Rust target -> zig target for the C code in build scripts.
+              zigTargets = {
+                "aarch64-apple-darwin" = "aarch64-macos";
+                "x86_64-apple-darwin" = "x86_64-macos";
+                "x86_64-pc-windows-gnu" = "x86_64-windows-gnu";
+              };
+              wrapper =
+                mode: rustTarget:
+                pkgs.writeShellScript "zig-${mode}-${rustTarget}" ''
+                  exec ${pkgs.bash}/bin/bash ${./nix/zig-cc.sh} ${mode} ${zigTargets.${rustTarget}} "$@"
+                '';
+              crossEnv = pkgs.lib.concatMapAttrs (
+                rustTarget: _:
+                let
+                  u = builtins.replaceStrings [ "-" ] [ "_" ] rustTarget;
+                in
+                {
+                  "CC_${u}" = "${wrapper "cc" rustTarget}";
+                  "CXX_${u}" = "${wrapper "c++" rustTarget}";
+                  "AR_${u}" = "${wrapper "ar" rustTarget}";
+                  # aws-lc-sys builds with -Werror and zig warns about _FORTIFY_SOURCE.
+                  "CFLAGS_${u}" = "-Wno-error";
+                  "CXXFLAGS_${u}" = "-Wno-error";
+                }
+              ) zigTargets;
+              exports = pkgs.lib.concatStrings (
+                pkgs.lib.mapAttrsToList (name: value: "export ${name}=${pkgs.lib.escapeShellArg value}\n") crossEnv
+              );
+            in
+            {
+              shell = pkgs.mkShell (
+                crossEnv
+                // {
+                  packages = [
+                    crossToolchain
+                    pkgs.zig
+                  ];
+                }
+              );
+              check = pkgs.writeShellApplication {
+                name = "cross-check";
+                runtimeInputs = [
+                  crossToolchain
+                  pkgs.zig
+                  pkgs.stdenv.cc
+                ];
+                text = exports + ''
+                  if [ ! -f crates/syncroh/Cargo.toml ]; then
+                    echo "run this from the syncroh checkout" >&2
+                    exit 1
+                  fi
+                  export RUSTFLAGS="-D warnings"
+                  failed=0
+                  results=()
+                  for target in aarch64-apple-darwin x86_64-pc-windows-gnu; do
+                    echo "cross check: $target"
+                    if cargo check --locked --workspace --all-targets --target "$target"; then
+                      results+=("$target: OK")
+                    else
+                      results+=("$target: FAILED")
+                      failed=1
+                    fi
+                  done
+                  printf 'cross check %s\n' "''${results[@]}"
+                  exit "$failed"
+                '';
+              };
+            };
         in
         {
-          inherit toolchain;
+          inherit toolchain cross;
           syncroh = craneLib.buildPackage (
             commonArgs
             // {
@@ -102,6 +180,11 @@
           };
         in
         {
+          cross-check = {
+            type = "app";
+            program = "${(setup pkgs).cross.check}/bin/cross-check";
+            meta.description = "Check the workspace for macOS and Windows with zig as the C compiler";
+          };
           sim-sweep = {
             type = "app";
             program = "${sweep}/bin/sim-sweep";
@@ -146,6 +229,7 @@
           default = pkgs.mkShell {
             packages = [ s.toolchain ];
           };
+          cross = s.cross.shell;
         }
       );
     };

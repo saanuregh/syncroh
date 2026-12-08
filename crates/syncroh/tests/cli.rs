@@ -5,6 +5,9 @@
 //! Behaviour tests of the `syncroh` binary: the local API's owner check, cluster spec
 //! diff/apply, admin promotion with the recovery words, `config check`, and trash restore.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;
@@ -366,6 +369,7 @@ fn fifo_words_file_is_refused_without_hanging() {
     let a = Device::new("a");
     a.write_config(None, &[], None);
     let fifo = a.path("words.fifo");
+    #[cfg(not(target_vendor = "apple"))]
     rustix::fs::mknodat(
         rustix::fs::CWD,
         &fifo,
@@ -374,6 +378,16 @@ fn fifo_words_file_is_refused_without_hanging() {
         0,
     )
     .unwrap();
+    // rustix has no mknodat or mkfifoat on Apple platforms.
+    #[cfg(target_vendor = "apple")]
+    assert!(
+        std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut child = a
         .command(&["init", "--words-file", fifo.to_str().unwrap()])
         .stdout(std::process::Stdio::piped())

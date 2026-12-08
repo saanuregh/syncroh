@@ -6,6 +6,9 @@
 //! pinned to the old root warns and can still promote with the new words, and a new device
 //! pinned to the new root enrolls.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

@@ -4,6 +4,9 @@
 
 //! Behaviour tests for folder storage and the scanner, on temp directories.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod storage_support;
 
 use std::cell::Cell;

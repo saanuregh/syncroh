@@ -4,6 +4,9 @@
 
 //! Engine regressions from the task 12 review, and headless enrollment.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use std::os::unix::ffi::OsStrExt;
@@ -100,6 +103,7 @@ async fn sync_once_returns_while_a_file_keeps_changing() {
 async fn fifo_key_file_refused_without_hanging() {
     let c = Device::without_key("c", 73);
     let fifo = c.dir.path().join("key.fifo");
+    #[cfg(not(target_vendor = "apple"))]
     rustix::fs::mknodat(
         rustix::fs::CWD,
         &fifo,
@@ -108,6 +112,16 @@ async fn fifo_key_file_refused_without_hanging() {
         0,
     )
     .unwrap();
+    // rustix has no mknodat or mkfifoat on Apple platforms.
+    #[cfg(target_vendor = "apple")]
+    assert!(
+        std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let cluster = Cluster::new(&[&c], &[]);
     let extra = format!("key_file = {:?}", fifo.to_str().unwrap());
     std::fs::write(

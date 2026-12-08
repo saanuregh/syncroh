@@ -8,15 +8,20 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+#[cfg(unix)]
+use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
+#[cfg(unix)]
 use rustix::termios::{
     LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
 };
 use syncroh_node::keys;
 use syncroh_node::syncroh_core::crypto::{Seed, WORD_COUNT, seed_to_words, words_to_seed};
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(unix)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// How many words `init` asks the user to type back.
 const CONFIRM_COUNT: usize = 3;
@@ -64,6 +69,7 @@ pub fn recovery_seed(words_file: Option<&Path>, why: &str) -> Result<Seed> {
 
 /// Reads one line from the terminal with echo off. Backspace and Ctrl-U edit, Enter ends,
 /// and Ctrl-C (or Ctrl-D on an empty line) cancels. The terminal is restored on every way out.
+#[cfg(unix)]
 fn read_hidden_line() -> Result<Zeroizing<String>> {
     let hidden = HiddenInput::start()?;
     // Allocated once and never grown, so no unwiped copy is left behind by a reallocation.
@@ -104,16 +110,28 @@ fn read_hidden_line() -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+#[cfg(not(unix))]
+fn read_hidden_line() -> Result<Zeroizing<String>> {
+    bail!("{HIDDEN_INPUT_UNSUPPORTED}; pass --words-file")
+}
+
+#[cfg(not(unix))]
+const HIDDEN_INPUT_UNSUPPORTED: &str =
+    "typing the recovery words without showing them is not supported on this platform yet";
+
 /// The longest line [`read_hidden_line`] takes; 24 words need well under a quarter of it.
+#[cfg(unix)]
 const MAX_HIDDEN_INPUT: usize = 1024;
 
 /// The terminal with echo, line editing and signal keys off; restored when dropped, including
 /// on an error or a panic. Ctrl-C arrives as a byte, and SIGTERM, SIGHUP or SIGINT sent by
 /// another process restore the terminal before the process exits ([`watch_signals`]).
+#[cfg(unix)]
 struct HiddenInput {
     saved: Termios,
 }
 
+#[cfg(unix)]
 impl HiddenInput {
     fn start() -> Result<HiddenInput> {
         watch_signals()?;
@@ -133,6 +151,7 @@ impl HiddenInput {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HiddenInput {
     fn drop(&mut self) {
         let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.saved);
@@ -143,12 +162,14 @@ impl Drop for HiddenInput {
 /// What a terminating signal must undo before the process exits.
 struct Pending {
     /// Terminal settings to restore while a hidden prompt runs.
+    #[cfg(unix)]
     saved: Option<Termios>,
     /// The recovery words are on the screen (`init`'s confirmation).
     words_on_screen: bool,
 }
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    #[cfg(unix)]
     saved: None,
     words_on_screen: false,
 });
@@ -163,6 +184,7 @@ fn pending() -> MutexGuard<'static, Pending> {
 /// recovery words from the screen, and exit with 128 plus the signal number, as the default
 /// action would have ended the process. The handlers are registered before echo goes off, so
 /// no signal can slip in between.
+#[cfg(unix)]
 fn watch_signals() -> Result<()> {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.get().is_some() {
@@ -200,6 +222,13 @@ fn watch_signals() -> Result<()> {
         std::process::exit(code);
     });
     let _ = STARTED.set(());
+    Ok(())
+}
+
+/// Without unix signals only Ctrl-C is caught, and [`check_terminal`] refuses before any words
+/// are shown, so there is nothing to undo.
+#[cfg(not(unix))]
+fn watch_signals() -> Result<()> {
     Ok(())
 }
 
@@ -305,6 +334,14 @@ pub fn check_terminal(purpose: NewWords) -> Result<()> {
             purpose.flag()
         );
     }
+    #[cfg(not(unix))]
+    bail!(
+        "{} needs the recovery words typed back without showing them, which is not supported \
+         on this platform yet; pass {}",
+        purpose.command(),
+        purpose.flag()
+    );
+    #[cfg(unix)]
     Ok(())
 }
 

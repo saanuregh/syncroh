@@ -46,8 +46,9 @@ pub enum ServeError {
     )]
     OpenSocketDir { path: PathBuf, mode: u32 },
     #[error(
-        "the socket path {path} is too long for a Unix socket (at most 107 bytes); choose a \
-         shorter --socket"
+        "the socket path {path} is too long for a Unix socket (at most {max} bytes); choose a \
+         shorter --socket",
+        max = super::MAX_SOCKET_PATH_BYTES
     )]
     SocketPathTooLong {
         path: PathBuf,

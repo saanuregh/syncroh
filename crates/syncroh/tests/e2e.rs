@@ -6,6 +6,9 @@
 //! `a` creates the cluster; `b` and `c` start unenrolled with their own keys and are enrolled
 //! headlessly through `cluster.toml` (decision 26). All three share folder `docs`.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

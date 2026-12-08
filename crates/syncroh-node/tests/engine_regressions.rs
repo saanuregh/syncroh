@@ -5,6 +5,9 @@
 //! Engine regressions from the full deep review: startup with a broken policy, identical
 //! content at several paths, retries of files that keep changing.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use iroh::endpoint::{ConnectionError, Endpoint, presets::Empty};

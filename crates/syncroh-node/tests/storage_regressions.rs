@@ -5,6 +5,9 @@
 //! Regression tests for storage and scanner safety and upkeep: concurrent chmod, unseen
 //! paths, directory-only ignore patterns, temp cleanup and outboard removal.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod storage_support;
 
 use storage_support::*;

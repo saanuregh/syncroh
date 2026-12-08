@@ -6,6 +6,9 @@
 //! acknowledge, and `a` compacts its history into a base; a fourth device that enrolls
 //! afterwards gets exactly the current files.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::collections::BTreeSet;

@@ -10,10 +10,12 @@
 //! inherited the variable but redirected stderr logs to stderr), otherwise to stderr;
 //! `SYNCROH_LOG` sets the level (error, warn, info, debug or trace; info by default).
 
+#[cfg(unix)]
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::level_filters::LevelFilter;
+#[cfg(unix)]
 use tracing::{info, warn};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -131,6 +133,7 @@ async fn daemon(paths: &Paths) -> Result<()> {
 
 /// How long the config must stay unchanged before it is reloaded, so an editor's several
 /// writes cause one reload.
+#[cfg(unix)]
 const CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Watches the directories holding the config file and, when it is a symlink, its target, and
@@ -213,6 +216,7 @@ async fn reload(node: &syncroh_node::Node) {
     notify(&[sd_notify::NotifyState::Ready]);
 }
 
+#[cfg(unix)]
 fn notify(states: &[sd_notify::NotifyState]) {
     if let Err(error) = sd_notify::notify(states) {
         warn!(%error, "notifying systemd");

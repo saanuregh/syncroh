@@ -21,7 +21,6 @@ tracing.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bao-tree.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "net"] }
 notify.workspace = true
 notify-debouncer-full.workspace = true
 ignore.workspace = true
@@ -31,6 +30,9 @@ serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 toml_edit.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "net"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

@@ -27,7 +27,9 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use syncroh_node::api::{fingerprint_text, lock_state_dir};
+use syncroh_node::api::fingerprint_text;
+#[cfg(unix)]
+use syncroh_node::api::lock_state_dir;
 use syncroh_node::config::{self, Config, ConfigError, PreparedEdit};
 use syncroh_node::keys;
 use syncroh_node::node::{STORE_FILE_NAME, create_state_dir};
@@ -38,6 +40,13 @@ use syncroh_node::syncroh_core::spec::{ClusterSpec, DeviceEntry};
 
 use crate::paths::Paths;
 use crate::words::{self, NewWords};
+
+/// The state-directory lock lives in the unix-only API server, so `init` refuses here before
+/// it changes anything. The `File` only stands in for the lock's type.
+#[cfg(not(unix))]
+fn lock_state_dir(_: &Path) -> Result<fs::File> {
+    bail!("syncroh init is not supported on this platform yet")
+}
 
 /// What `syncroh.toml` holds before `init`.
 enum Current {

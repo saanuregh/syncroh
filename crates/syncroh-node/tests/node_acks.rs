@@ -5,6 +5,9 @@
 //! Signed acknowledgements between running nodes (plan M2 decision 3): relayed across a chain
 //! a - b - c where a and c never connect, and dropped for a member the spec removes.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use std::time::Instant;

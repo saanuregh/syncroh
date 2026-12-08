@@ -4,6 +4,9 @@
 
 //! Which directory a folder runs in: the `.syncroh/identity` binding, and nested folder paths.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use std::path::Path;

@@ -5,6 +5,9 @@
 //! A leaked old root after a rotation (plan M2 decision 8): the node evaluates the stored log
 //! from its pin at every start, so re-pinning and restarting turns the thief's entries inert.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use node_support::*;

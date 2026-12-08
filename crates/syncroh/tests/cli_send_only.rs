@@ -5,6 +5,9 @@
 //! A send-only device through the CLI (plan M2 decisions 19 and 20): it keeps its version of
 //! the folder, `status` lists what differs, and `folder override` pushes its version.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

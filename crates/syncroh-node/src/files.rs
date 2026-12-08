@@ -5,6 +5,7 @@
 //! File helpers shared by the key, config and state-directory code: who owns a file, and
 //! syncing a directory after a create or rename in it.
 
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::Path;

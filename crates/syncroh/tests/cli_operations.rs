@@ -7,6 +7,9 @@
 //! the signing-plan check, the admin rule, init's early checks, the socket directory rule and
 //! `store vacuum`.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

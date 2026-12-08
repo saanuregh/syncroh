@@ -6,6 +6,9 @@
 //! peer that holds its head, a new device enrolls from a pruned peer, and a pruned node
 //! restarts from its snapshot.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod node_support;
 
 use node_support::*;

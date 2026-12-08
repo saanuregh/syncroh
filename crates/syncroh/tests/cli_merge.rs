@@ -5,6 +5,9 @@
 //! Resolving a fork (decisions 28, 50): two admins apply while apart, the log forks, and
 //! `cluster export` + `cluster apply` on one of them merges the branches everywhere.
 
+// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod cli_support;
 
 use std::fs;

@@ -19,6 +19,10 @@ pub(crate) enum FsError {
     /// A path component is a symlink.
     SymlinkInPath,
     /// The path leaves the folder's filesystem.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only the unix backend detects mounts")
+    )]
     CrossesMount,
     /// The filesystem cannot do this kind of rename.
     Unsupported,
