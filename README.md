@@ -113,6 +113,17 @@ choice; it never switches silently:
 state-directory key into the keychain without changing the device's identity, then deletes the
 file; a `key_file` you manage is never moved or deleted.
 
+### Web UI
+
+The daemon serves a web UI on this machine only, at `127.0.0.1:7317` by default. Run
+`syncroh ui` to open it: it asks the daemon for a one-time login link (one use, within 2
+minutes) and opens your browser. On a server, run `syncroh ui --print`, open an ssh tunnel to
+the port (`ssh -L 7317:127.0.0.1:7317 host`) and open the printed link locally; for the NixOS
+system service use `sudo syncroh ui --print`. A daemon restart signs everyone out. Turn the UI
+off with `[ui] enable = false` (NixOS and Home Manager: `ui.enable`) or move it with
+`[ui] address` (loopback addresses only; give each daemon on one machine its own port).
+Keyboard: `/` or Ctrl+K opens the command palette, `?` lists the keys.
+
 ### Platforms
 
 Linux is supported. macOS builds and passes the test suite in CI; its socket path may be at

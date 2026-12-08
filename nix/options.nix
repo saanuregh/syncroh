@@ -128,8 +128,8 @@ in
             or agenix, with mode 0600. It must not be a Nix path, which would copy it into the
             world-readable store. See `keyFileViaCredential` for who must own it. When null, the
             daemon creates a key in its state directory on first start. The key backend is recorded
-            at first start; the only switch allowed later is sealing this same key with
-            `tpm.enable`.
+            at first start and never switched silently; for a system service the only switch is
+            sealing this same key with `tpm.enable` (the OS keychain needs a desktop session).
           ''
         else
           ''

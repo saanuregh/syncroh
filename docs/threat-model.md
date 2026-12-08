@@ -150,6 +150,21 @@ two versions of the same signed sequence refuse that author until the spec chang
 - Residual risk: anyone who learns the temporary endpoint can hold its 4 connection slots and
   delay the real joiner until the invite expires (denial of service only).
 
+### The local web UI
+
+- It listens on loopback only; a non-loopback `[ui] address` is refused by `config check` and
+  at start. Other local users can reach the port but cannot sign in.
+- Trust comes from the owner-only API socket: only the daemon's own user can get a login link,
+  a random 128-bit token valid for 2 minutes and one use. The link sets an HttpOnly,
+  SameSite=Strict session cookie holding a random 128-bit id, kept in memory only.
+- Every request must name the UI's address or `localhost:<port>` in `Host` (else 421), which
+  blocks DNS rebinding; another site's `Origin` is refused; every POST carries
+  HMAC-SHA-384(per-process key, session id), checked in constant time. No CORS headers are
+  sent. Pages send a strict CSP with no inline script or style, `nosniff`, `no-referrer`,
+  `frame-ancestors 'none'` and `no-store`, and all dynamic text is HTML-escaped.
+- Tokens and session ids are never logged. Invite links and words appear only on the invite
+  page of the session that made them, until the invite expires.
+
 ### Other users on the same machine
 
 The daemon's API socket is owner-only and checks the caller's uid; the client checks the
