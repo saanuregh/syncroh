@@ -1,6 +1,8 @@
 # Multi-peer fetch on three NixOS VMs: node1 and node2 hold a file and each sends at most
 # 40 Mbit/s; node3 fetches it once from node1 alone and once from both. Two holders must take
-# well under the time of one. The fixed test identities are in test-identities.nix; node3's
+# well under the time of one. Then each holder sends at most 0.8 Mbit/s, so each of its block
+# streams carries a 1 MiB frame in about 40 s, longer than the 30 s a stream may stay silent:
+# the fetch must still finish. The fixed test identities are in test-identities.nix; node3's
 # identity is made at runtime, since only node3 dials and the others learn it on enrollment.
 { pkgs, module }:
 let
@@ -72,8 +74,12 @@ pkgs.testers.runNixOSTest {
     def as_syncroh(machine, command):
         machine.succeed("runuser -u syncroh -- sh -c " + shlex.quote(command))
 
-    def big_file(machine, name):
-        as_syncroh(machine, f"head -c ${toString mib}M /dev/urandom > /srv/shared/.{name}.tmp && mv /srv/shared/.{name}.tmp /srv/shared/{name}")
+    def big_file(machine, name, size=${toString mib}):
+        as_syncroh(machine, f"head -c {size}M /dev/urandom > /srv/shared/.{name}.tmp && mv /srv/shared/.{name}.tmp /srv/shared/{name}")
+
+    def cap(rate):
+        for machine in (node1, node2):
+            machine.succeed(f"tc qdisc replace dev eth1 root tbf rate {rate} burst 64kb latency 400ms")
 
     def wait_same(source, target, name, timeout):
         want = source.succeed(f"sha256sum /srv/shared/{name}").split()[0]
@@ -112,8 +118,7 @@ pkgs.testers.runNixOSTest {
         for machine in (node2, node3):
             wait_same(node1, machine, "hello.txt", timeout=180)
 
-    for machine in (node1, node2):
-        machine.succeed("tc qdisc replace dev eth1 root tbf rate 40mbit burst 64kb latency 200ms")
+    cap("40mbit")
 
     with subtest("one holder"):
         node2.succeed("systemctl stop syncroh")
@@ -132,5 +137,13 @@ pkgs.testers.runNixOSTest {
 
     print(f"bench vm_speed one_holder={one:.1f}s two_holders={two:.1f}s ratio={two / one:.2f}")
     assert two < 0.8 * one, f"two holders took {two:.1f}s, one took {one:.1f}s"
+
+    with subtest("slow links: a block stream may take longer than 30 s per frame"):
+        node3.succeed("systemctl stop syncroh")
+        big_file(node1, "slow.bin", 16)
+        wait_same(node1, node2, "slow.bin", timeout=300)
+        cap("800kbit")
+        slow = timed_fetch("slow.bin")
+        print(f"bench vm_speed slow_links={slow:.1f}s")
   '';
 }
