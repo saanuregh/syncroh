@@ -4,10 +4,12 @@ Post-quantum peer-to-peer folder sync. Devices sync folders directly over
 [iroh](https://iroh.computer) with ML-KEM-1024 and ML-DSA-87. Membership and sharing are
 declared in a signed cluster spec, and access is policy as code with Cedar.
 
-Status: fourth milestone, not released. The wire and storage formats may still change.
+Status: fifth milestone, not released. The wire and storage formats may still change.
 
 - Declarative: each device has a `syncroh.toml`; the cluster is a `cluster.toml` plus `*.cedar`
   files you can keep in git.
+- Path rules: a Cedar `forbid` on `Read` for some paths keeps their content from the devices it
+  names (names and sizes stay visible; see [cluster-spec](docs/cluster-spec.md)).
 - One binary, CLI first; pairing with an invite link, QR code or 12 words; the device key in
   the OS keychain where one is available.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
