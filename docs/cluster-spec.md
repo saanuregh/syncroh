@@ -93,6 +93,11 @@ narrow what `cluster.toml` grants. Write only `forbid` rules.
 - A `permit` rule has no effect: a request is allowed only when `cluster.toml` alone would allow
   it and no rule forbids it. `syncroh config check` warns about each `permit` rule.
 - A device that is not in the spec is refused everything, whatever the files say.
+- `Read` is decided for a whole folder, with an empty `context.path`: a device that may read a
+  folder receives every path in it with its content. A condition on `context.path` narrows
+  `Write` and `Delete` only; `syncroh config check` warns about a `forbid` rule that covers
+  `Read` and tests `context.path`. To keep files from a device, put them in a folder it is not a
+  member of.
 - A rule that fails at run time denies the request.
 - Every file must parse and match the schema below. `syncroh config check` reports each problem
   with its file, line and column. Errors make a device refuse the spec rather than skip the file;
@@ -119,11 +124,14 @@ action Admin appliesTo { principal: Device, resource: Cluster, context: Request 
 | `Cluster` | `cluster` | The only resource of `Admin`. |
 | `context.path` | path relative to the folder root, separated by `/` | Empty when a request is about the whole folder or the cluster. |
 
-Example: keep the `private` directory of `photos` away from the `family` group.
+Example: let the `family` group see the `private` directory of `photos` but not change it.
 
 ```cedar
-forbid (principal in Group::"family", action, resource in Folder::"photos")
-  when { context.path like "private/*" };
+forbid (
+  principal in Group::"family",
+  action in [Action::"Write", Action::"Delete"],
+  resource in Folder::"photos"
+) when { context.path like "private/*" };
 ```
 
 ## Admins and the recovery words

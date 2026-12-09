@@ -300,6 +300,12 @@ fn load_file(
             .filter(|policy| policy.effect() == cedar::Effect::Permit)
             .map(|policy| permit_warning(file, policy)),
     );
+    warnings.extend(
+        parsed
+            .policies()
+            .filter(|policy| forbids_read_by_path(policy))
+            .map(|policy| path_read_warning(file, policy)),
+    );
     if parsed.templates().next().is_some() {
         let error = PolicyError::Template {
             file: file.name.clone(),
@@ -331,6 +337,36 @@ fn permit_warning(file: &PolicyFile, policy: &cedar::Policy) -> PolicyDiagnostic
         .and_then(|text| file.source.find(text.as_str()));
     let message = "permit rules cannot grant more than cluster.toml already does, so this rule \
                    has no effect; write only forbid rules"
+        .to_owned();
+    located(&file.name, &file.source, Severity::Warning, offset, message)
+}
+
+/// Whether `policy` forbids `Read` under a condition on `context.path`. Devices are given a
+/// folder's index whole, so a read is decided once per folder, with an empty path.
+fn forbids_read_by_path(policy: &cedar::Policy) -> bool {
+    let is_read = |action: &cedar::EntityUid| action.to_string() == r#"Action::"Read""#;
+    let covers_read = match policy.action_constraint() {
+        cedar::ActionConstraint::Any => true,
+        cedar::ActionConstraint::Eq(action) => is_read(&action),
+        cedar::ActionConstraint::In(actions) => actions.iter().any(is_read),
+    };
+    // `context.path`, `context["path"]` and `context has path` all take this form in Cedar's
+    // JSON policy format.
+    policy.effect() == cedar::Effect::Forbid
+        && covers_read
+        && policy.to_json().is_ok_and(|json| {
+            json.to_string()
+                .contains(r#""left":{"Var":"context"},"attr":"path""#)
+        })
+}
+
+fn path_read_warning(file: &PolicyFile, policy: &cedar::Policy) -> PolicyDiagnostic {
+    let offset = policy
+        .to_cedar()
+        .and_then(|text| file.source.find(text.as_str()));
+    let message = "reads are decided for a whole folder, with an empty context.path, so this \
+                   rule cannot hide some paths from a device that may read the folder; its \
+                   condition on context.path applies to writes and deletes only"
         .to_owned();
     located(&file.name, &file.source, Severity::Warning, offset, message)
 }

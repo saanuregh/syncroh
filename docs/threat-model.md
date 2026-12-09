@@ -9,7 +9,7 @@ Decision numbers refer to the design plan.
 | Asset | Protection |
 | --- | --- |
 | File content and names in transit | Device-to-device QUIC with ML-KEM-1024 key exchange and AES-256-GCM; peers authenticate with ML-DSA-87 (decision 9) |
-| Who may read and write each folder | A signed membership log rooted in the recovery key, plus Cedar policies checked on every record (decisions 5, 26, 51) |
+| Who may read and write each folder | A signed membership log rooted in the recovery key, plus Cedar policies checked on every record (decisions 5, 26, 51). Reads are granted per folder; path conditions narrow writes and deletes only |
 | Device identity | An ML-DSA-87 key derived from a per-device seed, stored owner-only (decisions 25, 65), or sealed by the TPM on NixOS (`tpm.enable`) |
 | The cluster root | 24 recovery words, never stored (decision 10); replaceable with `syncroh root rotate` |
 | Edits and deletes | Trash, conflict copies and a delete guard, so no peer can silently destroy content (decisions 3, 15, 55, 64) |

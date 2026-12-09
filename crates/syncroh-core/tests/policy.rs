@@ -240,9 +240,13 @@ fn invalid_user_policy_reported_by_validate() {
     // The second letter is CYRILLIC SMALL LETTER A, so the rule never matches `nas`.
     let confusable =
         "forbid (principal, action, resource) when { principal.name == \"n\u{430}s\" };";
+    // Reads are decided per folder, so this cannot hide `private`.
+    let path_read = "// Keeps private paths from family.\nforbid (principal, action, resource)\n  \
+                     when { context.path like \"private/*\" };";
     let files = [
         ("confusable.cedar", confusable),
         ("good.cedar", good),
+        ("path_read.cedar", path_read),
         ("permit.cedar", permit),
         ("schema.cedar", schema),
         ("syntax.cedar", syntax),
@@ -258,6 +262,7 @@ fn invalid_user_policy_reported_by_validate() {
         summary,
         [
             ("confusable.cedar", Severity::Warning, Some(1)),
+            ("path_read.cedar", Severity::Warning, Some(2)),
             ("permit.cedar", Severity::Warning, Some(2)),
             ("schema.cedar", Severity::Error, Some(2)),
             ("syntax.cedar", Severity::Error, Some(1)),
@@ -265,11 +270,15 @@ fn invalid_user_policy_reported_by_validate() {
         "{diagnostics:#?}"
     );
     assert!(
-        diagnostics[1].message.contains("no effect"),
+        diagnostics[1].message.contains("whole folder"),
         "{diagnostics:#?}"
     );
     assert!(
-        diagnostics[2].message.contains("colour"),
+        diagnostics[2].message.contains("no effect"),
+        "{diagnostics:#?}"
+    );
+    assert!(
+        diagnostics[3].message.contains("colour"),
         "{diagnostics:#?}"
     );
 
