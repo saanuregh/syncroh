@@ -8,9 +8,6 @@
 
 #![allow(dead_code, unused_imports)]
 
-mod raw;
-
-pub use raw::*;
 pub use std::collections::HashMap;
 pub use std::sync::{Arc, Mutex};
 pub use std::time::Duration;
@@ -35,9 +32,8 @@ pub use syncroh_node::syncroh_core::planner::{BatchRequest, BlockRequest, ScanSc
 pub use syncroh_node::syncroh_core::spec::{ClusterSpec, SpecFile, SpecFiles, parse_spec_dir};
 pub use syncroh_node::transfer::{Fetched, TransferError};
 pub use syncroh_node::transport::{
-    ClusterIdentity, ContentLocator, ContentPlace, Located, Locators, PathRecord, RecordLocator,
-    Session, SessionError, SessionEvent, Transport, close_code, crypto_provider,
-    quic_transport_config,
+    ClusterIdentity, ContentLocator, ContentPlace, Located, Session, SessionError, SessionEvent,
+    Transport, close_code, crypto_provider, quic_transport_config,
 };
 pub use tempfile::TempDir;
 pub use tokio::sync::mpsc;
@@ -163,8 +159,6 @@ pub struct Node {
     pub store: Arc<Store>,
     pub folder: FolderHandle,
     paths: Arc<Mutex<HashMap<[u8; 32], ContentPlace>>>,
-    records: Arc<Mutex<HashMap<NfcPath, PathRecord>>>,
-    author: DeviceShort,
 }
 
 pub async fn endpoint(secret: &SecretKey) -> Endpoint {
@@ -201,25 +195,14 @@ pub async fn node_in(device: &Device, cluster: ClusterIdentity, entries: &[Entry
         (folder_id == "photos")
             .then(|| lookup.lock().unwrap().get(content).cloned())
             .flatten()
-            .map(|place| Located::At(vec![place]))
+            .map(Located::At)
     });
-    let records: Arc<Mutex<HashMap<NfcPath, PathRecord>>> = Arc::default();
-    let record_lookup = records.clone();
-    let record_at: RecordLocator = Arc::new(move |folder_id, path| {
-        (folder_id == "photos")
-            .then(|| record_lookup.lock().unwrap().get(path).copied())
-            .flatten()
-    });
-    let locators = Locators {
-        content,
-        records: record_at,
-    };
     let (transport, events) = Transport::new(
         endpoint(&device.secret).await,
         device_key(device.key_seed),
         cluster,
         store.clone(),
-        locators,
+        content,
     )
     .unwrap();
     transport.add_folder("photos", folder.clone());
@@ -230,8 +213,6 @@ pub async fn node_in(device: &Device, cluster: ClusterIdentity, entries: &[Entry
         store,
         folder,
         paths,
-        records,
-        author: DeviceShort::of(&device.fp()),
     }
 }
 
@@ -255,11 +236,6 @@ impl Node {
             mtime_ns: mtime.as_nanos() as i64,
         };
         self.paths.lock().unwrap().insert(content, place);
-        let record = PathRecord {
-            content: Some(content),
-            author: self.author,
-        };
-        self.records.lock().unwrap().insert(path.clone(), record);
         BlockRequest {
             path,
             content,

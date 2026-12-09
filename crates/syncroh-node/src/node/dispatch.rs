@@ -14,7 +14,7 @@ use super::run::Engine;
 use super::scans::{ScanOrigin, ScanOutput};
 use crate::storage::{StepOutcome, StorageError};
 use crate::store::BatchOutcome;
-use crate::transport::{Session, SessionError, SessionEvent};
+use crate::transport::{ContentPlace, Session, SessionError, SessionEvent};
 
 /// Results from tasks the loop started. `generation` tells a folder's current run from one
 /// that was stopped or restarted since; results for an old run are dropped.
@@ -31,7 +31,7 @@ pub(super) enum Internal {
         path: NfcPath,
         planned_copy: bool,
         /// The content a replace step puts at the path, and where.
-        content: Option<super::commands::Placed>,
+        content: Option<([u8; 32], ContentPlace)>,
         outcome: Result<StepOutcome, StorageError>,
     },
     /// A fetch finished: the content is verified and complete in `.syncroh/tmp`.
@@ -40,7 +40,6 @@ pub(super) enum Internal {
         generation: u64,
         content: [u8; 32],
         fetch: u64,
-        obtained_for: super::fetches::ObtainedFor,
     },
     /// Whole-file reuse found no copy of the content on this device (`reuse.rs`).
     NotLocal {
@@ -164,12 +163,7 @@ impl Engine {
                 generation,
                 content,
                 fetch,
-                obtained_for,
-            } => {
-                let fetched = (content, fetch);
-                self.on_fetched(&folder, generation, fetched, obtained_for)
-                    .await;
-            }
+            } => self.on_fetched(&folder, generation, content, fetch).await,
             Internal::NotLocal {
                 folder,
                 generation,

@@ -17,15 +17,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
 use syncroh_core::log::{Accepted, Entry, Log, LogError, LogHash};
-use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::Authorizer;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::session::Link;
 use super::{
-    ClusterIdentity, Located, Locators, PathRecord, SessionError, SessionEvent, Transport,
-    close_code,
+    ClusterIdentity, ContentLocator, Located, SessionError, SessionEvent, Transport, close_code,
 };
 use crate::protocol::{Message, Role, Version};
 use crate::storage::FolderHandle;
@@ -69,7 +67,7 @@ pub(crate) struct Shared {
     /// `None` until the device is enrolled (`super::enroll`).
     pub(crate) log: tokio::sync::Mutex<Option<Log>>,
     trust: Mutex<Arc<Trust>>,
-    locators: Locators,
+    content: ContentLocator,
     folders: Mutex<HashMap<String, FolderHandle>>,
     pub(crate) transfers: Transfers,
     pub(crate) outboards: OutboardCache,
@@ -96,7 +94,7 @@ impl Shared {
         identity: SigningKey,
         cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
-        locators: Locators,
+        content: ContentLocator,
         events: mpsc::Sender<SessionEvent>,
         allow_unenrolled: bool,
     ) -> Result<Shared, SessionError> {
@@ -140,7 +138,7 @@ impl Shared {
             store,
             log: tokio::sync::Mutex::new(log),
             trust: Mutex::new(Arc::new(trust)),
-            locators,
+            content,
             folders: Mutex::default(),
             transfers: Transfers::default(),
             outboards: OutboardCache::default(),
@@ -221,12 +219,7 @@ impl Shared {
     /// The registered folder `id` and what it knows of `content`.
     pub(crate) fn locate(&self, id: &str, content: &[u8; 32]) -> Option<(FolderHandle, Located)> {
         let folder = self.folder(id)?;
-        Some((folder, (self.locators.content)(id, content)?))
-    }
-
-    /// The record the index of folder `id` holds at `path`.
-    pub(crate) fn record_at(&self, id: &str, path: &NfcPath) -> Option<PathRecord> {
-        (self.locators.records)(id, path)
+        Some((folder, (self.content)(id, content)?))
     }
 
     /// Records the heads `peer` announced in a log exchange or a later push.

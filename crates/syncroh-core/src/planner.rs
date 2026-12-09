@@ -34,7 +34,6 @@ mod history;
 mod local;
 mod names;
 mod publish;
-mod readable;
 mod receive;
 mod retry;
 mod scan_window;
@@ -50,6 +49,7 @@ use std::time::Duration;
 
 use crate::crypto::{Fingerprint, SigningKey};
 use crate::guard::{DeleteGuard, DeleteSource, GuardSettings};
+use crate::ignore::reevaluate;
 use crate::index::{BaseInfo, DeviceShort, FileRecord, IndexEntry, LocalState, VersionVector};
 use crate::paths::{NfcPath, Target};
 use crate::policy::{Action, Authorizer, Decision, Principal, Resource};
@@ -408,9 +408,6 @@ impl Planner {
     fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
         let was_send_only = self.send_only;
         self.load_spec(spec, out);
-        if self.authorizer.is_some() {
-            self.reevaluate_skipped(out);
-        }
         self.send_only_changed(was_send_only, out);
         let granted: Vec<NfcPath> = self
             .unsent
@@ -427,9 +424,22 @@ impl Planner {
         self.refetch_refused(out);
     }
 
+    /// A newly ignored path keeps its record; an un-ignored one is rescanned, so a missing file
+    /// is pulled (after the name check) and never deleted (decision 52).
     fn ignore_changed(&mut self, matcher: IgnoreMatcher, out: &mut Vec<Command>) {
+        let mut unignored = Vec::new();
+        for (path, entry) in &mut self.index {
+            let kind = entry.record.kind;
+            let state = reevaluate(path, entry.local, |path| matcher.matches(path, kind));
+            if state == LocalState::NeedsScan && entry.local != LocalState::NeedsScan {
+                unignored.push(path.clone());
+            }
+            entry.local = state;
+        }
         self.config.is_ignored = matcher;
-        self.reevaluate_skipped(out);
+        if self.phase == Phase::Running && !unignored.is_empty() {
+            out.push(Command::Rescan(ScanScope::Paths(unignored)));
+        }
     }
 
     fn reset(&mut self, epoch: u64, out: &mut Vec<Command>) {

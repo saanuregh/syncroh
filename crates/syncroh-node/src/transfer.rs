@@ -6,8 +6,8 @@
 //!
 //! Each request has its own bidirectional stream: the requester sends one
 //! [`Message::GetBlocks`] with up to [`MAX_REQUEST_RANGES`] BLAKE3 chunk ranges it still needs.
-//! The server answers only under the serving rule (`read_rule.rs`: the requester may read the
-//! folder, and the path the request names), and checks the requester again before every piece. It streams [`Message::Blocks`] frames of at most [`PIECE_CHUNKS`] chunks (16
+//! The server answers only if the requester may read the folder, and checks that again before
+//! every piece. It streams [`Message::Blocks`] frames of at most [`PIECE_CHUNKS`] chunks (16
 //! chunk groups of 64 KiB), each bao-encoded on its own from the stored outboard and the file,
 //! validated while encoding, and ends with [`Message::BlocksEnd`] or
 //! [`Message::BlocksRefused`]. A peer has at most `MAX_BLOCK_STREAMS` streams served at once.
@@ -24,7 +24,7 @@
 //! it is a day old. A cancelled fetch ([`Transfers::cancel`]) drops its progress and part
 //! file at once, or as soon as its running attempt ends.
 //!
-//! From `syncroh/3` on, the first attempt that finds a file at the request's path takes
+//! On a `syncroh/3` session the first attempt that finds a file at the request's path takes
 //! what that older version still holds before it asks for blocks (`delta.rs`). Should the
 //! finished file then not hash to the content, which per-group checks make unexpected, it is
 //! fetched again whole.
@@ -33,7 +33,6 @@ mod crew;
 mod delta;
 mod pieces;
 mod progress;
-mod read_rule;
 mod serve;
 
 use std::io;
@@ -59,7 +58,6 @@ use pieces::{Job, PartFile, peers_for};
 pub use pieces::{MAX_COPIES, MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
 pub(crate) use progress::{Transfers, discard_part_file};
-pub(crate) use read_rule::Readers;
 pub(crate) use serve::{OutboardCache, serve};
 
 /// BLAKE3 chunks (1 KiB) per [`Message::Blocks`] frame: 1 MiB, 16 chunk groups.
@@ -131,7 +129,7 @@ pub(crate) async fn fetch(
 /// Fetches `request` into the folder's `.syncroh/tmp` from the sessions `joining` yields:
 /// those waiting there at the start, and any that arrive while it runs. Resumes from what an
 /// earlier attempt verified, keeps what the file at the request's path holds (from a
-/// `syncroh/3` or later peer, `delta.rs`), then takes the rest in pieces from every peer at once
+/// `syncroh/3` peer, `delta.rs`), then takes the rest in pieces from every peer at once
 /// (`pieces.rs`). On success the content is verified and complete there.
 pub(crate) async fn fetch_from(
     shared: &Shared,
@@ -175,7 +173,6 @@ async fn fetch_with(
     let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
     let job = Job {
         folder_id: folder_id.to_owned(),
-        path: request.path.clone(),
         content: request.content,
         tree,
     };

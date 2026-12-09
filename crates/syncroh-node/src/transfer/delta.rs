@@ -2,12 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! In-place delta (M4 decision 4): before a fetch asks a peer on `syncroh/3` or later for
-//! blocks, it keeps the 64 KiB groups that the file now at the request's path (an older
-//! version) already holds.
+//! In-place delta (M4 decision 4): before a fetch asks a `syncroh/3` peer for blocks, it keeps
+//! the 64 KiB groups that the file now at the request's path (an older version) already holds.
 //!
-//! The fetcher asks the peer for the content's outboard ([`Message::GetOutboard`], on
-//! `syncroh/4` [`Message::GetPathOutboard`]) and keeps it
+//! The fetcher asks the peer for the content's outboard ([`Message::GetOutboard`]) and keeps it
 //! only when every hash pair in it chains up to the content's root (`valid_outboard_ranges`).
 //! It then hashes the old file group by group against that outboard (`valid_ranges`) and
 //! writes each group that matches into the part file, recording it as verified, so the block
@@ -99,15 +97,9 @@ async fn request_outboard(
     request: &BlockRequest,
     tree: BaoTree,
 ) -> Result<Option<Vec<u8>>, TransferError> {
-    let (folder, content) = (folder_id.to_owned(), request.content);
-    let get = if source.version.names_paths() {
-        Message::GetPathOutboard {
-            folder,
-            path: request.path.clone(),
-            content,
-        }
-    } else {
-        Message::GetOutboard { folder, content }
+    let get = Message::GetOutboard {
+        folder: folder_id.to_owned(),
+        content: request.content,
     };
     let Ok(_permit) = source.streams.acquire().await else {
         return Err(TransferError::Unexpected("block stream permits closed"));

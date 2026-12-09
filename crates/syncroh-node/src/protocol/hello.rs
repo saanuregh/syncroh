@@ -10,7 +10,7 @@
 //! | bytes | field |
 //! | --- | --- |
 //! | 16 | `syncroh/hello/v1` |
-//! | 32 | exporter, label the negotiated ALPN (`syncroh/2`, `syncroh/3` or `syncroh/4`), empty context |
+//! | 32 | exporter, label the negotiated ALPN (`syncroh/2` or `syncroh/3`), empty context |
 //! | 1 | signer role: 1 dialer, 2 acceptor, 3 enrolling dialer |
 //! | 32 | dialer EndpointId |
 //! | 32 | acceptor EndpointId |
@@ -19,9 +19,9 @@
 //! | 48 | cluster ID: the genesis root fingerprint (`cluster.id`) |
 //!
 //! The hello also carries the negotiated version's number ([`Version::number`]), which must
-//! match. A `syncroh/2` connection signs exactly the bytes it always did; a `syncroh/3` or
-//! `syncroh/4` one differs only in the exporter's label, and the exporter binds the whole TLS
-//! handshake, including the ALPN it chose.
+//! match. A `syncroh/2` connection signs exactly the bytes it always did; a `syncroh/3` one
+//! differs only in the exporter's label, and the exporter binds the whole TLS handshake,
+//! including the ALPN it chose.
 //!
 //! Every field has a fixed size, so the layout needs no length prefixes. Parties are ordered by
 //! role rather than as "self" and "peer", so both sides build the same bytes except the role:

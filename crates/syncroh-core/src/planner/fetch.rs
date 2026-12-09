@@ -10,12 +10,6 @@ use crate::index::{FileRecord, Kind, VectorOrder};
 use crate::paths::NfcPath;
 
 impl Planner {
-    /// The record a fetch in flight at `path` will write once its content arrives; the index
-    /// keeps the previous record until then.
-    pub fn fetching_record(&self, path: &NfcPath) -> Option<&FileRecord> {
-        self.ops.get(path)?.fetch.as_ref().map(|plan| &plan.record)
-    }
-
     /// An op that only fetches has not touched the disk, so a scan that finds the disk
     /// changed at its path records the user's change instead of skipping it: the fetch is
     /// dropped, and its source merges again after the scan, against the new local record.

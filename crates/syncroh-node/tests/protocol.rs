@@ -447,49 +447,39 @@ fn outboard_frames_have_their_limits() {
     assert!(encode_frame(&refused).unwrap().len() < 16);
 }
 
-/// Each connection runs the newest version both devices speak, whoever dials: `syncroh/4`
-/// between current devices, `syncroh/3` with a device that speaks at most that, whose hellos
-/// then announce 3, and `syncroh/2` between that device and one that speaks only `syncroh/2`.
-/// Over `syncroh/2` a fetch never asks for an outboard, so it reuses nothing of an older file
-/// at the path; over `syncroh/3` and `syncroh/4` it does.
+/// Each connection runs the newest version both devices speak, whoever dials: `syncroh/3`
+/// between current devices, `syncroh/2` with a device that speaks only that, whose hellos then
+/// announce 2. Over `syncroh/2` a fetch never asks for an outboard, so it reuses nothing of an
+/// older file at the path; over `syncroh/3` it does.
 #[tokio::test]
 async fn sessions_run_the_newest_shared_version() {
-    let (a, b, c, d) = (
+    let (a, b, c) = (
         Device::new("a", 2),
         Device::new("b", 3),
         Device::new("c", 4),
-        Device::new("d", 5),
     );
-    let cluster = Cluster::new(&[&a, &b, &c, &d], &[("photos", &[&a, &b, &c, &d])]);
+    let cluster = Cluster::new(&[&a, &b, &c], &[("photos", &[&a, &b, &c])]);
     let (root, entries) = (cluster.root_fp(), cluster.entries());
     let node_a = node(&a, root, &entries).await;
     let node_b = node(&b, root, &entries).await;
     let node_c = node(&c, root, &entries).await;
-    let node_d = node(&d, root, &entries).await;
-    node_c.transport.set_newest_protocol(Version::V3);
-    node_d.transport.set_newest_protocol(Version::V2);
+    node_c.transport.set_newest_protocol(Version::V2);
 
     let (dial, accept) = tokio::join!(node_b.connect(&a, &node_a), node_a.accept_one());
     let b_to_a = dial.unwrap();
-    assert_eq!(b_to_a.protocol(), Version::V4);
-    assert_eq!(accept.unwrap().protocol(), Version::V4);
-    assert_eq!(node_a.transport.peer_protocols().get(&b.fp()), Some(&4));
+    assert_eq!(b_to_a.protocol(), Version::V3);
+    assert_eq!(accept.unwrap().protocol(), Version::V3);
+    assert_eq!(node_a.transport.peer_protocols().get(&b.fp()), Some(&3));
 
     let (dial, accept) = tokio::join!(node_a.connect(&c, &node_c), node_c.accept_one());
-    assert_eq!(dial.unwrap().protocol(), Version::V3);
-    assert_eq!(accept.unwrap().protocol(), Version::V3);
+    assert_eq!(dial.unwrap().protocol(), Version::V2);
+    assert_eq!(accept.unwrap().protocol(), Version::V2);
     let (dial, accept) = tokio::join!(node_c.connect(&a, &node_a), node_a.accept_one());
     let c_to_a = dial.unwrap();
-    assert_eq!(c_to_a.protocol(), Version::V3);
-    assert_eq!(accept.unwrap().protocol(), Version::V3);
-    assert_eq!(node_a.transport.peer_protocols().get(&c.fp()), Some(&3));
-    assert_eq!(node_c.transport.peer_protocols().get(&a.fp()), Some(&3));
-
-    let (dial, accept) = tokio::join!(node_d.connect(&c, &node_c), node_c.accept_one());
-    let d_to_c = dial.unwrap();
-    assert_eq!(d_to_c.protocol(), Version::V2);
+    assert_eq!(c_to_a.protocol(), Version::V2);
     assert_eq!(accept.unwrap().protocol(), Version::V2);
-    assert_eq!(node_c.transport.peer_protocols().get(&d.fp()), Some(&2));
+    assert_eq!(node_a.transport.peer_protocols().get(&c.fp()), Some(&2));
+    assert_eq!(node_c.transport.peer_protocols().get(&a.fp()), Some(&2));
 
     let old: Vec<u8> = (0..MIB as u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
@@ -497,13 +487,12 @@ async fn sessions_run_the_newest_shared_version() {
     let mut new = old.clone();
     new[100_000] ^= 0xff;
     let request = node_a.share("video.mp4", &new);
-    node_c.share("video.mp4", &new);
-    for holder in [&node_b, &node_d] {
+    for holder in [&node_b, &node_c] {
         std::fs::write(holder.folder.root().join("video.mp4"), &old).unwrap();
     }
-    let fetched = d_to_c.request_blocks("photos", &request).await.unwrap();
+    let fetched = c_to_a.request_blocks("photos", &request).await.unwrap();
     assert_eq!(fetched.reused, 0);
-    assert!(node_d.folder.has_content(&request.content).unwrap());
+    assert!(node_c.folder.has_content(&request.content).unwrap());
     let fetched = b_to_a.request_blocks("photos", &request).await.unwrap();
     assert_eq!(fetched.reused, (MIB - 64 * 1024) as u64);
     assert!(node_b.folder.has_content(&request.content).unwrap());

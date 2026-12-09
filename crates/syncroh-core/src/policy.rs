@@ -134,7 +134,6 @@ pub struct Authorizer {
     ceiling: cedar::PolicySet,
     /// The generated rules plus one policy set's user files, one entry per set.
     combined: Vec<cedar::PolicySet>,
-    reads_depend_on_path: bool,
 }
 
 impl Authorizer {
@@ -148,12 +147,10 @@ impl Authorizer {
         };
         let ceiling = load_file(&schema, &generated).0?;
         let mut combined = Vec::with_capacity(spec.policy_sets.len());
-        let mut reads_depend_on_path = false;
         for set in &spec.policy_sets {
             let mut policies = ceiling.clone();
             for file in set {
                 for policy in load_file(&schema, file).0?.policies() {
-                    reads_depend_on_path |= forbids_read_by_path(policy);
                     policies
                         .add(policy.clone())
                         .map_err(|error| PolicyError::PolicySet(Box::new(error)))?;
@@ -168,14 +165,7 @@ impl Authorizer {
             schema,
             ceiling,
             combined,
-            reads_depend_on_path,
         })
-    }
-
-    /// Whether a user policy file forbids `Read` under a condition on `context.path`, so a
-    /// device allowed to read a folder may still be denied some of its paths.
-    pub fn reads_depend_on_path(&self) -> bool {
-        self.reads_depend_on_path
     }
 
     /// The only authorization check. Anything Cedar cannot evaluate cleanly is denied.
@@ -310,6 +300,12 @@ fn load_file(
             .filter(|policy| policy.effect() == cedar::Effect::Permit)
             .map(|policy| permit_warning(file, policy)),
     );
+    warnings.extend(
+        parsed
+            .policies()
+            .filter(|policy| forbids_read_by_path(policy))
+            .map(|policy| path_read_warning(file, policy)),
+    );
     if parsed.templates().next().is_some() {
         let error = PolicyError::Template {
             file: file.name.clone(),
@@ -345,7 +341,8 @@ fn permit_warning(file: &PolicyFile, policy: &cedar::Policy) -> PolicyDiagnostic
     located(&file.name, &file.source, Severity::Warning, offset, message)
 }
 
-/// Whether `policy` forbids `Read` under a condition on `context.path`.
+/// Whether `policy` forbids `Read` under a condition on `context.path`. Devices are given a
+/// folder's index whole, so a read is decided once per folder, with an empty path.
 fn forbids_read_by_path(policy: &cedar::Policy) -> bool {
     let is_read = |action: &cedar::EntityUid| action.to_string() == r#"Action::"Read""#;
     let covers_read = match policy.action_constraint() {
@@ -361,6 +358,17 @@ fn forbids_read_by_path(policy: &cedar::Policy) -> bool {
             json.to_string()
                 .contains(r#""left":{"Var":"context"},"attr":"path""#)
         })
+}
+
+fn path_read_warning(file: &PolicyFile, policy: &cedar::Policy) -> PolicyDiagnostic {
+    let offset = policy
+        .to_cedar()
+        .and_then(|text| file.source.find(text.as_str()));
+    let message = "reads are decided for a whole folder, with an empty context.path, so this \
+                   rule cannot hide some paths from a device that may read the folder; its \
+                   condition on context.path applies to writes and deletes only"
+        .to_owned();
+    located(&file.name, &file.source, Severity::Warning, offset, message)
 }
 
 fn describe(error: &PolicyError, file: &PolicyFile) -> Vec<PolicyDiagnostic> {

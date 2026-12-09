@@ -131,11 +131,10 @@ async fn a_duplicate_in_another_folder_is_copied_locally() {
     node_b.stop().await.unwrap();
 }
 
-/// C may read `shared` but not `private`. C writes, in `shared`, content B holds only in
-/// `private`: B fetches it rather than copy it, since the record's author could not read where
-/// B has it (plan M5 decision 7), so B never serves C's readers what C could not read.
+/// C may read `shared` but not `private`: content B holds only in `private` is fetched for
+/// `shared`, never copied, so B never serves C what C could not read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn content_from_a_folder_its_author_may_not_read_is_fetched() {
+async fn content_from_a_folder_with_fewer_readers_is_fetched() {
     let (a, b, c) = (
         Device::new("a", 71),
         Device::new("b", 72),
@@ -147,18 +146,14 @@ async fn content_from_a_folder_its_author_may_not_read_is_fetched() {
     );
     a.write_config(&cluster.root_fp(), &["private", "shared"]);
     b.write_config(&cluster.root_fp(), &["private", "shared"]);
-    c.write_config(&cluster.root_fp(), &["shared"]);
     let node_a = a.start(&cluster).await.unwrap();
     let node_b = b.start(&cluster).await.unwrap();
     introduce(&a, &node_a, &b, &node_b);
     share(&a, &node_a, &b, &node_b, "private", "a.bin").await;
-    node_a.stop().await.unwrap();
-    let node_c = c.start(&cluster).await.unwrap();
-    introduce(&b, &node_b, &c, &node_c);
 
     let before = received(&node_b);
-    c.write("shared", "copy.bin", &content(7));
-    sync(&node_c).await;
+    a.write("shared", "copy.bin", &content(7));
+    sync(&node_a).await;
     sync_until(&node_b, "the shared copy", || {
         b.read("shared", "copy.bin").as_deref() == Some(&content(7)[..])
     })
@@ -166,8 +161,8 @@ async fn content_from_a_folder_its_author_may_not_read_is_fetched() {
     let rx = received(&node_b) - before;
     assert!(rx >= SIZE as u64, "received only {rx} bytes");
 
+    node_a.stop().await.unwrap();
     node_b.stop().await.unwrap();
-    node_c.stop().await.unwrap();
 }
 
 /// A deletes the file, B moves it to the trash, then A adds the same content again.

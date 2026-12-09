@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex};
 use bao_tree::io::BaoContentItem;
 use bao_tree::io::sync::DecodeResponseIter;
 use bao_tree::{BaoTree, ChunkNum, ChunkRanges, blake3};
+use iroh::endpoint::Connection;
 use syncroh_core::crypto::Fingerprint;
-use syncroh_core::paths::NfcPath;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -225,8 +225,6 @@ impl PartFile {
 #[derive(Clone)]
 pub(super) struct Job {
     pub(super) folder_id: String,
-    /// Where the requester's index holds the content; named in requests on `syncroh/4`.
-    pub(super) path: NfcPath,
     pub(super) content: [u8; 32],
     pub(super) tree: BaoTree,
 }
@@ -379,33 +377,23 @@ async fn request_piece(
             Err(TransferError::Unexpected("block stream permits closed")),
         );
     };
-    let result = stream_piece(&job, &source, &ask, &part, &mut verified).await;
+    let result = stream_piece(&job, &source.conn, &ask, &part, &mut verified).await;
     (verified, result)
 }
 
 async fn stream_piece(
     job: &Job,
-    source: &Source,
+    conn: &Connection,
     ask: &ChunkRanges,
     part: &Arc<PartFile>,
     verified: &mut ChunkRanges,
 ) -> Result<(), TransferError> {
-    let (folder, content, ranges) = (job.folder_id.clone(), job.content, ranges_to_wire(ask));
-    let get = if source.version.names_paths() {
-        Message::GetPathBlocks {
-            folder,
-            path: job.path.clone(),
-            content,
-            ranges,
-        }
-    } else {
-        Message::GetBlocks {
-            folder,
-            content,
-            ranges,
-        }
+    let get = Message::GetBlocks {
+        folder: job.folder_id.clone(),
+        content: job.content,
+        ranges: ranges_to_wire(ask),
     };
-    let (_send, mut recv) = open_request(&source.conn, &get).await?;
+    let (_send, mut recv) = open_request(conn, &get).await?;
     let mut received = ChunkRanges::empty();
     loop {
         match read_answer(&mut recv).await? {

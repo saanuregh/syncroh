@@ -23,12 +23,12 @@ use syncroh_core::planner::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::locator::{content_place, path_record};
+use super::locator::content_place;
 use super::run::{Engine, Internal};
 use super::scans::ScanOrigin;
 use crate::storage::{StepOutcome, StorageError};
+use crate::transport::ContentPlace;
 use crate::transport::blocking;
-use crate::transport::{ContentPlace, PathRecord};
 
 enum Step {
     Replace(ReplacePlan),
@@ -46,14 +46,11 @@ impl Step {
     }
 
     /// The file content a replace step puts in place, and where.
-    fn content(&self) -> Option<Placed> {
+    fn content(&self) -> Option<([u8; 32], ContentPlace)> {
         match self {
             Step::Replace(plan) if plan.record.kind == Kind::File && !plan.record.deleted => {
-                Some(Placed {
-                    content: plan.record.content?,
-                    place: content_place(&plan.record.path, &plan.record),
-                    record: path_record(&plan.record),
-                })
+                let place = content_place(&plan.record.path, &plan.record);
+                Some((plan.record.content?, place))
             }
             _ => None,
         }
@@ -68,18 +65,11 @@ impl Step {
     }
 }
 
-/// File content a replace step puts in place: where, and from which record.
-pub(super) struct Placed {
-    pub(super) content: [u8; 32],
-    pub(super) place: ContentPlace,
-    pub(super) record: PathRecord,
-}
-
 /// What a finished disk step reports besides its outcome.
 pub(super) struct StepDone {
     pub(super) path: NfcPath,
     pub(super) planned_copy: bool,
-    pub(super) content: Option<Placed>,
+    pub(super) content: Option<([u8; 32], ContentPlace)>,
 }
 
 impl Engine {
@@ -112,20 +102,11 @@ impl Engine {
         } else if raised {
             self.save_folder(folder).await;
         }
-        let mut refused = Vec::new();
         for command in commands {
             match command {
                 Command::RequestBlocks(request) => self.fetch(folder, request),
                 Command::CancelFetch { content } => self.cancel_fetch(folder, content),
-                Command::Replace(plan) => match self.refused_placement(folder, &plan) {
-                    Some(content) => {
-                        refused.push(content);
-                        let path = plan.record.path;
-                        self.pending
-                            .push_back((folder.to_owned(), Event::ApplyFailed { path }));
-                    }
-                    None => self.step(folder, Step::Replace(plan)),
-                },
+                Command::Replace(plan) => self.step(folder, Step::Replace(plan)),
                 Command::MoveToTrash(plan) => self.step(folder, Step::Trash(plan)),
                 Command::SetMetadata(plan) => self.step(folder, Step::Metadata(plan)),
                 Command::Rescan(scope) => {
@@ -149,42 +130,6 @@ impl Engine {
                 Command::Report(event) => self.report(folder, event),
             }
         }
-        // After every command ran, so a refused step does not drop content another step of
-        // the same turn still writes.
-        for content in refused {
-            self.discard_unwanted(folder, content);
-        }
-    }
-
-    /// The fetched content `plan` would write, when it must not be written there: content
-    /// obtained for another path goes only where the record's author may read that path
-    /// (plan M5 decision 7). The planner hears `ApplyFailed` and sets the record aside.
-    fn refused_placement(&self, folder: &str, plan: &ReplacePlan) -> Option<[u8; 32]> {
-        let record = &plan.record;
-        if record.kind != Kind::File || record.deleted {
-            return None;
-        }
-        let content = record.content?;
-        let obtained = self
-            .folders
-            .get(folder)
-            .and_then(|runtime| runtime.obtained.get(&content));
-        let allowed = obtained.is_some_and(|from| {
-            (from.folder == folder && from.path == record.path)
-                || self
-                    .transport
-                    .author_may_read(record.modified_by, &from.folder, &from.path)
-        });
-        if allowed {
-            return None;
-        }
-        warn!(
-            folder,
-            path = %record.path,
-            from = ?obtained,
-            "not writing content obtained for a path the record's author may not read"
-        );
-        Some(content)
     }
 
     /// Records a planner report; a path reported as not scanned is logged once until a full
@@ -248,7 +193,7 @@ impl Engine {
             return Err("batches to send but no planner to save".to_owned());
         };
         let state = planner.state();
-        self.locator.set(folder, planner, &state.entries);
+        self.locator.set(folder, planner);
         if let Some(runtime) = self.folders.get_mut(folder) {
             runtime.dirty = false;
         }
@@ -286,8 +231,8 @@ impl Engine {
         let path = step.path().clone();
         runtime.steps.insert(path.clone());
         let (planned_copy, content) = (step.planned_copy(), step.content());
-        if let Some(placed) = &content {
-            *runtime.content_steps.entry(placed.content).or_insert(0) += 1;
+        if let Some((hash, _)) = &content {
+            *runtime.content_steps.entry(*hash).or_insert(0) += 1;
         }
         let (internal, folder, generation) =
             (self.internal.clone(), folder.to_owned(), runtime.generation);
@@ -330,21 +275,16 @@ impl Engine {
             return;
         }
         runtime.steps.remove(&path);
-        if let Some(placed) = &content {
-            self.content_step_finished(folder, placed.content);
+        if let Some((hash, _)) = &content {
+            self.content_step_finished(folder, *hash);
         }
         let Some(runtime) = self.folders.get_mut(folder) else {
             return;
         };
         match outcome {
             Ok(outcome) => {
-                if let Some(Placed {
-                    content,
-                    place,
-                    record,
-                }) = content
-                {
-                    self.locator.insert(folder, content, place, record);
+                if let Some((content, place)) = content {
+                    self.locator.insert(folder, content, place);
                 }
                 if let Some(copy) = outcome.conflict_copy {
                     info!(folder, %path, %copy, "kept the losing version as a conflict copy");

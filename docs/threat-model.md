@@ -9,7 +9,7 @@ Decision numbers refer to the design plan.
 | Asset | Protection |
 | --- | --- |
 | File content and names in transit | Device-to-device QUIC with ML-KEM-1024 key exchange and AES-256-GCM; peers authenticate with ML-DSA-87 (decision 9) |
-| Who may read and write each folder | A signed membership log rooted in the recovery key, plus Cedar policies checked on every record (decisions 5, 26, 51). A path rule on reads keeps content, not names, sizes or hashes |
+| Who may read and write each folder | A signed membership log rooted in the recovery key, plus Cedar policies checked on every record (decisions 5, 26, 51). Reads are granted per folder; path conditions narrow writes and deletes only |
 | Device identity | An ML-DSA-87 key derived from a per-device seed, stored owner-only (decisions 25, 65), or sealed by the TPM on NixOS (`tpm.enable`) |
 | The cluster root | 24 recovery words, never stored (decision 10); replaceable with `syncroh root rotate` |
 | Edits and deletes | Trash, conflict copies and a delete guard, so no peer can silently destroy content (decisions 3, 15, 55, 64) |
@@ -40,10 +40,9 @@ reached.
 - Peers prove their identity with an ML-DSA-87 signature over the TLS exporter, both
   EndpointIds, both fingerprints and the cluster ID (the first root fingerprint). A signature
   from one connection or role cannot be replayed on another.
-- Devices offer and accept their own protocol version and the one before (now `syncroh/4` and
-  `syncroh/3`) and run the newest both speak. The hello's exporter label is the negotiated ALPN
-  and the hello announces that version, so an older connection is byte for byte as before:
-  `syncroh/2` never carries outboard messages and `syncroh/3` never carries path requests.
+- Devices offer and accept `syncroh/3` and `syncroh/2` and run the newest both speak. The
+  hello's exporter label is the negotiated ALPN and the hello announces that version, so a
+  `syncroh/2` connection is byte for byte as before and never carries outboard messages.
 - Not protected: connections to relays and discovery servers use classical TLS (X25519). A
   future quantum attacker could recover their metadata, never file data (decision 8).
 
@@ -172,10 +171,9 @@ Whole-file reuse copies content already on this device (another path, another fo
 trash entry) instead of fetching it. Every reused copy is hashed in full against the record's
 BLAKE3 root before use, like fetched content, so a stale index, an edited file or tampered trash
 metadata only costs a fallback to the network. Sources are opened beneath their folder root
-without following symlinks. Content is copied from a path (in any folder, or a trash entry's
-original path) only when the author of the record being filled may read that path; otherwise a
-member who knows a hash could have this device fill a path it may read from one it may not, and
-then fetch it (see "Path rules on reads").
+without following symlinks. Content is copied from another folder only when every device that
+may read the receiving folder may also read the source folder; otherwise a member who knows a
+hash could have this device fill a shared folder from a private one and then fetch it.
 
 ### In-place delta
 
@@ -183,40 +181,18 @@ On `syncroh/3` a fetcher may keep 64 KiB groups of the older file at the same pa
 peer's outboard (the file's BLAKE3 hash tree) only if every hash pair chains to the content's
 root, writes a group only from the bytes it just hashed against that outboard, and hashes the
 whole result again before use; a mismatch means the content is fetched whole, so a file changing
-meanwhile costs only bandwidth. Outboards are answered under the same rule as blocks and are
-derived from content the asker could fetch anyway.
+meanwhile costs only bandwidth. Outboards are answered only to devices that may read the folder
+and are derived from content they could fetch anyway.
 
 ### Fetching from several peers
 
-One file may come in pieces from several peers that may serve it (at most
+One file may come in pieces from several peers that may read the folder (at most
 `MAX_PEERS_PER_FETCH` in `transfer/pieces.rs`). Each piece arrives as
 BLAKE3-verified groups against the content's root, and only verified groups are written. A peer
 whose data does not verify leaves the fetch and is not asked again during it; its pieces go
 back to the queue. When two copies of a piece are in flight, the first that verifies is
 written and the other is checked and dropped, never written over it. A dishonest peer can cost
 only bandwidth and time.
-
-### Path rules on reads
-
-A `forbid` on `Read` that tests `context.path` protects the content of the paths it covers, not
-their names: index batches are signed per author and sent whole to every device that may read
-the folder, so names, sizes and BLAKE3 roots stay visible, and a guessable file can be confirmed
-by hashing a guess.
-
-- The barred device handles those paths like ignored ones: it never fetches or writes them, and
-  a local file there is left alone and not sent.
-- From `syncroh/4` a request names the path it wants. A holder serves it only when its own index
-  has a record at that path naming the content, the asker may read that path, and the file is
-  served from that path or from one the record's author may read. Without the last condition a
-  device that may write `public/` but not read `private/` could sign a record at `public/x`
-  naming the hash of `private/y` and have a device that may read both fetch it there for it
-  (hash laundering).
-- The same rule guards every other way content reaches a path: a local copy, and fetched
-  content written to another path waiting for the same hash.
-- A hash-only request (`syncroh/3` and older) cannot say which path it wants, so it is refused
-  once any such rule exists.
-- Not protected: a device that may write a path can name any known hash there. It gets nothing,
-  but a legitimate path waiting for the same content may stall until that fetch is given up.
 
 ### The local web UI
 
