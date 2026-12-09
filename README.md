@@ -289,6 +289,7 @@ web UI. A macOS launchd agent comes later.
 ## Development
 
 ```sh
+nix fmt                                              # format the Nix files
 nix develop -c cargo test --workspace
 nix develop -c sh -c 'PROPTEST_CASES=1024 cargo test --release -p syncroh-core --test sim'
 # transfer benchmarks (1 GiB by default; SYNCROH_BENCH_MIB sets the size)

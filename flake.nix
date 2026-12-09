@@ -179,9 +179,7 @@
           { lib, pkgs, ... }:
           {
             imports = [ ./nix/module.nix ];
-            services.syncroh.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+            services.syncroh.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
           };
         default = self.nixosModules.syncroh;
       };
@@ -191,12 +189,12 @@
           { lib, pkgs, ... }:
           {
             imports = [ ./nix/hm-module.nix ];
-            services.syncroh.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+            services.syncroh.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
           };
         default = self.homeManagerModules.syncroh;
       };
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
 
       checks = forAllSystems (pkgs: {
         syncroh-two-nodes = import ./nix/vm-test.nix {

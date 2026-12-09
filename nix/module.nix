@@ -62,9 +62,8 @@ let
     }
     ${pkgs.systemd}/bin/systemd-creds encrypt --with-key=tpm2 --name=device-key \
       ${
-        lib.optionalString (
-          cfg.tpm.pcrs != [ ]
-        ) "--tpm2-pcrs=${lib.concatMapStringsSep "+" toString cfg.tpm.pcrs}"
+        lib.optionalString (cfg.tpm.pcrs != [ ])
+          "--tpm2-pcrs=${lib.concatMapStringsSep "+" toString cfg.tpm.pcrs}"
       } "$plain" ${sealedKey}.new
     sync ${sealedKey}.new
     mv ${sealedKey}.new ${sealedKey}
@@ -124,7 +123,8 @@ let
   folderPaths = lib.mapAttrsToList (_: folder: folder.path) cfg.folders;
   isUnder = prefix: path: path == prefix || lib.hasPrefix "${prefix}/" path;
   folderInHome = lib.any (
-    path: lib.any (prefix: isUnder prefix path) [
+    path:
+    lib.any (prefix: isUnder prefix path) [
       "/home"
       "/root"
       "/run/user"
@@ -208,16 +208,15 @@ in
         message = "services.syncroh.openFirewall needs a fixed services.syncroh.network.port.";
       }
       {
-        assertion = !cfg.tpm.enable || cfg.keyFile == null || !lib.hasPrefix "/run/credentials/" cfg.keyFile;
+        assertion =
+          !cfg.tpm.enable || cfg.keyFile == null || !lib.hasPrefix "/run/credentials/" cfg.keyFile;
         message = ''
           services.syncroh.tpm.enable seals keyFile as root before the daemon starts, so keyFile
           must name the plain key file itself, not a credential inside a running service.
         '';
       }
       {
-        assertion =
-          !cfg.tpm.enable
-          || !(cfg.extraSettings ? device && cfg.extraSettings.device ? key_file);
+        assertion = !cfg.tpm.enable || !(cfg.extraSettings ? device && cfg.extraSettings.device ? key_file);
         message = "services.syncroh.tpm.enable reads the sealed key; do not set device.key_file in extraSettings.";
       }
       {
