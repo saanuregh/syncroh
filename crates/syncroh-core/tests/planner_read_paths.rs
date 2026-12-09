@@ -188,3 +188,30 @@ fn files_before_the_folder_is_shared_are_sent_after() {
         );
     }
 }
+
+/// While a record's content is fetched, the index still holds the previous record at its
+/// path; `fetching_record` answers with the one the fetch will write.
+#[test]
+fn fetching_record_is_the_planned_record_while_its_fetch_runs() {
+    let world = World::new();
+    let mut planner = world.planner();
+    planner.handle(at(0), full_scan(Vec::new()));
+    let incoming = record(&world.peer, "public/b.jpg", Some(2), 10);
+
+    let commands = planner.handle(at(1), batch(&world, &world.peer, 1, vec![incoming.clone()]));
+    assert_eq!(
+        fetched(&commands),
+        vec![("public/b.jpg".to_owned(), hash(2))]
+    );
+    assert!(planner.entry(&path("public/b.jpg")).is_none());
+    let planned = planner.fetching_record(&path("public/b.jpg")).unwrap();
+    assert_eq!(
+        (&planned.path, planned.content, planned.modified_by),
+        (&incoming.path, incoming.content, incoming.modified_by)
+    );
+    assert_eq!(planner.fetching_record(&path("public/other.jpg")), None);
+
+    let commands = planner.handle(at(2), Event::BlocksReady { content: hash(2) });
+    assert_eq!(replaces(&commands).len(), 1, "{commands:?}");
+    assert_eq!(planner.fetching_record(&path("public/b.jpg")), None);
+}

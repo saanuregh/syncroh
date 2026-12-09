@@ -28,6 +28,7 @@ mod discovery;
 mod enroll;
 mod live;
 mod log_sync;
+mod lookup;
 mod proposals;
 mod session;
 mod shared;
@@ -44,7 +45,7 @@ use iroh::{EndpointAddr, EndpointId, KeyParsingError};
 use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use syncroh_core::crypto::{CryptoError, Fingerprint, SigningKey};
-use syncroh_core::index::{BatchError, SignedBatch};
+use syncroh_core::index::{BatchError, DeviceShort, SignedBatch};
 use syncroh_core::log::{LogError, LogHash};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::PolicyError;
@@ -59,6 +60,7 @@ use crate::store::{BatchOutcome, Store, StoreError};
 
 pub use acks::MAX_OFFERED_ACKS;
 pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint, bind_pair_endpoint};
+pub use lookup::{ContentLocator, ContentPlace, Located, Locators, PathRecord, RecordLocator};
 pub use proposals::Submitted;
 pub use session::Session;
 pub(crate) use session::exporter_with;
@@ -146,30 +148,6 @@ pub fn require_device_kx_group(conn: &Connection) -> Result<(), KxGroupError> {
         Some(DEVICE_KX_GROUP) => Ok(()),
         found => Err(KxGroupError { found }),
     }
-}
-
-/// Where verified content is inside a folder, to serve block requests. Called on the async
-/// runtime, so it must answer from memory. The transport reads the path only in the folder
-/// registered under the same id ([`Transport::add_folder`]).
-pub type ContentLocator = Arc<dyn Fn(&str, &[u8; 32]) -> Option<Located> + Send + Sync>;
-
-/// A [`ContentLocator`]'s answer for content the folder knows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Located {
-    At(ContentPlace),
-    /// The device is fetching it itself; a peer asking hears
-    /// [`BlocksRefusal::Fetching`](crate::protocol::BlocksRefusal::Fetching).
-    Fetching,
-}
-
-/// A file the index holds with some content: its path, and the size and mtime its record
-/// gives, so a server can tell a file that changed since from one whose outboard is only
-/// missing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ContentPlace {
-    pub path: NfcPath,
-    pub size: u64,
-    pub mtime_ns: i64,
 }
 
 /// What sessions report to the caller, in the order they happened per session.
@@ -334,9 +312,9 @@ impl Transport {
         identity: SigningKey,
         cluster: ClusterIdentity,
         store: Arc<Store>,
-        content: ContentLocator,
+        locators: Locators,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
-        Transport::build(endpoint, identity, Some(cluster), store, content, false)
+        Transport::build(endpoint, identity, Some(cluster), store, locators, false)
     }
 
     /// As [`Transport::new`], for a device whose store may hold no membership log yet: it
@@ -349,9 +327,9 @@ impl Transport {
         identity: SigningKey,
         cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
-        content: ContentLocator,
+        locators: Locators,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
-        Transport::build(endpoint, identity, cluster, store, content, true)
+        Transport::build(endpoint, identity, cluster, store, locators, true)
     }
 
     fn build(
@@ -359,7 +337,7 @@ impl Transport {
         identity: SigningKey,
         cluster: Option<ClusterIdentity>,
         store: Arc<Store>,
-        content: ContentLocator,
+        locators: Locators,
         allow_unenrolled: bool,
     ) -> Result<(Transport, mpsc::Receiver<SessionEvent>), SessionError> {
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
@@ -368,7 +346,7 @@ impl Transport {
             identity,
             cluster,
             store,
-            content,
+            locators,
             events,
             allow_unenrolled,
         )?;
@@ -435,9 +413,15 @@ impl Transport {
         self.shared.trust().spec.clone()
     }
 
-    /// Whether every device that may read `folder` may also read `other`.
-    pub fn readers_may_read(&self, folder: &str, other: &str) -> bool {
-        self.shared.trust().readers_may_read(folder, other)
+    /// Whether the device whose fingerprint starts with `author` may read `path` in `folder`;
+    /// false for an author the spec does not list.
+    pub(crate) fn author_may_read(
+        &self,
+        author: DeviceShort,
+        folder: &str,
+        path: &NfcPath,
+    ) -> bool {
+        self.shared.trust().author_may_read(author, folder, path)
     }
 
     /// A late entry for pruned history this device refused, which freezes cluster changes

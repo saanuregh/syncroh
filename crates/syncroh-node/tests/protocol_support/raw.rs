@@ -32,6 +32,19 @@ pub async fn dial_raw(
     cluster: &Cluster,
     version: Version,
 ) -> Connection {
+    dial_raw_sending(endpoint, me, to, addr, cluster, version, Vec::new()).await
+}
+
+/// [`dial_raw`], then sends `after` on the control stream, such as pushed batches.
+pub async fn dial_raw_sending(
+    endpoint: &Endpoint,
+    me: &Device,
+    to: &Device,
+    addr: iroh::EndpointAddr,
+    cluster: &Cluster,
+    version: Version,
+    after: Vec<Message>,
+) -> Connection {
     let conn = endpoint.connect(addr, version.alpn()).await.unwrap();
     let transcript = transcript(&conn, me, to, cluster, version);
     let hello = sign_hello(&me.key, &transcript, Role::Dialer, version).unwrap();
@@ -43,7 +56,7 @@ pub async fn dial_raw(
         panic!("expected a hello");
     };
     verify_hello(&theirs, &transcript, Role::Acceptor, version).unwrap();
-    exchange_logs(send, recv, cluster).await;
+    exchange_logs(send, recv, cluster, after).await;
     conn
 }
 
@@ -75,7 +88,7 @@ pub async fn accept_raw(
     write_frame(&mut send, &Message::Hello(hello))
         .await
         .unwrap();
-    exchange_logs(send, recv, cluster).await;
+    exchange_logs(send, recv, cluster, Vec::new()).await;
     conn
 }
 
@@ -101,9 +114,14 @@ fn transcript(
     }
 }
 
-/// Both sides hold the same log: heads, an empty request each, then the control stream is only
-/// drained.
-async fn exchange_logs(mut send: SendStream, mut recv: RecvStream, cluster: &Cluster) {
+/// Both sides hold the same log: heads, an empty request each, then `after` is sent and the
+/// control stream is only drained.
+async fn exchange_logs(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    cluster: &Cluster,
+    after: Vec<Message>,
+) {
     let heads = cluster.log.heads();
     write_frame(&mut send, &Message::LogHeads { heads })
         .await
@@ -119,6 +137,9 @@ async fn exchange_logs(mut send: SendStream, mut recv: RecvStream, cluster: &Clu
         read_frame(&mut recv).await.unwrap(),
         Some(Message::LogRequest { have: None })
     ));
+    for message in &after {
+        write_frame(&mut send, message).await.unwrap();
+    }
     tokio::spawn(async move {
         let _send = send;
         while let Ok(Some(_)) = read_frame(&mut recv).await {}

@@ -25,7 +25,10 @@
 //!
 //! One fetched content serves every replace step that puts it at some path: each step copies
 //! it (`storage/steps.rs`). The content file is removed once the last step using it finished
-//! and no fetch of it runs; a step that needs it again later fetches it again.
+//! and no fetch of it runs; a step that needs it again later fetches it again. The path the
+//! content was obtained for (the network request's, or a local copy's source) is kept with it:
+//! a step writing it at another path runs only when the author of that path's record may read
+//! the path it came from (`commands.rs`), so paths that joined a fetch launder nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +45,14 @@ use crate::transport::{Session, blocking};
 
 const FETCH_RETRY: Duration = Duration::from_secs(2);
 const MAX_FETCH_RETRY: Duration = Duration::from_secs(60);
+
+/// The path content in `.syncroh/tmp` was obtained for: the path a network fetch asked peers
+/// for, or where a local copy came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ObtainedFor {
+    pub(super) folder: String,
+    pub(super) path: NfcPath,
+}
 
 /// Why a fetch attempt failed.
 pub(super) struct FetchFailure {
@@ -228,6 +239,10 @@ impl Engine {
             let task = tokio::spawn(async move {
                 let message = match first.request_pieces(&folder, &request, sources).await {
                     Ok(_) => Internal::Fetched {
+                        obtained_for: ObtainedFor {
+                            folder: folder.clone(),
+                            path: request.path,
+                        },
                         folder,
                         generation,
                         content,
@@ -349,8 +364,8 @@ impl Engine {
         &mut self,
         folder: &str,
         generation: u64,
-        content: [u8; 32],
-        id: u64,
+        (content, id): ([u8; 32], u64),
+        obtained_for: ObtainedFor,
     ) {
         let Some(runtime) = self.folders.get_mut(folder) else {
             return;
@@ -359,6 +374,7 @@ impl Engine {
             return;
         }
         if runtime.finish_fetch(&content, id) {
+            runtime.obtained.insert(content, obtained_for);
             self.feed(folder, Event::BlocksReady { content }).await;
         } else {
             self.discard_unwanted(folder, content);
@@ -385,13 +401,14 @@ impl Engine {
     }
 
     /// Removes the content file of `content` when no fetch of it runs and no step uses it.
-    fn discard_unwanted(&mut self, folder: &str, content: [u8; 32]) {
-        let Some(runtime) = self.folders.get(folder) else {
+    pub(super) fn discard_unwanted(&mut self, folder: &str, content: [u8; 32]) {
+        let Some(runtime) = self.folders.get_mut(folder) else {
             return;
         };
         if runtime.fetches.contains_key(&content) || runtime.content_steps.contains_key(&content) {
             return;
         }
+        runtime.obtained.remove(&content);
         let Some(handle) = runtime.handle.clone() else {
             return;
         };

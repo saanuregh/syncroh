@@ -6,8 +6,8 @@
 //!
 //! Each request has its own bidirectional stream: the requester sends one
 //! [`Message::GetBlocks`] with up to [`MAX_REQUEST_RANGES`] BLAKE3 chunk ranges it still needs.
-//! The server answers only if the requester may read the folder, and checks that again before
-//! every piece. It streams [`Message::Blocks`] frames of at most [`PIECE_CHUNKS`] chunks (16
+//! The server answers only under the serving rule (`read_rule.rs`: the requester may read the
+//! folder, and the path the request names), and checks the requester again before every piece. It streams [`Message::Blocks`] frames of at most [`PIECE_CHUNKS`] chunks (16
 //! chunk groups of 64 KiB), each bao-encoded on its own from the stored outboard and the file,
 //! validated while encoding, and ends with [`Message::BlocksEnd`] or
 //! [`Message::BlocksRefused`]. A peer has at most `MAX_BLOCK_STREAMS` streams served at once.
@@ -33,6 +33,7 @@ mod crew;
 mod delta;
 mod pieces;
 mod progress;
+mod read_rule;
 mod serve;
 
 use std::io;
@@ -58,6 +59,7 @@ use pieces::{Job, PartFile, peers_for};
 pub use pieces::{MAX_COPIES, MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
 pub(crate) use progress::{Transfers, discard_part_file};
+pub(crate) use read_rule::Readers;
 pub(crate) use serve::{OutboardCache, serve};
 
 /// BLAKE3 chunks (1 KiB) per [`Message::Blocks`] frame: 1 MiB, 16 chunk groups.

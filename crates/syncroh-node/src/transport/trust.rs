@@ -9,11 +9,14 @@ use std::sync::Arc;
 
 use iroh::EndpointId;
 use syncroh_core::crypto::Fingerprint;
+use syncroh_core::index::DeviceShort;
 use syncroh_core::log::LogHash;
+use syncroh_core::paths::NfcPath;
 use syncroh_core::policy::{Action, Authorizer, Decision, PolicyError, Principal, Resource};
 use syncroh_core::spec::EffectiveSpec;
 
 use super::SessionError;
+use crate::transfer::Readers;
 
 /// What the log grants now; replaced whole after every log change.
 pub(crate) struct Trust {
@@ -44,13 +47,35 @@ impl Trust {
             == Decision::Allow
     }
 
-    /// Whether every device that may read `folder` may also read `other`, so content from
-    /// `other` put into `folder` reaches nobody who could not read it already.
-    pub(crate) fn readers_may_read(&self, folder: &str, other: &str) -> bool {
+    pub(crate) fn may_read_path(&self, device: &Fingerprint, folder: &str, path: &NfcPath) -> bool {
+        let resource = Resource::Path {
+            folder: folder.to_owned(),
+            path: path.as_str().to_owned(),
+        };
+        self.authorizer
+            .check(&Principal(*device), Action::Read, &resource)
+            == Decision::Allow
+    }
+
+    /// The listed device whose fingerprint starts with `short`, as records name their author.
+    pub(crate) fn device_for_short(&self, short: DeviceShort) -> Option<Fingerprint> {
         self.spec
             .devices
             .keys()
-            .all(|device| !self.may_read(device, folder) || self.may_read(device, other))
+            .find(|device| DeviceShort::of(device) == short)
+            .copied()
+    }
+
+    /// Whether the author of a record may read `path` in `folder`, so content from there may
+    /// be written at the record's path (plan M5 decision 7); false for an unlisted author.
+    pub(crate) fn author_may_read(
+        &self,
+        author: DeviceShort,
+        folder: &str,
+        path: &NfcPath,
+    ) -> bool {
+        self.device_for_short(author)
+            .is_some_and(|device| self.may_read_path(&device, folder, path))
     }
 
     /// Whether `author` may write or delete in `folder` as a whole; a batch from an author
@@ -62,6 +87,24 @@ impl Trust {
                 .check(&Principal(*author), action, &resource)
                 == Decision::Allow
         })
+    }
+}
+
+impl Readers for Trust {
+    fn may_read(&self, device: &Fingerprint, folder: &str) -> bool {
+        Trust::may_read(self, device, folder)
+    }
+
+    fn may_read_path(&self, device: &Fingerprint, folder: &str, path: &NfcPath) -> bool {
+        Trust::may_read_path(self, device, folder, path)
+    }
+
+    fn reads_depend_on_path(&self) -> bool {
+        self.authorizer.reads_depend_on_path()
+    }
+
+    fn device_for_short(&self, short: DeviceShort) -> Option<Fingerprint> {
+        Trust::device_for_short(self, short)
     }
 }
 

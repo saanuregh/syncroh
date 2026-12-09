@@ -324,6 +324,11 @@ impl FolderHandle {
         found.sort_by(|a, b| b.cmp(a));
         Ok(found)
     }
+
+    /// The path the trash entry `id` was moved from, finished or not.
+    pub(crate) fn trash_entry_path(&self, id: &TrashId) -> Result<NfcPath, StorageError> {
+        read_any(self, id).map(|(entry, _)| entry.path)
+    }
 }
 
 fn now_unix_ns() -> i64 {

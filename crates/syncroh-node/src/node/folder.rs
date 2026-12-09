@@ -137,6 +137,8 @@ pub(super) struct FolderRuntime {
     pub(super) trash_contents: Arc<Mutex<TrashContents>>,
     /// Replace steps in flight that copy each fetched content from `.syncroh/tmp`.
     pub(super) content_steps: BTreeMap<[u8; 32], usize>,
+    /// The path each fetched content in `.syncroh/tmp` was obtained for (`fetches.rs`).
+    pub(super) obtained: BTreeMap<[u8; 32], super::fetches::ObtainedFor>,
     pub(super) round: Option<PullRound>,
     pub(super) dirty: bool,
     pub(super) pause: Option<PauseReason>,
@@ -180,6 +182,7 @@ impl FolderRuntime {
             fetches: BTreeMap::new(),
             trash_contents: Arc::default(),
             content_steps: BTreeMap::new(),
+            obtained: BTreeMap::new(),
             round: None,
             dirty: false,
             pause: None,
@@ -392,7 +395,7 @@ impl Engine {
             }
         }
         if let Some(planner) = &runtime.planner {
-            self.locator.set(&id, planner);
+            self.locator.set(&id, planner, &planner.state().entries);
         }
         self.folders.insert(id.clone(), runtime);
         self.events.folder(&id);
@@ -517,7 +520,7 @@ impl Engine {
             return;
         };
         let state = planner.state();
-        self.locator.set(id, planner);
+        self.locator.set(id, planner, &state.entries);
         let (store, folder) = (self.store.clone(), id.to_owned());
         if let Err(error) = blocking(move || store.save_folder_state(&folder, &state)).await {
             warn!(folder = id, %error, "saving the folder state failed");

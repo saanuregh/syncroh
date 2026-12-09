@@ -225,10 +225,11 @@ impl Node {
         let ui = Arc::new(crate::ui::UiState::new(config.ui.clone()));
         let locator = locator::Locator::default();
         let (transport, events) = {
-            let (store, identity, content) = (store.clone(), keys.signing_key()?, locator.lookup());
+            let (store, identity, locators) =
+                (store.clone(), keys.signing_key()?, locator.lookups());
             let endpoint = endpoint.clone();
             blocking(move || {
-                Transport::awaiting_enrollment(endpoint, identity, cluster, store, content)
+                Transport::awaiting_enrollment(endpoint, identity, cluster, store, locators)
             })
             .await?
         };

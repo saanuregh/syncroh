@@ -2,42 +2,54 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What the transport's [`ContentLocator`] answers from: per folder, where each content hash
-//! is, rebuilt from the planner whenever a folder's state is saved and added to as replace
-//! steps complete, and which contents the folder is fetching itself, so a peer asking for one
-//! hears that it is on its way rather than that this device does not hold it. Content stays
-//! marked from the fetch until a step puts it in place, which covers the time between the
-//! transfer finishing and the replace step completing, or until the fetch is cancelled.
+//! What the transport's [`ContentLocator`] and [`RecordLocator`] answer from: per folder,
+//! every path holding each content hash and the record at every path, rebuilt from the planner
+//! whenever a folder's state is saved and added to as replace steps complete; and which
+//! contents the folder is fetching itself, so a peer asking for one hears that it is on its way
+//! rather than that this device does not hold it. Content stays marked from the fetch until a
+//! step puts it in place, which covers the time between the transfer finishing and the replace
+//! step completing, or until the fetch is cancelled.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use syncroh_core::index::FileRecord;
+use syncroh_core::index::{FileRecord, IndexEntry};
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::Planner;
 
-use crate::transport::{ContentLocator, ContentPlace, Located};
+use crate::transport::{
+    ContentLocator, ContentPlace, Located, Locators, PathRecord, RecordLocator,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct Locator(Arc<RwLock<Folders>>);
 
 #[derive(Default)]
 struct Folders {
-    places: HashMap<String, HashMap<[u8; 32], ContentPlace>>,
+    places: HashMap<String, HashMap<[u8; 32], Vec<ContentPlace>>>,
+    records: HashMap<String, HashMap<NfcPath, PathRecord>>,
     fetching: HashMap<String, HashSet<[u8; 32]>>,
 }
 
 impl Locator {
-    pub(super) fn lookup(&self) -> ContentLocator {
+    pub(super) fn lookups(&self) -> Locators {
+        Locators {
+            content: self.content_lookup(),
+            records: self.record_lookup(),
+        }
+    }
+
+    fn content_lookup(&self) -> ContentLocator {
         let map = self.0.clone();
         Arc::new(move |folder, content| {
             let folders = map.read().ok()?;
-            if let Some(place) = folders
+            if let Some(places) = folders
                 .places
                 .get(folder)
                 .and_then(|paths| paths.get(content))
+                .filter(|places| !places.is_empty())
             {
-                return Some(Located::At(place.clone()));
+                return Some(Located::At(places.clone()));
             }
             folders
                 .fetching
@@ -47,7 +59,15 @@ impl Locator {
         })
     }
 
-    /// Every folder's path holding `content` (whole-file reuse, M4 decision 3).
+    fn record_lookup(&self) -> RecordLocator {
+        let map = self.0.clone();
+        Arc::new(move |folder, path| {
+            let folders = map.read().ok()?;
+            folders.records.get(folder)?.get(path).copied()
+        })
+    }
+
+    /// Every folder's paths holding `content` (whole-file reuse, M4 decision 3).
     pub(super) fn places_of(&self, content: &[u8; 32]) -> Vec<(String, ContentPlace)> {
         let Ok(folders) = self.0.read() else {
             return Vec::new();
@@ -55,37 +75,56 @@ impl Locator {
         folders
             .places
             .iter()
-            .filter_map(|(folder, paths)| Some((folder.clone(), paths.get(content)?.clone())))
+            .flat_map(|(folder, paths)| {
+                let places = paths.get(content).into_iter().flatten();
+                places.map(|place| (folder.clone(), place.clone()))
+            })
             .collect()
     }
 
     /// Replaces the folder's paths with `Planner::content_paths`, with each record's size and
-    /// mtime.
-    pub(super) fn set(&self, folder: &str, planner: &Planner) {
-        let paths: HashMap<[u8; 32], ContentPlace> = planner
-            .content_paths()
-            .filter_map(|(content, path)| {
-                let record = &planner.entry(path)?.record;
-                Some((content, content_place(path, record)))
-            })
+    /// mtime, and its records with those of `entries`, every entry of the planner's index.
+    pub(super) fn set(&self, folder: &str, planner: &Planner, entries: &[IndexEntry]) {
+        let mut paths: HashMap<[u8; 32], Vec<ContentPlace>> = HashMap::new();
+        for (content, path) in planner.content_paths() {
+            if let Some(entry) = planner.entry(path) {
+                let place = content_place(path, &entry.record);
+                paths.entry(content).or_default().push(place);
+            }
+        }
+        let records: HashMap<NfcPath, PathRecord> = entries
+            .iter()
+            .map(|entry| (entry.record.path.clone(), path_record(&entry.record)))
             .collect();
         if let Ok(mut folders) = self.0.write() {
             if let Some(fetching) = folders.fetching.get_mut(folder) {
                 fetching.retain(|content| !paths.contains_key(content));
             }
             folders.places.insert(folder.to_owned(), paths);
+            folders.records.insert(folder.to_owned(), records);
         }
     }
 
-    /// Adds content a step just put in place, so it can be served before the next save
-    /// rebuilds the folder's paths.
-    pub(super) fn insert(&self, folder: &str, content: [u8; 32], place: ContentPlace) {
+    /// Adds content a step just put in place from `record`, so it can be served before the
+    /// next save rebuilds the folder's paths.
+    pub(super) fn insert(
+        &self,
+        folder: &str,
+        content: [u8; 32],
+        place: ContentPlace,
+        record: PathRecord,
+    ) {
         if let Ok(mut folders) = self.0.write() {
             if let Some(fetching) = folders.fetching.get_mut(folder) {
                 fetching.remove(&content);
             }
+            if let Some(records) = folders.records.get_mut(folder) {
+                records.insert(place.path.clone(), record);
+            }
             if let Some(paths) = folders.places.get_mut(folder) {
-                paths.insert(content, place);
+                let places = paths.entry(content).or_default();
+                places.retain(|held| held.path != place.path);
+                places.push(place);
             }
         }
     }
@@ -120,6 +159,7 @@ impl Locator {
     pub(super) fn remove(&self, folder: &str) {
         if let Ok(mut folders) = self.0.write() {
             folders.places.remove(folder);
+            folders.records.remove(folder);
             folders.fetching.remove(folder);
         }
     }
@@ -131,5 +171,13 @@ pub(super) fn content_place(path: &NfcPath, record: &FileRecord) -> ContentPlace
         path: path.clone(),
         size: record.size,
         mtime_ns: record.mtime_ns,
+    }
+}
+
+/// What the transport learns of `record` ([`PathRecord`]).
+pub(super) fn path_record(record: &FileRecord) -> PathRecord {
+    PathRecord {
+        content: record.content,
+        author: record.modified_by,
     }
 }

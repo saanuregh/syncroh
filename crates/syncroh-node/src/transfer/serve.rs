@@ -17,13 +17,14 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::paths::NfcPath;
 use tracing::debug;
 
+use super::read_rule::{Request, choose_from, may_serve};
 use super::{ContentKey, PIECE_CHUNKS, block_size, ranges_from_wire, ranges_to_wire};
 use crate::protocol::{
     BlocksRefusal, FrameError, MAX_OUTBOARD_FILE, Message, Version, read_frame, write_frame,
 };
 use crate::scan::{FileVersion, Rebuilt, load_or_rebuild_outboard};
 use crate::storage::{FolderHandle, StorageError};
-use crate::transport::{ContentPlace, Located, Shared, blocking};
+use crate::transport::{ContentPlace, Shared, blocking};
 
 type LoadedOutboards = HashMap<ContentKey, Weak<PostOrderMemOutboard>>;
 
@@ -113,25 +114,46 @@ pub(crate) async fn serve(
             folder,
             content,
             ranges,
-        })) => stream_blocks(&shared, peer, &folder, None, content, &ranges, &mut send).await,
+        })) => {
+            let request = Request {
+                folder: &folder,
+                path: None,
+                content,
+            };
+            stream_blocks(&shared, peer, request, &ranges, &mut send).await
+        }
         Ok(Some(Message::GetPathBlocks {
             folder,
             path,
             content,
             ranges,
         })) if version.names_paths() => {
-            let path = Some(&path);
-            stream_blocks(&shared, peer, &folder, path, content, &ranges, &mut send).await
+            let request = Request {
+                folder: &folder,
+                path: Some(&path),
+                content,
+            };
+            stream_blocks(&shared, peer, request, &ranges, &mut send).await
         }
         Ok(Some(Message::GetOutboard { folder, content })) if version.has_outboards() => {
-            return send_outboard(&shared, peer, &folder, None, content, send).await;
+            let request = Request {
+                folder: &folder,
+                path: None,
+                content,
+            };
+            return send_outboard(&shared, peer, request, send).await;
         }
         Ok(Some(Message::GetPathOutboard {
             folder,
             path,
             content,
         })) if version.names_paths() => {
-            return send_outboard(&shared, peer, &folder, Some(&path), content, send).await;
+            let request = Request {
+                folder: &folder,
+                path: Some(&path),
+                content,
+            };
+            return send_outboard(&shared, peer, request, send).await;
         }
         Ok(_) => Err(ServeError::Refuse(BlocksRefusal::BadRequest)),
         Err(error) => Err(ServeError::Stream(error)),
@@ -157,12 +179,10 @@ pub(crate) async fn serve(
 async fn send_outboard(
     shared: &Shared,
     peer: Fingerprint,
-    folder_id: &str,
-    path: Option<&NfcPath>,
-    content: [u8; 32],
+    request: Request<'_>,
     mut send: SendStream,
 ) {
-    let answer = match outboard_answer(shared, peer, folder_id, path, content).await {
+    let answer = match outboard_answer(shared, peer, request).await {
         Ok(answer) => answer,
         Err(reason) => {
             debug!(%peer, %reason, "refused an outboard request");
@@ -174,22 +194,20 @@ async fn send_outboard(
     }
 }
 
-/// Streams the blocks of `content`, which the request may name the path of (`syncroh/4`).
+/// Streams the blocks of the content `request` names.
 async fn stream_blocks(
     shared: &Shared,
     peer: Fingerprint,
-    folder_id: &str,
-    path: Option<&NfcPath>,
-    content: [u8; 32],
+    request: Request<'_>,
     ranges: &[(u64, u64)],
     send: &mut SendStream,
 ) -> Result<(), ServeError> {
     use ServeError::Refuse;
-    if !shared.may_read(&peer, folder_id) {
+    if !may_serve(&*shared.trust(), &peer, request) {
         return Err(Refuse(BlocksRefusal::Denied));
     }
     let requested = ranges_from_wire(ranges).ok_or(Refuse(BlocksRefusal::BadRequest))?;
-    let (folder, place, outboard) = served_outboard(shared, folder_id, path, content)
+    let (folder, place, outboard) = served_outboard(shared, peer, request)
         .await
         .map_err(Refuse)?;
     let chunks = outboard.tree.chunks();
@@ -207,7 +225,7 @@ async fn stream_blocks(
         if part.is_empty() {
             continue;
         }
-        if !shared.may_read(&peer, folder_id) {
+        if !may_serve(&*shared.trust(), &peer, request) {
             return Err(Refuse(BlocksRefusal::Denied));
         }
         let encoded = encode_piece(file.clone(), outboard.clone(), part.clone()).await?;
@@ -222,47 +240,58 @@ async fn stream_blocks(
     Ok(())
 }
 
-/// Where the folder holds `content`, and its outboard. A device fetching the content itself
-/// answers [`BlocksRefusal::Fetching`]. `path` is the one the request named, if any.
+/// Where the folder holds the content `request` names for `peer` under the serving rule
+/// ([`choose_from`]). A device fetching the content itself answers
+/// [`BlocksRefusal::Fetching`].
+fn choose_place(
+    shared: &Shared,
+    peer: Fingerprint,
+    request: Request,
+) -> Result<(FolderHandle, ContentPlace), BlocksRefusal> {
+    let record = request
+        .path
+        .and_then(|path| shared.record_at(request.folder, path));
+    let (folder, located) = match shared.locate(request.folder, &request.content) {
+        Some((folder, located)) => (Some(folder), Some(located)),
+        None => (None, None),
+    };
+    let place = choose_from(&*shared.trust(), &peer, request, record, located)?;
+    Ok((folder.ok_or(BlocksRefusal::NotFound)?, place))
+}
+
+/// The place [`choose_place`] picks for the request, and the content's outboard.
 async fn served_outboard(
     shared: &Shared,
-    folder_id: &str,
-    path: Option<&NfcPath>,
-    content: [u8; 32],
+    peer: Fingerprint,
+    request: Request<'_>,
 ) -> Result<(FolderHandle, ContentPlace, Arc<PostOrderMemOutboard>), BlocksRefusal> {
-    let (folder, place) = match shared.locate(folder_id, &content) {
-        Some((folder, Located::At(place))) => (folder, place),
-        Some((_, Located::Fetching)) => return Err(BlocksRefusal::Fetching),
-        None => return Err(BlocksRefusal::NotFound),
-    };
+    let (folder, place) = choose_place(shared, peer, request)?;
     let outboard = shared
         .outboards
-        .get(folder_id, &folder, &place, content)
+        .get(request.folder, &folder, &place, request.content)
         .await
         .map_err(|error| {
-            debug!(%error, ?path, "loading an outboard to serve");
+            debug!(%error, path = ?request.path, "loading an outboard to serve");
             BlocksRefusal::Unavailable
         })?
         .ok_or(BlocksRefusal::NotFound)?;
     Ok((folder, place, outboard))
 }
 
-/// The [`Message::Outboard`] for `content`, checked as a block request is. A file too large
+/// The [`Message::Outboard`] for the content, checked as a block request is. A file too large
 /// for one frame ([`MAX_OUTBOARD_FILE`]) is refused as a bad request: the requester should
 /// not have asked.
 async fn outboard_answer(
     shared: &Shared,
     peer: Fingerprint,
-    folder_id: &str,
-    path: Option<&NfcPath>,
-    content: [u8; 32],
+    request: Request<'_>,
 ) -> Result<Message, BlocksRefusal> {
-    if !shared.may_read(&peer, folder_id) {
+    if !may_serve(&*shared.trust(), &peer, request) {
         return Err(BlocksRefusal::Denied);
     }
-    let (_, _, outboard) = served_outboard(shared, folder_id, path, content).await?;
+    let (_, _, outboard) = served_outboard(shared, peer, request).await?;
     // Building a missing outboard can take long enough for access to be revoked meanwhile.
-    if !shared.may_read(&peer, folder_id) {
+    if !may_serve(&*shared.trust(), &peer, request) {
         return Err(BlocksRefusal::Denied);
     }
     let size = outboard.tree.size();
