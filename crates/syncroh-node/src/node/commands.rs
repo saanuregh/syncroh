@@ -338,12 +338,12 @@ impl Engine {
         };
         match outcome {
             Ok(outcome) => {
-                if let Some(placed) = content {
-                    let Placed {
-                        content,
-                        place,
-                        record,
-                    } = placed;
+                if let Some(Placed {
+                    content,
+                    place,
+                    record,
+                }) = content
+                {
                     self.locator.insert(folder, content, place, record);
                 }
                 if let Some(copy) = outcome.conflict_copy {
