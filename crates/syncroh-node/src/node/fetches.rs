@@ -11,7 +11,8 @@
 //! [`MAX_PEERS_PER_FETCH`](crate::transfer::MAX_PEERS_PER_FETCH) (`transfer/pieces.rs`), among
 //! those that have not answered that they do not hold the content: members never asked first,
 //! then those asked longest ago, taking turns among equals so that new fetches spread across
-//! the members. A member that connects while an attempt runs joins it, up to the same limit.
+//! the members. Every candidate is handed to the attempt; those past the limit wait there and
+//! take the place of a member that leaves, as does a member that connects while it runs.
 //! An attempt fails once every member in it left; one that answered "not found" stays out of
 //! later attempts. A failed fetch is retried after a pause that doubles from [`FETCH_RETRY`]
 //! up to [`MAX_FETCH_RETRY`]. Once every connected
@@ -37,7 +38,6 @@ use tracing::{debug, warn};
 
 use super::folder::{Fetch, MAX_FETCH_ATTEMPTS};
 use super::run::{Engine, Internal};
-use crate::transfer::peers_for;
 use crate::transport::{Session, blocking};
 
 const FETCH_RETRY: Duration = Duration::from_secs(2);
@@ -215,7 +215,7 @@ impl Engine {
             fetch.attempts += 1;
             fetch.joining = Some(joining);
             fetch.working.clear();
-            for (peer, session) in chosen.iter().take(peers_for(fetch.request.size)) {
+            for (peer, session) in &chosen {
                 fetch.hand(*peer, session);
             }
             let (request, internal, folder, content, id) = (
@@ -446,20 +446,14 @@ impl Fetch {
     }
 
     /// Hands the running attempt the sessions it was not given yet, of members it may still
-    /// ask, while it has fewer than its file is worth; a member's new session replaces one it
-    /// was given before.
+    /// ask; a member's new session replaces one it was given before.
     fn add_peers(&mut self, sessions: &[(Fingerprint, Arc<Session>)], turn: usize) {
         if self.joining.is_none() {
             return;
         }
-        let limit = peers_for(self.request.size);
         for (peer, session) in self.candidates(sessions, turn) {
-            let link = session.piece_source().link;
-            match self.working.get(&peer) {
-                Some(given) if *given == link => continue,
-                Some(_) => {}
-                None if self.working.len() >= limit => continue,
-                None => {}
+            if self.working.get(&peer) == Some(&session.piece_source().link) {
+                continue;
             }
             if !self.hand(peer, &session) {
                 return;

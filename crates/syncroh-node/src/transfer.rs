@@ -53,8 +53,8 @@ use crate::storage::{FolderHandle, StorageError, TempFile};
 use crate::transport::{Shared, blocking};
 use crew::Crew;
 pub(crate) use crew::{FetchFailed, Source};
-pub(crate) use pieces::peers_for;
-use pieces::{Job, PartFile};
+
+use pieces::{Job, PartFile, peers_for};
 pub use pieces::{MAX_COPIES, MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
 pub(crate) use progress::{Transfers, discard_part_file};
@@ -137,7 +137,7 @@ pub(crate) async fn fetch_from(
     request: &BlockRequest,
     joining: mpsc::UnboundedReceiver<Source>,
 ) -> Result<Fetched, Box<FetchFailed>> {
-    let mut crew = Crew::new(joining);
+    let mut crew = Crew::new(joining, peers_for(request.size));
     crew.wait_for_one().await;
     let result = fetch_with(shared, folder_id, request, &mut crew).await;
     result.map_err(|error| {

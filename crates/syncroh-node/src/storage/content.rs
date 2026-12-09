@@ -116,27 +116,39 @@ impl FolderHandle {
     }
 
     /// Checks that the temp file holds `content`, syncs it and keeps it as the prepared
-    /// content a replace of a file with that hash takes. A mismatching file is removed.
+    /// content a replace of a file with that hash takes. A file that mismatches, or that could
+    /// not be synced, read or renamed, is removed.
     pub fn finish_temp(&self, mut temp: TempFile, content: &[u8; 32]) -> Result<(), StorageError> {
-        temp.file
-            .sync()
-            .map_err(|source| io_error("sync temp file", &temp.name, source))?;
         let raw = join(TMP_DIR, temp.name.as_bytes());
+        let synced = temp
+            .file
+            .sync()
+            .map_err(|source| io_error("sync temp file", &temp.name, source));
         drop(temp.file);
-        let actual = steps::hash_file(self, &raw)?;
-        if actual != *content {
-            self.backend
-                .remove(&raw)
-                .map_err(|error| error.into_storage("remove temp file", &temp.name))?;
-            return Err(StorageError::ContentMismatch {
-                expected: *content,
-                actual,
+        let kept = synced
+            .and_then(|()| steps::hash_file(self, &raw))
+            .and_then(|actual| {
+                if actual == *content {
+                    Ok(())
+                } else {
+                    Err(StorageError::ContentMismatch {
+                        expected: *content,
+                        actual,
+                    })
+                }
+            })
+            .and_then(|()| {
+                self.backend
+                    .rename(&raw, &content_name(content), Rename::Replace)
+                    .map_err(|error| error.into_storage("rename temp file", &temp.name))
             });
+        if let Err(error) = kept {
+            match self.backend.remove(&raw) {
+                Ok(()) | Err(FsError::NotFound) => {}
+                Err(remove) => tracing::debug!(?remove, "removing a temp file that was not kept"),
+            }
+            return Err(error);
         }
-        let ready = content_name(content);
-        self.backend
-            .rename(&raw, &ready, Rename::Replace)
-            .map_err(|error| error.into_storage("rename temp file", &temp.name))?;
         self.sync_dir(TMP_DIR)
     }
 

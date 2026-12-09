@@ -5,7 +5,7 @@
 //! The peers one fetch attempt takes pieces from (`pieces.rs`), and what became of those that
 //! left it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use iroh::endpoint::Connection;
@@ -47,6 +47,11 @@ pub(super) struct Crew {
     /// Left when this session failed; a later session with the peer may join.
     lost: BTreeMap<Fingerprint, u64>,
     pub(super) not_found: Vec<Fingerprint>,
+    /// Sessions handed over while `active` was full, in the order they came; one takes the
+    /// place of each peer that leaves.
+    waiting: VecDeque<Source>,
+    /// How many peers take pieces at once.
+    limit: usize,
     /// The peer that left last, and its error until [`Crew::last_error`] takes it.
     pub(super) last_peer: Option<Fingerprint>,
     last_error: Option<TransferError>,
@@ -56,12 +61,14 @@ pub(super) struct Crew {
 }
 
 impl Crew {
-    pub(super) fn new(joining: mpsc::UnboundedReceiver<Source>) -> Crew {
+    pub(super) fn new(joining: mpsc::UnboundedReceiver<Source>, limit: usize) -> Crew {
         let mut crew = Crew {
             active: BTreeMap::new(),
             refused: BTreeSet::new(),
             lost: BTreeMap::new(),
             not_found: Vec::new(),
+            waiting: VecDeque::new(),
+            limit: limit.clamp(1, MAX_PEERS_PER_FETCH),
             last_peer: None,
             last_error: None,
             joining,
@@ -88,11 +95,23 @@ impl Crew {
         if self.refused.contains(&peer) || self.lost.get(&peer) == Some(&source.link) {
             return;
         }
-        if !self.active.contains_key(&peer) && self.active.len() >= MAX_PEERS_PER_FETCH {
+        if !self.active.contains_key(&peer) && self.active.len() >= self.limit {
+            self.waiting.retain(|waiting| waiting.peer != peer);
+            self.waiting.push_back(source);
             return;
         }
         self.lost.remove(&peer);
         self.active.insert(peer, source);
+    }
+
+    /// Lets the first waiting session that may still join take a free place.
+    fn take_waiting(&mut self) {
+        while self.active.len() < self.limit {
+            let Some(source) = self.waiting.pop_front() else {
+                return;
+            };
+            self.join(source);
+        }
     }
 
     /// A `syncroh/3` peer, to ask for the content's outboard.
@@ -125,6 +144,7 @@ impl Crew {
         }
         self.last_peer = Some(peer);
         self.last_error = Some(error);
+        self.take_waiting();
     }
 
     /// The error that ended the attempt once every peer left.
