@@ -45,7 +45,7 @@ impl Planner {
     fn ignored_at(&self, path: &NfcPath, records: &[FileRecord]) -> bool {
         records
             .first()
-            .is_some_and(|record| self.config.is_ignored.matches(path, record.kind))
+            .is_some_and(|record| self.skips(path, record.kind))
     }
 
     /// Leaving send-only hands the held records back to merge as waiting ones. A file never

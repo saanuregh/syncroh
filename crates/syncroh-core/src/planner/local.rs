@@ -72,7 +72,7 @@ impl Planner {
             }
             if unhashed
                 || parked.contains(&file.path)
-                || self.config.is_ignored.matches(&file.path, file.kind)
+                || self.skips(&file.path, file.kind)
                 || self.ops.contains_key(&file.path)
             {
                 continue;

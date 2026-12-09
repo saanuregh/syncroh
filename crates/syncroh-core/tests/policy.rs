@@ -240,7 +240,7 @@ fn invalid_user_policy_reported_by_validate() {
     // The second letter is CYRILLIC SMALL LETTER A, so the rule never matches `nas`.
     let confusable =
         "forbid (principal, action, resource) when { principal.name == \"n\u{430}s\" };";
-    // Reads are decided per folder, so this cannot hide `private`.
+    // A Read rule on paths is accepted without a warning.
     let path_read = "// Keeps private paths from family.\nforbid (principal, action, resource)\n  \
                      when { context.path like \"private/*\" };";
     let files = [
@@ -262,7 +262,6 @@ fn invalid_user_policy_reported_by_validate() {
         summary,
         [
             ("confusable.cedar", Severity::Warning, Some(1)),
-            ("path_read.cedar", Severity::Warning, Some(2)),
             ("permit.cedar", Severity::Warning, Some(2)),
             ("schema.cedar", Severity::Error, Some(2)),
             ("syntax.cedar", Severity::Error, Some(1)),
@@ -270,15 +269,11 @@ fn invalid_user_policy_reported_by_validate() {
         "{diagnostics:#?}"
     );
     assert!(
-        diagnostics[1].message.contains("whole folder"),
+        diagnostics[1].message.contains("no effect"),
         "{diagnostics:#?}"
     );
     assert!(
-        diagnostics[2].message.contains("no effect"),
-        "{diagnostics:#?}"
-    );
-    assert!(
-        diagnostics[3].message.contains("colour"),
+        diagnostics[2].message.contains("colour"),
         "{diagnostics:#?}"
     );
 
@@ -291,7 +286,7 @@ fn invalid_user_policy_reported_by_validate() {
     assert!(std::error::Error::source(&error).is_some());
 
     // Warnings alone do not stop the authorizer.
-    let warned = s.spec(true, &files[..3]);
+    let warned = s.spec(true, &files[..4]);
     let diagnostics = validate_policies(&warned);
     assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
     assert!(diagnostics.iter().all(|d| d.severity == Severity::Warning));
@@ -304,6 +299,26 @@ fn invalid_user_policy_reported_by_validate() {
 
     let fixed = s.spec(true, &[("good.cedar", good)]);
     assert!(validate_policies(&fixed).is_empty());
+}
+
+#[test]
+fn reads_depend_on_path_only_for_path_read_forbids() {
+    let mut s = setup();
+    let depends = |s: &mut Setup, source: &str| {
+        let spec = s.spec(true, &[("rule.cedar", source)]);
+        s.log.apply(spec, &s.root).unwrap();
+        s.authorizer().reads_depend_on_path()
+    };
+    assert!(!s.authorizer().reads_depend_on_path());
+    let path_read =
+        r#"forbid (principal, action, resource) when { context.path like "private/*" };"#;
+    assert!(depends(&mut s, path_read));
+    let path_write = r#"forbid (principal, action == Action::"Write", resource)
+        when { context.path like "private/*" };"#;
+    assert!(!depends(&mut s, path_write));
+    let folder_read = r#"forbid (principal, action == Action::"Read", resource in Folder::"photos")
+        when { principal.name == "nas" };"#;
+    assert!(!depends(&mut s, folder_read));
 }
 
 #[test]
