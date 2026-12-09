@@ -430,7 +430,9 @@ impl Backend for LocalBackend {
         });
         drop(target);
         copied.map_err(|error| {
-            let _ = self.remove(to);
+            if let Err(remove) = self.remove(to) {
+                tracing::debug!(?remove, "removing a failed copy's target");
+            }
             CopyError::Copy(error)
         })
     }

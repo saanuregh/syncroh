@@ -230,6 +230,10 @@ async fn outboard_answer(
         return Err(BlocksRefusal::Denied);
     }
     let (_, _, outboard) = served_outboard(shared, folder_id, content).await?;
+    // Building a missing outboard can take long enough for access to be revoked meanwhile.
+    if !shared.may_read(&peer, folder_id) {
+        return Err(BlocksRefusal::Denied);
+    }
     let size = outboard.tree.size();
     if size > MAX_OUTBOARD_FILE {
         return Err(BlocksRefusal::BadRequest);

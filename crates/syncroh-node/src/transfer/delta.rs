@@ -21,24 +21,26 @@ use std::io;
 use bao_tree::io::outboard::PostOrderMemOutboard;
 use bao_tree::io::sync::{ReadAt, valid_outboard_ranges, valid_ranges};
 use bao_tree::{BaoTree, ChunkNum, ChunkRanges, blake3};
-use iroh::endpoint::Connection;
 use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::BlockRequest;
 use tracing::debug;
 
+use super::crew::Source;
 use super::{TransferError, open_request, read_answer};
 use crate::protocol::{MAX_OUTBOARD_FILE, Message};
 use crate::storage::{FolderHandle, TempFile};
+use crate::text::error_chain;
 use crate::transport::blocking;
 
 /// How much of the old file is read at a time.
 const READ_WINDOW: u64 = 1 << 20;
 
 /// Writes into `temp` the groups of `missing` that the file at `request.path` holds, and
-/// returns them; `None` when no outboard verified, so a later attempt may try again. The temp
-/// file moves through blocking work and comes back either way.
+/// returns them; `None` when the peer refused or the request failed on the way, so a later
+/// attempt may try again. A peer that answers with a wrong or unverifiable outboard settles
+/// the delta as empty. The temp file moves through blocking work and comes back either way.
 pub(super) async fn reuse_previous(
-    conn: &Connection,
+    source: &Source,
     folder_id: &str,
     folder: &FolderHandle,
     request: &BlockRequest,
@@ -56,16 +58,17 @@ pub(super) async fn reuse_previous(
         Ok(Some((_, meta))) if meta.size > 0 => {}
         Ok(_) => return (temp, None),
         Err(error) => {
-            debug!(%error, "looking for the previous version failed");
+            debug!(error = %error_chain(&error), "looking for the previous version failed");
             return (temp, None);
         }
     }
-    let bytes = match request_outboard(conn, folder_id, request, tree).await {
+    let bytes = match request_outboard(source, folder_id, request, tree).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return (temp, None),
         Err(error) => {
-            debug!(%error, "asking for an outboard failed");
-            return (temp, None);
+            debug!(error = %error_chain(&error), "asking for an outboard failed");
+            let wrong_answer = matches!(error, TransferError::Unexpected(_));
+            return (temp, wrong_answer.then(ChunkRanges::empty));
         }
     };
     let (folder, path, content) = (folder.clone(), request.path.clone(), request.content);
@@ -78,7 +81,7 @@ pub(super) async fn reuse_previous(
         };
         if !outboard_verifies(&outboard) {
             debug!(%path, "the peer's outboard does not verify against the content's root");
-            return (temp, None);
+            return (temp, Some(ChunkRanges::empty()));
         }
         let reused = copy_matching(&folder, &path, &outboard, &missing, &mut temp);
         (temp, Some(reused))
@@ -86,10 +89,10 @@ pub(super) async fn reuse_previous(
     .await
 }
 
-/// The outboard the peer sends for the request, when it holds one for a file of the request's
-/// size; `None` when it refuses or sends one of another size.
+/// The outboard the peer sends for the request; `None` when it refuses. The request takes one
+/// of the connection's block stream permits, as a piece request does.
 async fn request_outboard(
-    conn: &Connection,
+    source: &Source,
     folder_id: &str,
     request: &BlockRequest,
     tree: BaoTree,
@@ -98,7 +101,10 @@ async fn request_outboard(
         folder: folder_id.to_owned(),
         content: request.content,
     };
-    let (_send, mut recv) = open_request(conn, &get).await?;
+    let Ok(_permit) = source.streams.acquire().await else {
+        return Err(TransferError::Unexpected("block stream permits closed"));
+    };
+    let (_send, mut recv) = open_request(&source.conn, &get).await?;
     match read_answer(&mut recv).await? {
         Some(Message::Outboard { size, bytes })
             if size == request.size && bytes.len() as u64 == tree.outboard_size() =>
@@ -106,8 +112,7 @@ async fn request_outboard(
             Ok(Some(bytes))
         }
         Some(Message::Outboard { .. }) => {
-            debug!("the peer sent an outboard for another size");
-            Ok(None)
+            Err(TransferError::Unexpected("an outboard for another size"))
         }
         Some(Message::OutboardRefused { reason }) => {
             debug!(%reason, "the peer refused an outboard");
@@ -145,14 +150,14 @@ fn copy_matching(
     let previous = PreviousFile {
         folder,
         path,
-        window: RefCell::new((0, Vec::new())),
+        window: RefCell::new(None),
     };
     let mut reused = ChunkRanges::empty();
     for range in valid_ranges(outboard, &previous, missing) {
         let range = match range {
             Ok(range) => range,
             Err(error) => {
-                debug!(%path, %error, "reading the previous version failed");
+                debug!(%path, error = %error_chain(&error), "reading the previous version failed");
                 break;
             }
         };
@@ -162,7 +167,7 @@ fn copy_matching(
             continue;
         };
         if let Err(error) = temp.write_at(start, &group) {
-            debug!(%error, "writing a group of the previous version failed");
+            debug!(error = %error_chain(&error), "writing a group of the previous version failed");
             break;
         }
         reused |= ChunkRanges::from(range);
@@ -175,15 +180,15 @@ fn copy_matching(
 struct PreviousFile<'a> {
     folder: &'a FolderHandle,
     path: &'a NfcPath,
-    /// The window's start offset and bytes.
-    window: RefCell<(u64, Vec<u8>)>,
+    /// The window's start offset and bytes, once one was read.
+    window: RefCell<Option<(u64, Vec<u8>)>>,
 }
 
 impl PreviousFile<'_> {
     /// Bytes `start..end`, when the current window holds all of them.
     fn held(&self, start: u64, end: u64) -> Option<Vec<u8>> {
         let window = self.window.borrow();
-        let (offset, data) = &*window;
+        let (offset, data) = window.as_ref()?;
         let from = usize::try_from(start.checked_sub(*offset)?).ok()?;
         let to = usize::try_from(end.checked_sub(*offset)?).ok()?;
         data.get(from..to).map(<[u8]>::to_vec)
@@ -193,15 +198,19 @@ impl PreviousFile<'_> {
 impl ReadAt for PreviousFile<'_> {
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut window = self.window.borrow_mut();
-        let (offset, data) = &mut *window;
-        if pos < *offset || pos >= *offset + data.len() as u64 {
-            let start = pos - pos % READ_WINDOW;
-            *data = self
+        // A position inside the loaded window's span but past its bytes reads as the end of
+        // the file: reading again could join bytes of two versions into one hashed group.
+        let start = pos - pos % READ_WINDOW;
+        if window.as_ref().is_none_or(|(offset, _)| *offset != start) {
+            let data = self
                 .folder
                 .read_range(self.path, start, READ_WINDOW)
                 .map_err(io::Error::other)?;
-            *offset = start;
+            *window = Some((start, data));
         }
+        let Some((offset, data)) = window.as_ref() else {
+            return Ok(0);
+        };
         let from = usize::try_from(pos - *offset).unwrap_or(usize::MAX);
         let available = data.get(from..).unwrap_or_default();
         let len = buf.len().min(available.len());

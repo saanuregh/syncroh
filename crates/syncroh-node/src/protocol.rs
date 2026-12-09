@@ -22,6 +22,8 @@
 
 mod hello;
 
+use std::time::Duration;
+
 use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream, WriteError};
 use serde::{Deserialize, Serialize};
 use syncroh_core::ack::SignedAck;
@@ -258,6 +260,8 @@ pub enum FrameError {
     Truncated,
     #[error("reading a frame")]
     Read(#[source] ReadError),
+    #[error("the peer sent nothing for {0:?}")]
+    Idle(Duration),
     #[error("writing a frame")]
     Write(#[source] WriteError),
     #[error("encoding a message")]
@@ -300,7 +304,16 @@ pub async fn write_frame(send: &mut SendStream, message: &Message) -> Result<(),
 /// checked against [`MAX_FRAME`], then against the message's own limit after its first byte,
 /// before the rest of the body is read.
 pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Message>, FrameError> {
-    read_frame_with(recv, frame_limit).await
+    read_frame_within(recv, frame_limit, None).await
+}
+
+/// [`read_frame`], failing once the peer sends nothing for `idle`: a slow stream may take
+/// longer than `idle` for the whole frame as long as bytes keep arriving.
+pub(crate) async fn read_frame_idle(
+    recv: &mut RecvStream,
+    idle: Duration,
+) -> Result<Option<Message>, FrameError> {
+    read_frame_within(recv, frame_limit, Some(idle)).await
 }
 
 /// [`read_frame`] for any postcard value, with `limit` giving the size limit for a body's
@@ -309,8 +322,16 @@ pub(crate) async fn read_frame_with<T: for<'de> Deserialize<'de>>(
     recv: &mut RecvStream,
     limit: impl Fn(u8) -> usize,
 ) -> Result<Option<T>, FrameError> {
+    read_frame_within(recv, limit, None).await
+}
+
+async fn read_frame_within<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    limit: impl Fn(u8) -> usize,
+    idle: Option<Duration>,
+) -> Result<Option<T>, FrameError> {
     let mut header = [0u8; 4];
-    match recv.read_exact(&mut header).await {
+    match read_step(recv, &mut header, idle).await? {
         Ok(()) => {}
         Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(error) => return Err(read_error(error)),
@@ -326,7 +347,7 @@ pub(crate) async fn read_frame_with<T: for<'de> Deserialize<'de>>(
         return Err(FrameError::Empty);
     }
     let mut tag = [0u8; 1];
-    recv.read_exact(&mut tag).await.map_err(read_error)?;
+    read_step(recv, &mut tag, idle).await?.map_err(read_error)?;
     let limit = limit(tag[0]);
     if len > limit {
         return Err(FrameError::TooLarge { len, limit });
@@ -338,8 +359,8 @@ pub(crate) async fn read_frame_with<T: for<'de> Deserialize<'de>>(
     while body.len() < len {
         let start = body.len();
         body.resize(start + (len - start).min(READ_STEP), 0);
-        recv.read_exact(&mut body[start..])
-            .await
+        read_step(recv, &mut body[start..], idle)
+            .await?
             .map_err(read_error)?;
     }
     postcard::from_bytes(&body)
@@ -349,6 +370,21 @@ pub(crate) async fn read_frame_with<T: for<'de> Deserialize<'de>>(
 
 /// How much more of a frame body is allocated at a time.
 const READ_STEP: usize = 64 * 1024;
+
+/// Fills `buf`, within `idle` when given.
+async fn read_step(
+    recv: &mut RecvStream,
+    buf: &mut [u8],
+    idle: Option<Duration>,
+) -> Result<Result<(), ReadExactError>, FrameError> {
+    let read = recv.read_exact(buf);
+    match idle {
+        None => Ok(read.await),
+        Some(idle) => tokio::time::timeout(idle, read)
+            .await
+            .map_err(|_| FrameError::Idle(idle)),
+    }
+}
 
 fn read_error(error: ReadExactError) -> FrameError {
     match error {

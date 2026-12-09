@@ -258,7 +258,7 @@ pub(crate) fn list(folder: &FolderHandle) -> Result<Vec<TrashEntry>, StorageErro
 /// ([`FolderHandle::trash_holding`]) so that one in an unchanged trash reads only the trash
 /// directory's metadata, and one after a change reads only the new entries.
 #[derive(Default)]
-pub struct TrashContents {
+pub(crate) struct TrashContents {
     /// The trash directory's inode and ctime when the entries below were listed, kept only
     /// when the listing saw no unfinished entry and came more than [`SETTLED_NS`] after the
     /// directory's last change, so a later change cannot share its timestamp.

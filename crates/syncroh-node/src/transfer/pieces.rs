@@ -185,7 +185,7 @@ impl PartFile {
 
     /// Writes the verified `data` at `offset`, which covers `range`, except what is verified
     /// there already, and records it. Returns whether `range` is verified in the file now;
-    /// false once the file was taken.
+    /// once the file was taken, writes nothing and returns whether it was verified before.
     fn write_verified(
         &self,
         offset: u64,
@@ -204,13 +204,15 @@ impl PartFile {
             let slice = usize::try_from(from - offset)
                 .ok()
                 .zip(usize::try_from(to - offset).ok());
+            // `data` covers `range`, so this only skips if that ever stops holding; the part
+            // skipped then stays unverified and is asked for again.
             let Some(bytes) = slice.and_then(|(from, to)| data.get(from..to)) else {
                 continue;
             };
             temp.write_at(from, bytes)?;
             state.verified |= ChunkRanges::from(ChunkNum(first)..ChunkNum(last));
         }
-        Ok(true)
+        Ok(state.verified.is_superset(range))
     }
 
     /// Takes the file out to finish it; nothing is written into it after this.

@@ -534,7 +534,7 @@ impl Transport {
     ) -> Result<Session, SessionError> {
         let deadline = Instant::now() + SETUP_TIMEOUT;
         let mut alpns = self.shared.newest_protocol().alpns().into_iter();
-        let newest = alpns.next().unwrap_or_default();
+        let newest = alpns.next().expect("every version offers its own ALPN");
         let options = ConnectOptions::new().with_additional_alpns(alpns.collect());
         let endpoint = &self.shared.endpoint;
         let dial = async {

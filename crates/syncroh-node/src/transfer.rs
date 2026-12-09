@@ -16,8 +16,8 @@
 //! (`pieces.rs`). It decodes each frame against the content's root; bao-tree yields a 64 KiB
 //! group only after its hash checked, and only then is it written to the temp file, unless a
 //! copy from another peer was written there first, and its range recorded as verified. A frame
-//! must cover only ranges asked for on its stream and not received there yet, and must arrive
-//! within [`FRAME_IDLE_TIMEOUT`]. A transfer that stops, for any reason, keeps its
+//! must cover only ranges asked for on its stream and not received there yet, and its bytes
+//! must keep arriving: a stream silent for [`FRAME_IDLE_TIMEOUT`] fails. A transfer that stops, for any reason, keeps its
 //! temp file and verified ranges, and the next request for the content (from any peer, on any
 //! connection) asks only for the rest. Progress is kept in memory: after a restart the
 //! transfer starts over, and `clean_temp` (at open and daily) removes the old part file once
@@ -47,7 +47,7 @@ use tokio::sync::mpsc;
 use tokio::time::error::Elapsed;
 use tracing::debug;
 
-use crate::protocol::{BlocksRefusal, FrameError, Message, read_frame, write_frame};
+use crate::protocol::{BlocksRefusal, FrameError, Message, read_frame_idle, write_frame};
 use crate::scan::CHUNK_GROUP_LOG;
 use crate::storage::{FolderHandle, StorageError, TempFile};
 use crate::transport::{Shared, blocking};
@@ -191,9 +191,9 @@ async fn fetch_with(
         && let Some(source) = crew.outboard_source()
     {
         let missing = &all - &attempt.verified;
-        let conn = source.conn.clone();
+        let source = source.clone();
         let (returned, kept) =
-            delta::reuse_previous(&conn, folder_id, &folder, request, tree, missing, temp).await;
+            delta::reuse_previous(&source, folder_id, &folder, request, tree, missing, temp).await;
         temp = returned;
         if let Some(kept) = kept {
             attempt.delta_done = true;
@@ -258,11 +258,9 @@ async fn open_request(
     Ok((send, recv))
 }
 
-/// The next frame on `recv`, waiting at most [`FRAME_IDLE_TIMEOUT`].
+/// The next frame on `recv`; fails once the peer sends nothing for [`FRAME_IDLE_TIMEOUT`].
 async fn read_answer(recv: &mut RecvStream) -> Result<Option<Message>, TransferError> {
-    Ok(tokio::time::timeout(FRAME_IDLE_TIMEOUT, read_frame(recv))
-        .await
-        .map_err(TransferError::Stalled)??)
+    Ok(read_frame_idle(recv, FRAME_IDLE_TIMEOUT).await?)
 }
 
 /// Checks the whole part file against `content` and keeps it as that content.
