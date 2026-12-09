@@ -34,9 +34,10 @@ use tokio::time::Instant;
 use super::crew::{Crew, Source};
 use super::progress::Attempt;
 use super::{
-    CHUNK_BYTES, FRAME_IDLE_TIMEOUT, PIECE_CHUNKS, TransferError, ranges_from_wire, ranges_to_wire,
+    CHUNK_BYTES, PIECE_CHUNKS, TransferError, open_request, ranges_from_wire, ranges_to_wire,
+    read_answer,
 };
-use crate::protocol::{Message, read_frame, write_frame};
+use crate::protocol::Message;
 use crate::storage::{StorageError, TempFile};
 use crate::transport::blocking;
 
@@ -385,22 +386,15 @@ async fn stream_piece(
     part: &Arc<PartFile>,
     verified: &mut ChunkRanges,
 ) -> Result<(), TransferError> {
-    let (mut send, mut recv) = tokio::time::timeout(FRAME_IDLE_TIMEOUT, conn.open_bi())
-        .await
-        .map_err(TransferError::Stalled)??;
     let get = Message::GetBlocks {
         folder: job.folder_id.clone(),
         content: job.content,
         ranges: ranges_to_wire(ask),
     };
-    write_frame(&mut send, &get).await?;
-    let _ = send.finish();
+    let (_send, mut recv) = open_request(conn, &get).await?;
     let mut received = ChunkRanges::empty();
     loop {
-        let frame = tokio::time::timeout(FRAME_IDLE_TIMEOUT, read_frame(&mut recv))
-            .await
-            .map_err(TransferError::Stalled)??;
-        match frame {
+        match read_answer(&mut recv).await? {
             Some(Message::Blocks { ranges, encoded }) => {
                 let ranges = ranges_from_wire(&ranges)
                     .ok_or(TransferError::Unexpected("malformed block ranges"))?;

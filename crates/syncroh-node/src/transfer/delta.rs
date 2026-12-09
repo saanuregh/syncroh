@@ -26,8 +26,8 @@ use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::BlockRequest;
 use tracing::debug;
 
-use super::{FRAME_IDLE_TIMEOUT, TransferError};
-use crate::protocol::{MAX_OUTBOARD_FILE, Message, read_frame, write_frame};
+use super::{TransferError, open_request, read_answer};
+use crate::protocol::{MAX_OUTBOARD_FILE, Message};
 use crate::storage::{FolderHandle, TempFile};
 use crate::transport::blocking;
 
@@ -94,19 +94,12 @@ async fn request_outboard(
     request: &BlockRequest,
     tree: BaoTree,
 ) -> Result<Option<Vec<u8>>, TransferError> {
-    let (mut send, mut recv) = tokio::time::timeout(FRAME_IDLE_TIMEOUT, conn.open_bi())
-        .await
-        .map_err(TransferError::Stalled)??;
     let get = Message::GetOutboard {
         folder: folder_id.to_owned(),
         content: request.content,
     };
-    write_frame(&mut send, &get).await?;
-    let _ = send.finish();
-    let answer = tokio::time::timeout(FRAME_IDLE_TIMEOUT, read_frame(&mut recv))
-        .await
-        .map_err(TransferError::Stalled)??;
-    match answer {
+    let (_send, mut recv) = open_request(conn, &get).await?;
+    match read_answer(&mut recv).await? {
         Some(Message::Outboard { size, bytes })
             if size == request.size && bytes.len() as u64 == tree.outboard_size() =>
         {

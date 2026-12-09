@@ -41,15 +41,13 @@ use std::time::Duration;
 
 use bao_tree::io::DecodeError;
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges};
-use iroh::endpoint::ConnectionError;
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use syncroh_core::planner::BlockRequest;
 use tokio::sync::mpsc;
 use tokio::time::error::Elapsed;
 use tracing::debug;
 
-#[cfg(doc)]
-use crate::protocol::Message;
-use crate::protocol::{BlocksRefusal, FrameError};
+use crate::protocol::{BlocksRefusal, FrameError, Message, read_frame, write_frame};
 use crate::scan::CHUNK_GROUP_LOG;
 use crate::storage::{FolderHandle, StorageError, TempFile};
 use crate::transport::{Shared, blocking};
@@ -245,6 +243,26 @@ async fn fetch_pieces(
     blocking(move || part.take())
         .await
         .ok_or(TransferError::Unexpected("the part file was taken twice"))
+}
+
+/// Opens a stream on `conn` and sends `request` as its only frame.
+async fn open_request(
+    conn: &Connection,
+    request: &Message,
+) -> Result<(SendStream, RecvStream), TransferError> {
+    let (mut send, recv) = tokio::time::timeout(FRAME_IDLE_TIMEOUT, conn.open_bi())
+        .await
+        .map_err(TransferError::Stalled)??;
+    write_frame(&mut send, request).await?;
+    let _ = send.finish();
+    Ok((send, recv))
+}
+
+/// The next frame on `recv`, waiting at most [`FRAME_IDLE_TIMEOUT`].
+async fn read_answer(recv: &mut RecvStream) -> Result<Option<Message>, TransferError> {
+    Ok(tokio::time::timeout(FRAME_IDLE_TIMEOUT, read_frame(recv))
+        .await
+        .map_err(TransferError::Stalled)??)
 }
 
 /// Checks the whole part file against `content` and keeps it as that content.
