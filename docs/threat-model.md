@@ -184,6 +184,16 @@ whole result again before use; a mismatch means the content is fetched whole, so
 meanwhile costs only bandwidth. Outboards are answered only to devices that may read the folder
 and are derived from content they could fetch anyway.
 
+### Fetching from several peers
+
+One file may come in pieces from several peers that may read the folder (at most
+`MAX_PEERS_PER_FETCH` in `transfer/pieces.rs`). Each piece arrives as
+BLAKE3-verified groups against the content's root, and only verified groups are written. A peer
+whose data does not verify leaves the fetch and is not asked again during it; its pieces go
+back to the queue. When two copies of a piece are in flight, the first that verifies is
+written and the other is checked and dropped, never written over it. A dishonest peer can cost
+only bandwidth and time.
+
 ### The local web UI
 
 - It listens on loopback only; a non-loopback `[ui] address` is refused by `config check` and
