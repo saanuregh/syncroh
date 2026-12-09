@@ -59,7 +59,7 @@ pub enum BindEndpointError {
 }
 
 /// Binds the endpoint a device runs with: the syncroh TLS provider and QUIC limits, ALPNs
-/// `syncroh/3` and `syncroh/2` ([`Version::alpns`]), n0 discovery unless relays are off, mDNS
+/// `syncroh/4` and `syncroh/3` ([`Version::alpns`]), n0 discovery unless relays are off, mDNS
 /// when enabled, the fixed addresses, and the configured relays.
 pub async fn bind_endpoint(config: NetworkConfig) -> Result<Endpoint, BindEndpointError> {
     let port = config.port;

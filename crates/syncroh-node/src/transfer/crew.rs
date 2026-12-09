@@ -114,7 +114,7 @@ impl Crew {
         }
     }
 
-    /// A `syncroh/3` peer, to ask for the content's outboard.
+    /// A peer on `syncroh/3` or later, to ask for the content's outboard.
     pub(super) fn outboard_source(&self) -> Option<&Source> {
         self.active
             .values()

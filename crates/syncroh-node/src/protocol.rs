@@ -8,6 +8,9 @@
 //! previous one ([`Version`]), and a connection runs the newest both speak. `syncroh/3` adds
 //! the outboard messages ([`Message::GetOutboard`] and its answers, M4 decision 4); a
 //! `syncroh/2` session never carries them, and is otherwise byte for byte what it was.
+//! `syncroh/4` adds the requests that name the path whose content they ask for
+//! ([`Message::GetPathBlocks`], [`Message::GetPathOutboard`], M5 decision 2), answered like
+//! the hash-only ones; a `syncroh/3` or `syncroh/2` session never carries them.
 //!
 //! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
 //! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
@@ -30,6 +33,7 @@ use syncroh_core::ack::SignedAck;
 use syncroh_core::crypto::{PublicKey, Signature};
 use syncroh_core::index::{BaseChunk, SignedBatch};
 use syncroh_core::log::LogHash;
+use syncroh_core::paths::NfcPath;
 use syncroh_core::planner::BatchRequest;
 
 use crate::proposals::Proposal;
@@ -39,10 +43,12 @@ pub use hello::{
     verify_hello,
 };
 
-/// The ALPN of the current protocol version, [`Version::V3`].
-pub const ALPN: &[u8] = b"syncroh/3";
-/// The ALPN of the previous version, [`Version::V2`], still offered and accepted.
-pub const PREVIOUS_ALPN: &[u8] = b"syncroh/2";
+/// The ALPN of the current protocol version, [`Version::V4`].
+pub const ALPN: &[u8] = b"syncroh/4";
+/// The ALPN of the previous version, [`Version::V3`], still offered and accepted.
+pub const PREVIOUS_ALPN: &[u8] = b"syncroh/3";
+/// The ALPN of [`Version::V2`], which only a device limited to [`Version::V3`] still speaks.
+const V2_ALPN: &[u8] = b"syncroh/2";
 /// The ALPN of pairing (`crate::pairing`), which only an inviter's temporary endpoint accepts.
 pub const PAIR_ALPN: &[u8] = b"syncroh/pair/1";
 /// The version a hello carries on a connection that negotiated the current version; each
@@ -70,29 +76,33 @@ pub enum Version {
     V2,
     /// `syncroh/3`: `syncroh/2` and the outboard messages.
     V3,
+    /// `syncroh/4`: `syncroh/3` and the path-naming requests.
+    V4,
 }
 
 impl Version {
-    pub const CURRENT: Version = Version::V3;
+    pub const CURRENT: Version = Version::V4;
 
     /// The number hellos carry.
     pub const fn number(self) -> u16 {
         match self {
             Version::V2 => 2,
             Version::V3 => 3,
+            Version::V4 => 4,
         }
     }
 
     /// Its ALPN, which is also the exporter label of its hello transcript.
     pub fn alpn(self) -> &'static [u8] {
         match self {
-            Version::V2 => PREVIOUS_ALPN,
-            Version::V3 => ALPN,
+            Version::V2 => V2_ALPN,
+            Version::V3 => PREVIOUS_ALPN,
+            Version::V4 => ALPN,
         }
     }
 
     pub fn from_alpn(alpn: &[u8]) -> Option<Version> {
-        [Version::V3, Version::V2]
+        [Version::V4, Version::V3, Version::V2]
             .into_iter()
             .find(|version| version.alpn() == alpn)
     }
@@ -101,14 +111,21 @@ impl Version {
     /// `self` and the version before it (decision 43).
     pub fn alpns(self) -> Vec<Vec<u8>> {
         match self {
-            Version::V2 => vec![PREVIOUS_ALPN.to_vec()],
-            Version::V3 => vec![ALPN.to_vec(), PREVIOUS_ALPN.to_vec()],
+            Version::V2 => vec![V2_ALPN.to_vec()],
+            Version::V3 => vec![PREVIOUS_ALPN.to_vec(), V2_ALPN.to_vec()],
+            Version::V4 => vec![ALPN.to_vec(), PREVIOUS_ALPN.to_vec()],
         }
     }
 
     /// Whether a session of this version carries [`Message::GetOutboard`].
     pub fn has_outboards(self) -> bool {
         self >= Version::V3
+    }
+
+    /// Whether a session of this version carries [`Message::GetPathBlocks`] and
+    /// [`Message::GetPathOutboard`].
+    pub fn names_paths(self) -> bool {
+        self >= Version::V4
     }
 }
 
@@ -146,8 +163,9 @@ pub enum Message {
         folder: String,
         denied: bool,
     },
-    /// The only message on a block stream from the requester. `ranges` are half-open BLAKE3
-    /// chunk (1 KiB) ranges, sorted and disjoint.
+    /// The only message on a block stream from the requester, or on `syncroh/4`
+    /// [`Message::GetPathBlocks`]. `ranges` are half-open BLAKE3 chunk (1 KiB) ranges, sorted
+    /// and disjoint.
     GetBlocks {
         folder: String,
         content: [u8; 32],
@@ -176,9 +194,10 @@ pub enum Message {
     BaseBatch(Box<BaseChunk>),
     /// [`Message::PushedBatch`] for the first batch of a base.
     PushedBaseBatch(Box<BaseChunk>),
-    /// `syncroh/3` only. The only message on an outboard stream from the requester, which
-    /// holds an older version of the file and wants to know which of its 64 KiB groups it can
-    /// keep (M4 decision 4). Checked like [`Message::GetBlocks`].
+    /// `syncroh/3` and later. The only message on an outboard stream from the requester, or on
+    /// `syncroh/4` [`Message::GetPathOutboard`]. The requester holds an older version of the
+    /// file and wants to know which of its 64 KiB groups it can keep (M4 decision 4). Checked
+    /// like [`Message::GetBlocks`].
     GetOutboard {
         folder: String,
         content: [u8; 32],
@@ -193,6 +212,21 @@ pub enum Message {
     /// The refusal of a [`Message::GetOutboard`], for the same reasons as a block request's.
     OutboardRefused {
         reason: BlocksRefusal,
+    },
+    /// `syncroh/4` only. [`Message::GetBlocks`] for the content the requester's index holds at
+    /// `path`, answered the same way.
+    GetPathBlocks {
+        folder: String,
+        path: NfcPath,
+        content: [u8; 32],
+        ranges: Vec<(u64, u64)>,
+    },
+    /// `syncroh/4` only. [`Message::GetOutboard`] for the content the requester's index holds
+    /// at `path`, answered the same way.
+    GetPathOutboard {
+        folder: String,
+        path: NfcPath,
+        content: [u8; 32],
     },
 }
 
@@ -456,6 +490,23 @@ mod tests {
                 },
                 SMALL_FRAME,
             ),
+            (
+                Message::GetPathBlocks {
+                    folder: String::new(),
+                    path: NfcPath::parse("a").unwrap(),
+                    content: [0; 32],
+                    ranges: vec![],
+                },
+                SMALL_FRAME,
+            ),
+            (
+                Message::GetPathOutboard {
+                    folder: String::new(),
+                    path: NfcPath::parse("a").unwrap(),
+                    content: [0; 32],
+                },
+                SMALL_FRAME,
+            ),
         ];
         for (message, limit) in kinds {
             let body = postcard::to_allocvec(&message).unwrap();
@@ -468,21 +519,42 @@ mod tests {
         assert_eq!(frame_limit(12), MAX_FRAME);
         assert_eq!(frame_limit(13), MAX_FRAME);
         assert_eq!(frame_limit(14), MEDIUM_FRAME);
+        // The path-naming requests of `syncroh/4` follow the outboard messages.
+        assert_eq!(frame_limit(20), SMALL_FRAME);
+        assert_eq!(frame_limit(21), SMALL_FRAME);
     }
 
-    /// `syncroh/2` keeps its ALPN, which is also its exporter label, and its hello version, so
-    /// devices from before `syncroh/3` still connect; current devices offer both.
+    /// Older versions keep their ALPN, which is also their exporter label, and their hello
+    /// version, so devices from before `syncroh/4` still connect; each version offers itself
+    /// and the one before (decision 43).
     #[test]
-    fn the_previous_version_keeps_its_names() {
-        assert_eq!(Version::V2.alpn(), b"syncroh/2");
-        assert_eq!(Version::V2.number(), 2);
-        assert_eq!(Version::from_alpn(b"syncroh/2"), Some(Version::V2));
+    fn older_versions_keep_their_names() {
+        let named = [
+            (Version::V2, b"syncroh/2", 2),
+            (Version::V3, b"syncroh/3", 3),
+            (Version::V4, b"syncroh/4", 4),
+        ];
+        for (version, alpn, number) in named {
+            assert_eq!(version.alpn(), alpn);
+            assert_eq!(version.number(), number);
+            assert_eq!(Version::from_alpn(alpn), Some(version));
+        }
         assert_eq!(Version::from_alpn(b"syncroh/1"), None);
+        assert_eq!(Version::from_alpn(b"syncroh/5"), None);
+        assert_eq!(Version::V2.alpns(), vec![b"syncroh/2".to_vec()]);
         assert_eq!(
-            Version::CURRENT.alpns(),
+            Version::V3.alpns(),
             vec![b"syncroh/3".to_vec(), b"syncroh/2".to_vec()]
         );
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(
+            Version::CURRENT.alpns(),
+            vec![b"syncroh/4".to_vec(), b"syncroh/3".to_vec()]
+        );
+        assert_eq!(PROTOCOL_VERSION, 4);
+        assert!(!Version::V2.has_outboards());
+        assert!(Version::V3.has_outboards() && Version::V4.has_outboards());
+        assert!(!Version::V2.names_paths() && !Version::V3.names_paths());
+        assert!(Version::V4.names_paths());
     }
 
     /// The first batch of a base travels as `BaseBatch` (tag 15) or `PushedBaseBatch` (tag 16),

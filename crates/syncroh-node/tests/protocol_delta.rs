@@ -13,7 +13,7 @@ mod protocol_support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use iroh::endpoint::{RecvStream, SendStream};
+use iroh::endpoint::SendStream;
 use protocol_support::*;
 
 const GROUP: usize = 64 * 1024;
@@ -111,10 +111,21 @@ async fn an_outboard_that_does_not_verify_leaves_a_whole_fetch() {
         size: setup.request.size,
         bytes: vec![7; (groups - 1) * 64],
     };
-    let (fetched, served) = setup.fetch_through_x(Some(bad), false).await;
+    let (fetched, served) = setup
+        .fetch_through_x(Some(bad), false, Version::CURRENT)
+        .await;
     assert_eq!(fetched.reused, 0);
     // One block stream per 1 MiB piece.
-    assert_eq!(served, ["outboard", "blocks", "blocks", "blocks", "blocks"]);
+    assert_eq!(
+        served,
+        [
+            "path outboard",
+            "path blocks",
+            "path blocks",
+            "path blocks",
+            "path blocks"
+        ]
+    );
     assert_eq!(
         fetched_bytes(&setup.node_b, &setup.request.content),
         setup.new
@@ -126,17 +137,43 @@ async fn an_outboard_that_does_not_verify_leaves_a_whole_fetch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_result_that_does_not_hash_is_fetched_again_whole() {
     let setup = Setup::new().await;
-    let (fetched, served) = setup.fetch_through_x(None, true).await;
+    let (fetched, served) = setup.fetch_through_x(None, true, Version::CURRENT).await;
     assert_eq!(fetched.reused, 0);
     // The piece with the changed group, then the four pieces of the whole file.
     assert_eq!(
         served,
-        ["outboard", "blocks", "blocks", "blocks", "blocks", "blocks"]
+        [
+            "path outboard",
+            "path blocks",
+            "path blocks",
+            "path blocks",
+            "path blocks",
+            "path blocks"
+        ]
     );
     assert_eq!(
         fetched_bytes(&setup.node_b, &setup.request.content),
         setup.new
     );
+}
+
+/// Over `syncroh/3` B asks by content only, for the outboard and the one changed piece, and
+/// keeps the rest of its older file; over `syncroh/4` the same fetch names the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_syncroh_4_session_names_the_path() {
+    let setup = Setup::new().await;
+    let (fetched, served) = setup.fetch_through_x(None, false, Version::V3).await;
+    assert_eq!(fetched.reused, (4 * MIB - GROUP) as u64);
+    assert_eq!(served, ["outboard", "blocks"]);
+    assert_eq!(
+        fetched_bytes(&setup.node_b, &setup.request.content),
+        setup.new
+    );
+
+    let setup = Setup::new().await;
+    let (fetched, served) = setup.fetch_through_x(None, false, Version::CURRENT).await;
+    assert_eq!(fetched.reused, (4 * MIB - GROUP) as u64);
+    assert_eq!(served, ["path outboard", "path blocks"]);
 }
 
 /// A shares a 4 MiB file; B holds an older version with one group different; x, a member that
@@ -179,30 +216,33 @@ impl Setup {
 
     /// B fetches through x, which answers outboard requests with `outboard` when given (else
     /// relays them) and, with `damage`, damages B's part file before relaying the first block
-    /// request. Returns the fetch and what x served, in order.
+    /// request. x speaks only `version`, to A and to B. Returns the fetch and what x served,
+    /// in order.
     async fn fetch_through_x(
         &self,
         outboard: Option<Message>,
         damage: bool,
+        version: Version,
     ) -> (Fetched, Vec<&'static str>) {
         let [a, b, x] = &self.devices;
-        let x_endpoint = endpoint(&x.secret).await;
+        let x_endpoint = endpoint_speaking(&x.secret, version).await;
         let a_addr = self.node_a.transport.endpoint().addr();
         let (upstream, accepted) = tokio::join!(
-            dial_raw(&x_endpoint, x, a, a_addr, &self.cluster),
+            dial_raw(&x_endpoint, x, a, a_addr, &self.cluster, version),
             self.node_a.accept_one()
         );
         let _a_side = accepted.unwrap();
         let (x_addr, x_fp) = (x_endpoint.addr(), x.fp());
         let (session, downstream) = tokio::join!(
             self.node_b.transport.connect_addr(&x_fp, x_addr),
-            accept_raw(&x_endpoint, x, b, &self.cluster)
+            accept_raw(&x_endpoint, x, b, &self.cluster, version)
         );
         let session = session.unwrap();
         let relay = Relay {
             downstream,
             upstream,
             outboard,
+            path: self.request.path.clone(),
             damage: damage.then(|| self.node_b.folder.root().join(".syncroh/tmp")),
         };
         let serving = tokio::spawn(relay.run());
@@ -215,110 +255,14 @@ impl Setup {
     }
 }
 
-/// x dials `to` and runs a member's setup by hand: hello, then log heads and an empty request.
-async fn dial_raw(
-    endpoint: &Endpoint,
-    me: &Device,
-    to: &Device,
-    addr: iroh::EndpointAddr,
-    cluster: &Cluster,
-) -> Connection {
-    let conn = endpoint.connect(addr, ALPN).await.unwrap();
-    let transcript = transcript(&conn, me, to, cluster);
-    let hello = sign_hello(&me.key, &transcript, Role::Dialer, Version::CURRENT).unwrap();
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_frame(&mut send, &Message::Hello(hello))
-        .await
-        .unwrap();
-    let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
-        panic!("expected a hello");
-    };
-    verify_hello(&theirs, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
-    exchange_logs(send, recv, cluster).await;
-    conn
-}
-
-/// x accepts `from`'s connection and runs a member's setup by hand.
-async fn accept_raw(
-    endpoint: &Endpoint,
-    me: &Device,
-    from: &Device,
-    cluster: &Cluster,
-) -> Connection {
-    let conn = endpoint
-        .accept()
-        .await
-        .unwrap()
-        .accept()
-        .unwrap()
-        .await
-        .unwrap();
-    assert_eq!(conn.alpn(), ALPN);
-    let transcript = transcript(&conn, from, me, cluster);
-    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-    let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
-        panic!("expected a hello");
-    };
-    verify_hello(&theirs, &transcript, Role::Dialer, Version::CURRENT).unwrap();
-    let hello = sign_hello(&me.key, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
-    write_frame(&mut send, &Message::Hello(hello))
-        .await
-        .unwrap();
-    exchange_logs(send, recv, cluster).await;
-    conn
-}
-
-fn transcript(
-    conn: &Connection,
-    dialer: &Device,
-    acceptor: &Device,
-    cluster: &Cluster,
-) -> Transcript {
-    let mut exporter = [0u8; 32];
-    conn.export_keying_material(&mut exporter, ALPN, b"")
-        .unwrap();
-    let party = |device: &Device| Party {
-        endpoint_id: device.endpoint_id(),
-        device: device.fp(),
-    };
-    Transcript {
-        exporter,
-        dialer: party(dialer),
-        acceptor: party(acceptor),
-        cluster_id: cluster.root_fp(),
-    }
-}
-
-/// Both sides hold the same log: heads, an empty request each, then the control stream is only
-/// drained.
-async fn exchange_logs(mut send: SendStream, mut recv: RecvStream, cluster: &Cluster) {
-    let heads = cluster.log.heads();
-    write_frame(&mut send, &Message::LogHeads { heads })
-        .await
-        .unwrap();
-    write_frame(&mut send, &Message::LogRequest { have: None })
-        .await
-        .unwrap();
-    assert!(matches!(
-        read_frame(&mut recv).await.unwrap(),
-        Some(Message::LogHeads { .. })
-    ));
-    assert!(matches!(
-        read_frame(&mut recv).await.unwrap(),
-        Some(Message::LogRequest { have: None })
-    ));
-    tokio::spawn(async move {
-        let _send = send;
-        while let Ok(Some(_)) = read_frame(&mut recv).await {}
-    });
-}
-
 /// x's side of b's connection.
 struct Relay {
     downstream: Connection,
     upstream: Connection,
     /// The answer to outboard requests, instead of relaying them.
     outboard: Option<Message>,
+    /// The path every path-naming request must name.
+    path: NfcPath,
     /// B's tmp folder, whose part files are damaged once, before the first block request.
     damage: Option<std::path::PathBuf>,
 }
@@ -329,23 +273,30 @@ impl Relay {
         let mut served = Vec::new();
         while let Ok((mut send, mut recv)) = self.downstream.accept_bi().await {
             let request = read_frame(&mut recv).await.unwrap().unwrap();
-            match (&request, &self.outboard) {
-                (Message::GetOutboard { .. }, Some(answer)) => {
-                    served.push("outboard");
+            let (kind, named) = match &request {
+                Message::GetOutboard { .. } => ("outboard", None),
+                Message::GetPathOutboard { path, .. } => ("path outboard", Some(path)),
+                Message::GetBlocks { .. } => ("blocks", None),
+                Message::GetPathBlocks { path, .. } => ("path blocks", Some(path)),
+                other => panic!("unexpected {other:?}"),
+            };
+            if let Some(path) = named {
+                assert_eq!(path, &self.path);
+            }
+            served.push(kind);
+            match (kind.ends_with("outboard"), &self.outboard) {
+                (true, Some(answer)) => {
                     write_frame(&mut send, answer).await.unwrap();
                 }
-                (Message::GetOutboard { .. }, None) => {
-                    served.push("outboard");
+                (true, None) => {
                     self.forward(&request, &mut send).await;
                 }
-                (Message::GetBlocks { .. }, _) => {
-                    served.push("blocks");
+                (false, _) => {
                     if let Some(tmp) = self.damage.take() {
                         damage_part_files(&tmp);
                     }
                     self.forward(&request, &mut send).await;
                 }
-                (other, _) => panic!("unexpected {other:?}"),
             }
             send.finish().unwrap();
             // Keep the stream until b read it all.

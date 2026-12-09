@@ -199,7 +199,7 @@ impl Session {
 
     /// Fetches content into the `.syncroh/tmp` of the folder registered as `folder_id`
     /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified and, from a
-    /// `syncroh/3` peer, keeping what the file at the request's path already holds
+    /// `syncroh/3` or later peer, keeping what the file at the request's path already holds
     /// (`transfer::delta`). On success the content is verified and complete there.
     pub async fn request_blocks(
         &self,

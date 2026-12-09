@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! iroh transport: the post-quantum TLS provider, the per-connection key-exchange check, and
-//! [`Transport`], which opens and accepts authenticated `syncroh/3` or `syncroh/2` sessions
+//! [`Transport`], which opens and accepts authenticated `syncroh/4` or `syncroh/3` sessions
 //! between enrolled devices.
 //!
 //! [`Transport`] does no planning: it verifies what peers send (membership, hello, log entries,
@@ -317,7 +317,7 @@ pub struct ClusterIdentity {
     pub id: Fingerprint,
 }
 
-/// An iroh endpoint that speaks `syncroh/3`, or `syncroh/2` with devices that speak only that,
+/// An iroh endpoint that speaks `syncroh/4`, or `syncroh/3` with devices that speak only that,
 /// with the devices of one cluster. Cloning shares it.
 #[derive(Clone)]
 pub struct Transport {

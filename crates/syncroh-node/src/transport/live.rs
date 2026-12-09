@@ -148,9 +148,13 @@ async fn handle(
         }
         Message::Proposal(proposal) => shared.receive_proposal(link.peer, *proposal).await,
         Message::Ack(ack) => shared.receive_ack(link.peer, *ack).await,
-        Message::Hello(_) | Message::GetBlocks { .. } | Message::GetOutboard { .. } => Err(
-            SessionError::Unexpected("hello or block request on the control stream after setup"),
-        ),
+        Message::Hello(_)
+        | Message::GetBlocks { .. }
+        | Message::GetOutboard { .. }
+        | Message::GetPathBlocks { .. }
+        | Message::GetPathOutboard { .. } => Err(SessionError::Unexpected(
+            "hello or block request on the control stream after setup",
+        )),
         Message::Blocks { .. }
         | Message::BlocksEnd
         | Message::BlocksRefused(_)

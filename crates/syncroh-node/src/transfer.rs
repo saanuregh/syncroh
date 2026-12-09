@@ -24,7 +24,7 @@
 //! it is a day old. A cancelled fetch ([`Transfers::cancel`]) drops its progress and part
 //! file at once, or as soon as its running attempt ends.
 //!
-//! On a `syncroh/3` session the first attempt that finds a file at the request's path takes
+//! From `syncroh/3` on, the first attempt that finds a file at the request's path takes
 //! what that older version still holds before it asks for blocks (`delta.rs`). Should the
 //! finished file then not hash to the content, which per-group checks make unexpected, it is
 //! fetched again whole.
@@ -129,7 +129,7 @@ pub(crate) async fn fetch(
 /// Fetches `request` into the folder's `.syncroh/tmp` from the sessions `joining` yields:
 /// those waiting there at the start, and any that arrive while it runs. Resumes from what an
 /// earlier attempt verified, keeps what the file at the request's path holds (from a
-/// `syncroh/3` peer, `delta.rs`), then takes the rest in pieces from every peer at once
+/// `syncroh/3` or later peer, `delta.rs`), then takes the rest in pieces from every peer at once
 /// (`pieces.rs`). On success the content is verified and complete there.
 pub(crate) async fn fetch_from(
     shared: &Shared,
@@ -173,6 +173,7 @@ async fn fetch_with(
     let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
     let job = Job {
         folder_id: folder_id.to_owned(),
+        path: request.path.clone(),
         content: request.content,
         tree,
     };

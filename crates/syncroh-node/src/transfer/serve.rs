@@ -99,8 +99,8 @@ enum ServeError {
     Stream(FrameError),
 }
 
-/// Answers one block stream, or on a `syncroh/3` session one outboard stream; any failure ends
-/// only this stream.
+/// Answers one block stream, or from `syncroh/3` on one outboard stream; a request that names
+/// its path only on `syncroh/4`. Any failure ends only this stream.
 pub(crate) async fn serve(
     shared: Arc<Shared>,
     peer: Fingerprint,
@@ -113,19 +113,25 @@ pub(crate) async fn serve(
             folder,
             content,
             ranges,
-        })) => stream_blocks(&shared, peer, &folder, content, &ranges, &mut send).await,
+        })) => stream_blocks(&shared, peer, &folder, None, content, &ranges, &mut send).await,
+        Ok(Some(Message::GetPathBlocks {
+            folder,
+            path,
+            content,
+            ranges,
+        })) if version.names_paths() => {
+            let path = Some(&path);
+            stream_blocks(&shared, peer, &folder, path, content, &ranges, &mut send).await
+        }
         Ok(Some(Message::GetOutboard { folder, content })) if version.has_outboards() => {
-            let answer = match outboard_answer(&shared, peer, &folder, content).await {
-                Ok(answer) => answer,
-                Err(reason) => {
-                    debug!(%peer, %reason, "refused an outboard request");
-                    Message::OutboardRefused { reason }
-                }
-            };
-            if write_frame(&mut send, &answer).await.is_ok() {
-                let _ = send.finish();
-            }
-            return;
+            return send_outboard(&shared, peer, &folder, None, content, send).await;
+        }
+        Ok(Some(Message::GetPathOutboard {
+            folder,
+            path,
+            content,
+        })) if version.names_paths() => {
+            return send_outboard(&shared, peer, &folder, Some(&path), content, send).await;
         }
         Ok(_) => Err(ServeError::Refuse(BlocksRefusal::BadRequest)),
         Err(error) => Err(ServeError::Stream(error)),
@@ -147,10 +153,33 @@ pub(crate) async fn serve(
     }
 }
 
+/// Answers an outboard request with the outboard or its refusal, then finishes the stream.
+async fn send_outboard(
+    shared: &Shared,
+    peer: Fingerprint,
+    folder_id: &str,
+    path: Option<&NfcPath>,
+    content: [u8; 32],
+    mut send: SendStream,
+) {
+    let answer = match outboard_answer(shared, peer, folder_id, path, content).await {
+        Ok(answer) => answer,
+        Err(reason) => {
+            debug!(%peer, %reason, "refused an outboard request");
+            Message::OutboardRefused { reason }
+        }
+    };
+    if write_frame(&mut send, &answer).await.is_ok() {
+        let _ = send.finish();
+    }
+}
+
+/// Streams the blocks of `content`, which the request may name the path of (`syncroh/4`).
 async fn stream_blocks(
     shared: &Shared,
     peer: Fingerprint,
     folder_id: &str,
+    path: Option<&NfcPath>,
     content: [u8; 32],
     ranges: &[(u64, u64)],
     send: &mut SendStream,
@@ -160,7 +189,7 @@ async fn stream_blocks(
         return Err(Refuse(BlocksRefusal::Denied));
     }
     let requested = ranges_from_wire(ranges).ok_or(Refuse(BlocksRefusal::BadRequest))?;
-    let (folder, place, outboard) = served_outboard(shared, folder_id, content)
+    let (folder, place, outboard) = served_outboard(shared, folder_id, path, content)
         .await
         .map_err(Refuse)?;
     let chunks = outboard.tree.chunks();
@@ -194,10 +223,11 @@ async fn stream_blocks(
 }
 
 /// Where the folder holds `content`, and its outboard. A device fetching the content itself
-/// answers [`BlocksRefusal::Fetching`].
+/// answers [`BlocksRefusal::Fetching`]. `path` is the one the request named, if any.
 async fn served_outboard(
     shared: &Shared,
     folder_id: &str,
+    path: Option<&NfcPath>,
     content: [u8; 32],
 ) -> Result<(FolderHandle, ContentPlace, Arc<PostOrderMemOutboard>), BlocksRefusal> {
     let (folder, place) = match shared.locate(folder_id, &content) {
@@ -210,7 +240,7 @@ async fn served_outboard(
         .get(folder_id, &folder, &place, content)
         .await
         .map_err(|error| {
-            debug!(%error, "loading an outboard to serve");
+            debug!(%error, ?path, "loading an outboard to serve");
             BlocksRefusal::Unavailable
         })?
         .ok_or(BlocksRefusal::NotFound)?;
@@ -224,12 +254,13 @@ async fn outboard_answer(
     shared: &Shared,
     peer: Fingerprint,
     folder_id: &str,
+    path: Option<&NfcPath>,
     content: [u8; 32],
 ) -> Result<Message, BlocksRefusal> {
     if !shared.may_read(&peer, folder_id) {
         return Err(BlocksRefusal::Denied);
     }
-    let (_, _, outboard) = served_outboard(shared, folder_id, content).await?;
+    let (_, _, outboard) = served_outboard(shared, folder_id, path, content).await?;
     // Building a missing outboard can take long enough for access to be revoked meanwhile.
     if !shared.may_read(&peer, folder_id) {
         return Err(BlocksRefusal::Denied);
