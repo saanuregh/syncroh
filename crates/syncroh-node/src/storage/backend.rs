@@ -252,8 +252,8 @@ mod tests {
                 let result = backend.copy_file(from, to);
                 assert!(result.is_err(), "{from:?} -> {to:?}: {result:?}");
             }
-            // A symlinked parent opened as a directory without following reports `NotDir`
-            // on Linux, as it does for `create_new`.
+            // A symlinked parent opened as a directory without following may report `NotDir`:
+            // for the target on every unix, and for the source where `openat2` is missing.
             for (from, to) in [
                 (&b"file-link"[..], &b"copy"[..]),
                 (b"link/source", b"copy"),
@@ -263,7 +263,7 @@ mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(CopyError::Open(FsError::SymlinkInPath)
+                        Err(CopyError::Open(FsError::SymlinkInPath | FsError::NotDir)
                             | CopyError::Create(FsError::SymlinkInPath | FsError::NotDir))
                     ),
                     "{from:?} -> {to:?}: {result:?}"
