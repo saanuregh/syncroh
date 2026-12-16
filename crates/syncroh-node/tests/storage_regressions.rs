@@ -65,7 +65,12 @@ fn scan_reports_unseen_paths_as_unknown() {
     let readable_anyway = fs::read_dir(&locked).is_ok();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut unknown = vec![path("caf\u{e9}.txt")];
+    // APFS keeps both spellings as one file, so there is no twin to report.
+    let mut unknown = if cfg!(target_vendor = "apple") {
+        Vec::new()
+    } else {
+        vec![path("caf\u{e9}.txt")]
+    };
     if !readable_anyway {
         unknown.push(path("locked"));
     }
@@ -235,6 +240,10 @@ fn unfinished_trash_entries_are_settled_on_open() {
 }
 
 #[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS keeps both spellings as one directory"
+)]
 fn scoped_scan_of_a_twin_directory_is_unknown() {
     let root = local_root();
     write_local(
