@@ -6,6 +6,7 @@ members = ["crates/syncroh-core", "crates/syncroh-node", "crates/syncroh"]
 version = "0.1.0"
 edition = "2024"
 license = "MPL-2.0"
+repository = "https://github.com/saanuregh/syncroh"
 rust-version = "1.100"
 
 [workspace.dependencies]
