@@ -200,11 +200,12 @@ impl SlowNode {
                 .unwrap();
             runtime.block_on(async move {
                 // Deliberately blocks the runtime's only thread: everything else on it runs
-                // in short gaps between the sleeps.
+                // in short gaps between the sleeps. Shorter sleeps let it keep up with the
+                // other holders on a busy machine; much longer ones make the test slow and flaky.
                 tokio::spawn(async move {
                     loop {
                         if throttle.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(40));
+                            std::thread::sleep(Duration::from_millis(200));
                         }
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
