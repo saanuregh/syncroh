@@ -13,6 +13,7 @@ use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use syncroh_node::syncroh_core::crypto::{Seed, seed_to_words};
@@ -31,13 +32,22 @@ pub fn write_words(path: &Path, seed: u8) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// A UDP port that was free a moment ago.
+/// A free UDP port for a daemon to bind later. It is below the range the OS hands out for port 0
+/// (from 32768 on Linux, 49152 on macOS), so no other socket is given it in between, and no two
+/// calls in one test process return the same port.
 pub fn free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    const FIRST: u32 = 10_000;
+    const COUNT: u32 = 20_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // Test processes that run at the same time start at different ports.
+    let start = std::process::id().wrapping_mul(101);
+    (0..COUNT)
+        .map(|_| {
+            let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
+            u16::try_from(FIRST + offset).unwrap()
+        })
+        .find(|&port| UdpSocket::bind(("0.0.0.0", port)).is_ok())
+        .expect("a free UDP port")
 }
 
 /// Polls `check` until it returns true or [`WAIT`] passes.
