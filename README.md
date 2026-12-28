@@ -335,6 +335,8 @@ nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links:
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
   RUSTFLAGS='-D warnings' nix develop .#cross -c cargo check --locked --workspace --all-targets --target $t
 done
+# cargo check for Android phones and emulators
+RUSTFLAGS='-D warnings' nix develop .#android -c cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
 

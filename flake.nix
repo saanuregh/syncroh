@@ -104,9 +104,34 @@
                 }
               );
             };
+          android =
+            let
+              # The SDK is unfree; it is used only by this shell and by CI, never shipped.
+              sdkPkgs = import nixpkgs {
+                inherit (pkgs.stdenv.hostPlatform) system;
+                config = {
+                  allowUnfree = true;
+                  android_sdk.accept_license = true;
+                };
+              };
+              sdk = sdkPkgs.androidenv.composeAndroidPackages { includeNDK = true; };
+              ndk = "${sdk.ndk-bundle}/libexec/android-sdk/ndk-bundle";
+            in
+            pkgs.mkShell {
+              packages = [
+                (toolchain.override {
+                  targets = [
+                    "aarch64-linux-android"
+                    "x86_64-linux-android"
+                  ];
+                })
+                pkgs.cargo-ndk
+              ];
+              ANDROID_NDK_HOME = ndk;
+            };
         in
         {
-          inherit toolchain cross;
+          inherit toolchain cross android;
           syncroh = craneLib.buildPackage (
             commonArgs
             // {
@@ -241,6 +266,7 @@
             packages = [ s.toolchain ];
           };
           cross = s.cross.shell;
+          android = s.android;
         }
       );
     };

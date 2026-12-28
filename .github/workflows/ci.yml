@@ -47,3 +47,15 @@ jobs:
           rustflags: -D warnings
       - run: cargo check --locked --workspace --all-targets
       - run: cargo test --locked -p syncroh-core -p syncroh-node --no-fail-fast
+
+  # Compiles the engine for phones; ubuntu runners carry an Android NDK. Nothing runs there yet.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: aarch64-linux-android,x86_64-linux-android
+          rustflags: -D warnings
+      - run: cargo install --locked cargo-ndk@4.1.2
+      - run: cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node
