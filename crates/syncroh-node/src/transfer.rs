@@ -41,6 +41,8 @@ mod pieces;
 mod progress;
 mod queue;
 mod serve;
+#[cfg(test)]
+mod test_peer;
 
 use std::io;
 use std::sync::Arc;
@@ -63,7 +65,7 @@ pub(crate) use crew::{FetchFailed, Source};
 use delta::Delta;
 use pieces::{Job, PartFile, peers_for};
 pub use pieces::{MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
-use progress::Attempt;
+use progress::{Attempt, DeltaDone};
 pub(crate) use progress::{Transfers, discard_part_file};
 pub use queue::MAX_COPIES;
 pub(crate) use serve::{OutboardCache, serve};
@@ -207,45 +209,46 @@ async fn fetch_with(
     let (mut temp, reopened) = blocking(move || open_or_create(&opener, temp_name)).await?;
     if !reopened {
         attempt.verified = ChunkRanges::empty();
-        attempt.delta_done = false;
+        attempt.delta_done = DeltaDone::No;
     }
     attempt.temp = Some(temp.name().to_owned());
     let resumed_from = byte_count(&attempt.verified, request.size);
 
     let mut reused = ChunkRanges::empty();
-    let mut still_fetching = None;
-    // The first peer asked may be fetching the content itself and refuse, so each has its turn.
-    let sources = if attempt.delta_done {
-        Vec::new()
-    } else {
-        crew.outboard_sources()
-    };
-    for source in sources {
-        let missing = &all - &attempt.verified;
-        let (returned, delta) =
-            delta::reuse_previous(&source, &job, &folder, request, missing, temp).await;
-        temp = returned;
-        match delta {
-            Delta::Settled(kept) => {
-                attempt.delta_done = true;
-                attempt.verified |= kept.clone();
-                reused = kept;
-                break;
+    match (attempt.delta_done, &job.holding) {
+        (DeltaDone::No, _) => {
+            let missing = &all - &attempt.verified;
+            let sources = crew.outboard_sources();
+            let (returned, delta) =
+                delta::reuse_previous(sources, &job, &folder, request, missing, temp).await;
+            temp = returned;
+            match delta {
+                Delta::Reused(kept) => {
+                    attempt.delta_done = DeltaDone::WithOutboard;
+                    attempt.verified |= kept.clone();
+                    reused = kept;
+                }
+                Delta::Wrong => attempt.delta_done = DeltaDone::WithoutOutboard,
+                // Blocks taken now would be the whole file, and a later attempt may get the
+                // outboard.
+                Delta::StillFetching(peer)
+                    if attempt.verified.is_empty()
+                        && attempt.outboard_waits < MAX_OUTBOARD_WAITS =>
+                {
+                    attempt.outboard_waits += 1;
+                    crew.last_peer = Some(peer);
+                    let held = ChunkRanges::empty();
+                    return Err(TransferError::StillFetching { held });
+                }
+                Delta::StillFetching(_) | Delta::Open => {}
             }
-            Delta::StillFetching => still_fetching = Some(source.peer),
-            Delta::Open => {}
         }
-    }
-    // Blocks taken now would be the whole file, and a later attempt may get the outboard.
-    if let Some(peer) = still_fetching
-        && !attempt.delta_done
-        && attempt.verified.is_empty()
-        && attempt.outboard_waits < MAX_OUTBOARD_WAITS
-    {
-        attempt.outboard_waits += 1;
-        crew.last_peer = Some(peer);
-        let held = ChunkRanges::empty();
-        return Err(TransferError::StillFetching { held });
+        // Other devices may wait for the outboard, which went with the holding when the folder
+        // restarted.
+        (DeltaDone::WithOutboard, Some(holding)) if !holding.has_outboard() => {
+            delta::fetch_outboard_again(crew.outboard_sources(), &job, request, holding).await;
+        }
+        _ => {}
     }
     let temp = fetch_pieces(shared, &job, crew, &mut attempt, temp).await?;
     // A failed finish removes or invalidates the part file, so the next attempt starts over.

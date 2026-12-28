@@ -40,13 +40,21 @@ struct Holdings {
     pair_bytes: u64,
 }
 
+/// How far the in-place delta of a fetch came (`delta.rs`); once done, later attempts skip it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaDone {
+    No,
+    /// With no outboard that verified, but a wrong one.
+    WithoutOutboard,
+    WithOutboard,
+}
+
 struct Partial {
     /// The file's size in chunks.
     chunks: ChunkNum,
     temp: Option<String>,
     verified: ChunkRanges,
-    /// The in-place delta ran against a verified outboard (`delta.rs`); later attempts skip it.
-    delta_done: bool,
+    delta_done: DeltaDone,
     /// Attempts that ended to wait for an outboard.
     outboard_waits: u32,
     running: bool,
@@ -64,7 +72,7 @@ pub(super) struct Earlier {
     pub(super) news: RangeReceiver<Fingerprint>,
     pub(super) temp: Option<String>,
     pub(super) verified: ChunkRanges,
-    pub(super) delta_done: bool,
+    pub(super) delta_done: DeltaDone,
     pub(super) outboard_waits: u32,
 }
 
@@ -80,7 +88,7 @@ impl Transfers {
             chunks,
             temp: None,
             verified: ChunkRanges::empty(),
-            delta_done: false,
+            delta_done: DeltaDone::No,
             outboard_waits: 0,
             running: false,
             cancelled: false,
@@ -210,7 +218,7 @@ pub(super) struct Attempt<'a> {
     pub(super) chunks: ChunkNum,
     pub(super) temp: Option<String>,
     pub(super) verified: ChunkRanges,
-    pub(super) delta_done: bool,
+    pub(super) delta_done: DeltaDone,
     pub(super) outboard_waits: u32,
     pub(super) finished: bool,
     pub(super) news: RangeReceiver<Fingerprint>,

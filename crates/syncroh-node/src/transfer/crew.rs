@@ -57,6 +57,8 @@ pub(super) struct Crew {
     refused: BTreeSet<Fingerprint>,
     /// Left when this session failed; a later session with the peer may join.
     lost: BTreeMap<Fingerprint, u64>,
+    /// The connections of those that left so and were taken to hold all of the content.
+    lost_holders: Vec<Connection>,
     pub(super) not_found: Vec<Fingerprint>,
     /// Sessions handed over while `active` was full, in the order they came; one takes the
     /// place of each peer that leaves.
@@ -82,6 +84,7 @@ impl Crew {
             fetching: BTreeSet::new(),
             refused: BTreeSet::new(),
             lost: BTreeMap::new(),
+            lost_holders: Vec::new(),
             not_found: Vec::new(),
             waiting: VecDeque::new(),
             limit: limit.clamp(1, MAX_PEERS_PER_FETCH),
@@ -206,8 +209,8 @@ impl Crew {
     /// is still fetching it, and that it holds `held` of the pieces missing here. From now on
     /// it is asked only for pieces it announced. Announcements that came meanwhile may be newer
     /// than this answer and stay, unless the peer was asked because it `claimed` the piece and
-    /// now does not even know the content. A piece it claimed and refused is never asked of it
-    /// again, so false claims cost at most one request for each piece.
+    /// now does not even know the content. A piece it claimed and refused is not asked of it again
+    /// in this attempt, so false claims cost at most one request for each piece.
     pub(super) fn lacks(
         &mut self,
         peer: Fingerprint,
@@ -247,11 +250,9 @@ impl Crew {
 
     /// `peer` is not asked any more, or, when only its session failed, not before a new one.
     pub(super) fn leave(&mut self, peer: Fingerprint, error: TransferError) {
-        let Some(source) = self
-            .active
-            .remove(&peer)
-            .or_else(|| self.partial.remove(&peer))
-        else {
+        let active = self.active.remove(&peer);
+        let holds_all = active.is_some() && !self.fetching.contains(&peer);
+        let Some(source) = active.or_else(|| self.partial.remove(&peer)) else {
             return;
         };
         self.announced.remove(&peer);
@@ -265,12 +266,16 @@ impl Crew {
             }
             _ => {
                 self.lost.insert(peer, source.link);
+                if holds_all {
+                    self.lost_holders.push(source.conn);
+                }
             }
         }
         self.left(peer, error);
     }
 
-    /// `peer` gave up its place in `active` because of `error`.
+    /// `peer` left, or is asked only for what it announces from now on, because of `error`. The
+    /// next waiting session takes a place it gave up.
     fn left(&mut self, peer: Fingerprint, error: TransferError) {
         debug!(%peer, error = %crate::text::error_chain(&error), "a peer left the fetch");
         self.last_peer = Some(peer);
@@ -279,13 +284,53 @@ impl Crew {
     }
 
     /// Whether an attempt with nobody left to ask may still get more by waiting: some device is
-    /// fetching the content, and no peer was turned away that a new attempt would ask again.
+    /// fetching the content, and a new attempt would find no better peer: none was turned away,
+    /// and no holder is still connected though its stream failed.
     pub(super) fn may_gain(&self) -> bool {
-        !self.fetching.is_empty() && self.refused.is_empty()
+        let connected = |holder: &Connection| holder.close_reason().is_none();
+        !self.fetching.is_empty()
+            && self.refused.is_empty()
+            && !self.lost_holders.iter().any(connected)
     }
 
     /// The error that ended the attempt once every peer left.
     pub(super) fn last_error(&mut self) -> TransferError {
         self.last_error.take().unwrap_or(TransferError::Incomplete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_peer::TestPeer;
+    use super::*;
+
+    /// A holder whose stream failed is asked again by the next attempt, so this one does not go
+    /// on with what slower devices still fetch; unless its connection is gone too. One of those
+    /// slower devices failing changes nothing for the others, nor does one without the content.
+    #[tokio::test]
+    async fn a_holder_still_connected_ends_the_wait() {
+        let holder = TestPeer::connect(1).await;
+        let slow = [TestPeer::connect(2).await, TestPeer::connect(3).await];
+        let without = TestPeer::connect(4).await;
+        let mut crew = Crew::new(mpsc::unbounded_channel().1, 4);
+        crew.join(holder.source.clone());
+        for slow in &slow {
+            crew.join(slow.source.clone());
+            let held = bao_tree::ChunkRanges::empty();
+            let fetching = TransferError::StillFetching { held };
+            crew.lacks(slow.source.peer, 0, false, BTreeSet::from([1]), fetching);
+        }
+        crew.leave(slow[0].source.peer, TransferError::Incomplete);
+        crew.join(without.source.clone());
+        let not_found = TransferError::Refused(BlocksRefusal::NotFound);
+        crew.lacks(without.source.peer, 0, false, BTreeSet::new(), not_found);
+        crew.leave(without.source.peer, TransferError::Incomplete);
+        assert!(crew.may_gain());
+
+        crew.leave(holder.source.peer, TransferError::Incomplete);
+        assert!(!crew.may_gain());
+        holder.conn.close(0u32.into(), b"gone");
+        holder.source.conn.closed().await;
+        assert!(crew.may_gain());
     }
 }

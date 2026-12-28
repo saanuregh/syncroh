@@ -139,7 +139,12 @@ impl Holding {
         }
     }
 
-    /// The content's outboard, once an attempt has got it ([`Holding::set_pairs`]).
+    /// Whether an attempt has got the content's outboard ([`Holding::set_pairs`]).
+    pub(super) fn has_outboard(&self) -> bool {
+        self.state().all_pairs
+    }
+
+    /// The content's outboard, once an attempt has got it.
     pub(super) fn outboard(&self) -> Option<Vec<u8>> {
         let known = {
             let state = self.state();

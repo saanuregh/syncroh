@@ -158,8 +158,8 @@ pub type ContentLocator = Arc<dyn Fn(&str, &[u8; 32]) -> Option<Located> + Send 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Located {
     At(ContentPlace),
-    /// The device is fetching it itself; a peer asking hears
-    /// [`BlocksRefusal::Fetching`](crate::protocol::BlocksRefusal::Fetching).
+    /// The device is fetching it itself: a peer gets what is there already, and hears
+    /// [`BlocksRefusal::Fetching`](crate::protocol::BlocksRefusal::Fetching) for the rest.
     Fetching,
 }
 

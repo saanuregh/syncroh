@@ -5,17 +5,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use syncroh_core::crypto::FINGERPRINT_LEN;
+use tokio::sync::mpsc;
 
 use super::super::queue::whole_pieces;
+use super::super::test_peer::{TestPeer, peer};
 use super::*;
 use crate::storage::{FolderSettings, MemFs, Storage};
 
 const GROUP: u64 = 64 * 1024;
-
-fn peer(n: u8) -> Fingerprint {
-    Fingerprint::from_bytes([n; FINGERPRINT_LEN])
-}
 
 /// Chunk ranges of 64 KiB groups `first..end`.
 fn groups(first: u64, end: u64) -> ChunkRanges {
@@ -177,6 +174,59 @@ fn a_leaving_peer_returns_the_pieces_only_it_held() {
         "piece 1 still has peer 2's request"
     );
     assert_eq!(queue.next_for(&peer(3), |_| false), Some(0));
+}
+
+/// Devices that still fetch the content are asked up to [`MAX_PEERS_PER_FETCH`] at once, also
+/// when one that announced a piece only now comes before those already asked.
+#[tokio::test]
+async fn four_fetching_peers_carry_requests_at_most() {
+    let mut peers = Vec::new();
+    for n in 1..=5 {
+        peers.push(TestPeer::connect(n).await);
+    }
+    let mut crew = Crew::new(mpsc::unbounded_channel().1, MAX_PEERS_PER_FETCH);
+    let announce = |crew: &mut Crew, of: &TestPeer, piece| {
+        let held = ChunkRanges::empty();
+        crew.join(of.source.clone());
+        crew.lacks(
+            of.source.peer,
+            9,
+            false,
+            BTreeSet::from([piece]),
+            TransferError::StillFetching { held },
+        );
+    };
+    let fs = MemFs::new();
+    let root = Path::new("/folder");
+    fs.user_create_dir(root, ".syncroh").unwrap();
+    let folder = fs.open_folder(root, FolderSettings::default()).unwrap();
+    let temp = folder.create_temp().unwrap();
+    let part = Arc::new(PartFile::new(temp, ChunkRanges::empty()));
+    let tree = BaoTree::new(10 * PIECE_BYTES, super::super::block_size());
+    let job = Job {
+        folder_id: "f".to_owned(),
+        content: [1; 32],
+        tree,
+        holding: None,
+    };
+    let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
+    let mut fetch = Requests {
+        job: &job,
+        part: &part,
+        queue: PieceQueue::new(&all, tree.chunks()),
+        tasks: JoinSet::new(),
+        open: HashMap::new(),
+        last: 0,
+    };
+
+    for (piece, later) in (1..).zip(&peers[1..]) {
+        announce(&mut crew, later, piece);
+    }
+    fetch.ask(&crew, &ChunkRanges::empty());
+    announce(&mut crew, &peers[0], 0);
+    fetch.ask(&crew, &ChunkRanges::empty());
+    let asked: BTreeSet<Fingerprint> = fetch.open.values().map(|open| open.peer).collect();
+    assert_eq!(asked, (2..=5).map(peer).collect());
 }
 
 /// Data that verified is never written over, and nothing is written once the file was taken

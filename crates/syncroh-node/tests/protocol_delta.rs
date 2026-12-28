@@ -182,6 +182,51 @@ async fn a_device_still_fetching_an_edit_tells_what_changed() {
     );
 }
 
+/// B's folder restarts in the middle of an edit, which drops the outboard it had. B gets it
+/// again with the next attempt, and so can give it to C as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_folder_gives_the_outboard_again() {
+    let setup = Setup::new().await;
+    let kept = setup.request.size - GROUP as u64;
+    setup.node_b.fetches(setup.request.content);
+    let fetch = |session: Session| {
+        let request = setup.request.clone();
+        tokio::spawn(async move { session.request_blocks("photos", &request).await })
+    };
+    let (session, relay) = setup.connect_through_x(None, false).await;
+    let interrupted = fetch(session);
+    let (asked, send) = relay.next().await.unwrap();
+    relay.relay(&asked, send).await;
+    let (asked, _unanswered) = relay.next().await.unwrap();
+    assert!(matches!(asked, Message::GetBlocks { .. }), "{asked:?}");
+    relay.downstream.close(0u32.into(), b"gone");
+    interrupted.await.unwrap().unwrap_err();
+    setup.node_b.transport.remove_folder("photos");
+    let folder = setup.node_b.folder.clone();
+    setup.node_b.transport.add_folder("photos", folder);
+
+    let (session, relay) = setup.connect_through_x(None, false).await;
+    let resumed = fetch(session);
+    let (asked, send) = relay.next().await.unwrap();
+    assert!(matches!(asked, Message::GetOutboard { .. }), "{asked:?}");
+    relay.relay(&asked, send).await;
+    let (asked, send) = relay.next().await.unwrap();
+    let (c_to_b, _b_side) = tokio::join!(
+        setup.node_c.connect(&setup.devices[1], &setup.node_b),
+        setup.node_b.accept_one()
+    );
+    let c_to_b = c_to_b.unwrap();
+    let waiting = c_to_b.request_blocks("photos", &setup.request).await;
+    assert!(
+        matches!(waiting, Err(TransferError::StillFetching { .. })),
+        "{waiting:?}"
+    );
+    relay.relay(&asked, send).await;
+    assert_eq!(resumed.await.unwrap().unwrap().resumed_from, kept);
+    let on_c = c_to_b.request_blocks("photos", &setup.request).await;
+    assert_eq!(on_c.unwrap().resumed_from, kept);
+}
+
 /// A peer that is still fetching an edit and cannot give the outboard yet is not asked for
 /// blocks: they would be the whole file. Once a part of the file came without the outboard, B
 /// does not wait for it, since two devices could wait for each other.

@@ -14,16 +14,17 @@
 //! members. Fetches start in an order of this device's own, so that devices missing the same
 //! files begin with different ones and then get the rest from each other. Every candidate is
 //! handed to the attempt; those past the limit wait there and take the place of a member that
-//! leaves, as does a member that connects while it runs. An attempt fails once every member in
-//! it left, or when it waits for a member to say what changed (`transfer.rs`). A member that
-//! answered "not found" stays out of later attempts until it says that it holds a part. A failed
-//! fetch is retried after a pause that doubles from [`FETCH_RETRY`] up to
-//! [`MAX_FETCH_RETRY`]. Once every connected member answered "not found", it waits for a new
-//! batch for its path or a member that has not answered so. A member's first session starts the
-//! pause and the failure count over, unless it answered "not found". After
-//! [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer holds the folder busy. Once
-//! every other member of the folder answered "not found", the fetch is given up and the planner
-//! gets `ApplyFailed` for its paths ([`Engine::fail_unfetchable`]).
+//! leaves, as does a member that connects while it runs. Members still fetching the content
+//! themselves give what they have, beside those. An attempt fails once every member in it left and
+//! waiting for the ones still fetching brings no more, or when it waits for a member to say what
+//! changed (`transfer.rs`). A member that answered "not found" stays out of later attempts until
+//! it says that it holds a part. A failed fetch is retried after a pause that doubles from
+//! [`FETCH_RETRY`] up to [`MAX_FETCH_RETRY`]. Once every connected member answered "not found", it
+//! waits for a new batch for its path or a member that has not answered so. A member's first
+//! session starts the pause and the failure count over, unless it answered "not found". After
+//! [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer holds the folder busy. Once every
+//! other member of the folder answered "not found", the fetch is given up and the planner gets
+//! `ApplyFailed` for its paths ([`Engine::fail_unfetchable`]).
 //!
 //! One fetched content serves every replace step that puts it at some path: each step copies
 //! it (`storage/steps.rs`). The content file is removed once the last step using it finished

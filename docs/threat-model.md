@@ -196,7 +196,7 @@ minutes when no other gives the outboard.
 One file may come in pieces from several peers that may read the folder (at most
 `MAX_PEERS_PER_FETCH` in `transfer/pieces.rs`). Each piece arrives as
 BLAKE3-verified groups against the content's root, and only verified groups are written. A peer
-whose data does not verify leaves the fetch and is not asked again during it; its pieces go
+whose data does not verify leaves the attempt and is not asked again in it; its pieces go
 back to the queue. When two copies of a piece are in flight, the first that verifies is
 written and the other is checked and dropped, never written over it. A dishonest peer can cost
 only bandwidth and time.
@@ -209,7 +209,7 @@ content's root again as it is served, so a part file damaged on disk is refused,
 On `syncroh/4` the device names those pieces
 (`Held`) to devices that may read the folder; the index already told them the file exists, so
 they learn only how far this device got. What a peer says it holds only decides whom to ask: a
-piece it claimed and then refused is not asked of it again during that fetch, and every block is
+piece it claimed and then refused is not asked of it again in that attempt, and every block is
 verified as usual. False claims can cost time, never content.
 
 ### The local web UI

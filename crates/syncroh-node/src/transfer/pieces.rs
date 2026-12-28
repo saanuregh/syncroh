@@ -23,11 +23,11 @@
 //! Devices fetching the same content at the same time share it. Each one serves the pieces it
 //! verified (`holding.rs`) and announces them to the folder's other devices ([`Message::Held`]),
 //! except to the one a piece came from. A peer that refuses because it is still fetching says
-//! which pieces it holds, and from then on is asked only for those it announced, and never again
-//! for one it claimed and refused. The devices known to fetch the content split its pieces among
-//! them ([`PieceQueue::share_out`]), and peers holding everything are asked first for pieces no
-//! other device announced, so that a single holder sends different pieces to different devices
-//! rather than the whole file to each.
+//! which pieces it holds, and for the rest of the attempt is asked only for those it announced,
+//! and not again for one it claimed and refused. The devices known to fetch the content split its
+//! pieces among them ([`PieceQueue::share_out`]), and peers holding everything are asked first for
+//! pieces no other device announced, so that a single holder sends different pieces to different
+//! devices rather than the whole file to each.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -167,7 +167,9 @@ struct Answer {
 /// requests still in flight ended, with the last one's error. A peer that leaves gets no new
 /// piece, but what its requests in flight bring and verifies is kept. While other devices
 /// fetch the content too, the fetch waits for more from them for [`FRAME_IDLE_TIMEOUT`] after
-/// the last piece it got; what they only say they hold does not extend that.
+/// the last piece it got; what they only say they hold does not extend that. It does not wait when
+/// a peer taken to hold everything left but is still connected, since a new attempt asks that one
+/// again.
 pub(super) async fn run(
     shared: &Shared,
     job: &Job,
@@ -254,10 +256,11 @@ impl Requests<'_> {
     /// still fetching the content themselves, at most [`MAX_PEERS_PER_FETCH`] of them, for
     /// what they announced, then those that hold everything.
     fn ask(&mut self, crew: &Crew, verified: &ChunkRanges) {
-        let mut busy = 0;
         for source in crew.partial.values() {
-            if busy == MAX_PEERS_PER_FETCH {
-                break;
+            let others = crew.partial.values();
+            let busy = others.filter(|other| self.in_flight(other) > 0).count();
+            if self.in_flight(source) == 0 && busy >= MAX_PEERS_PER_FETCH {
+                continue;
             }
             let Some(held) = crew.announced_by(&source.peer) else {
                 continue;
@@ -267,7 +270,6 @@ impl Requests<'_> {
                     !verified.is_superset(&piece_chunks(*piece, self.job.tree.chunks()))
                 })
             });
-            busy += usize::from(self.in_flight(source) > 0);
         }
         for source in crew.active.values() {
             self.ask_peer(source, false, verified, |queue| {
