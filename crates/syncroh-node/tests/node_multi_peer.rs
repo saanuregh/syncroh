@@ -26,6 +26,12 @@ const FOLDER: &str = "f";
 /// 16 pieces.
 const SIZE: usize = 16 << 20;
 const MIB: u64 = 1 << 20;
+/// How long a [`SlowNode`] sleeps at a time. Shorter sleeps let it keep up with the other holders
+/// on a busy machine; much longer ones make the test slow and flaky.
+const STALL: Duration = Duration::from_millis(200);
+/// The same for a source that has to send a whole copy, which at [`STALL`] takes longer than
+/// [`WAIT`] on the macOS runners.
+const SOURCE_STALL: Duration = Duration::from_millis(50);
 
 /// Deterministic bytes that do not compress (xorshift64*).
 fn content(seed: u64, len: usize) -> Vec<u8> {
@@ -175,8 +181,8 @@ async fn stop_all(nodes: impl IntoIterator<Item = Node>) {
     }
 }
 
-/// A node on a runtime of its own, whose only thread sleeps most of the time while `slow` is
-/// set: a device that serves far slower than the others.
+/// A node on a runtime of its own, whose only thread sleeps for `stall` most of the time while
+/// `slow` is set: a device that serves far slower than the others.
 struct SlowNode {
     node: Node,
     slow: Arc<AtomicBool>,
@@ -184,7 +190,7 @@ struct SlowNode {
 }
 
 impl SlowNode {
-    async fn start(device: &Device, cluster: &Cluster) -> SlowNode {
+    async fn start(device: &Device, cluster: &Cluster, stall: Duration) -> SlowNode {
         let store = Store::open(device.state_dir().join("index.redb")).unwrap();
         store.put_log_entries(&cluster.entries()).unwrap();
         drop(store);
@@ -200,12 +206,11 @@ impl SlowNode {
                 .unwrap();
             runtime.block_on(async move {
                 // Deliberately blocks the runtime's only thread: everything else on it runs
-                // in short gaps between the sleeps. Shorter sleeps let it keep up with the
-                // other holders on a busy machine; much longer ones make the test slow and flaky.
+                // in short gaps between the sleeps.
                 tokio::spawn(async move {
                     loop {
                         if throttle.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(200));
+                            std::thread::sleep(stall);
                         }
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
@@ -319,7 +324,7 @@ async fn endgame_copies_of_a_slow_peers_pieces_keep_the_file_whole() {
     let net = Net::new(141, 3, 0);
     let a = net.holders[0].start(&net.cluster).await.unwrap();
     let c = net.holders[1].start(&net.cluster).await.unwrap();
-    let slow = SlowNode::start(&net.holders[2], &net.cluster).await;
+    let slow = SlowNode::start(&net.holders[2], &net.cluster, STALL).await;
     introduce(&net.holders[0], &a, &net.holders[1], &c);
     introduce(&net.holders[0], &a, &net.holders[2], &slow.node);
     introduce(&net.holders[1], &c, &net.holders[2], &slow.node);
@@ -399,7 +404,7 @@ async fn copies_a_slow_source_sends(seed: u8, earlier: &Files, files: &Files) ->
     };
     a.write_config(&cluster.root_fp(), &[FOLDER]);
     write(earlier);
-    let source = SlowNode::start(a, &cluster).await;
+    let source = SlowNode::start(a, &cluster, SOURCE_STALL).await;
     let mut receivers = Vec::new();
     for device in [b, c] {
         device.write_config(&cluster.root_fp(), &[]);
@@ -482,7 +487,7 @@ async fn a_device_that_lacked_the_file_gives_it_later() {
     let big = content(8, SIZE);
     a.write(FOLDER, "big.bin", &big);
     let holds = |device: &Device| device.read(FOLDER, "big.bin").as_deref() == Some(&big[..]);
-    let source = SlowNode::start(&a, &cluster).await;
+    let source = SlowNode::start(&a, &cluster, STALL).await;
     let node_d = d.start(&cluster).await.unwrap();
     introduce(&d, &node_d, &a, &source.node);
     sync_until(&node_d, "D's copy", || holds(&d)).await;
