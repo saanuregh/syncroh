@@ -48,6 +48,7 @@ secret-service = { workspace = true, features = ["rt-async-io-crypto-rust"] }
 apple-native-keyring-store = { workspace = true, features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
+syncroh-windows.workspace = true
 windows-native-keyring-store.workspace = true
 
 [dev-dependencies]

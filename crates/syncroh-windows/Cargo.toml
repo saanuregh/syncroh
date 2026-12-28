@@ -1,0 +1,15 @@
+[package]
+name = "syncroh-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The only crate that calls the Windows API directly; the rest of the workspace denies `unsafe`.
+[lints.rust]
+unsafe_code = "allow"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

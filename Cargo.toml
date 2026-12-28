@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/syncroh-core", "crates/syncroh-node", "crates/syncroh"]
+members = [
+  "crates/syncroh-core",
+  "crates/syncroh-node",
+  "crates/syncroh",
+  "crates/syncroh-tray",
+  "crates/syncroh-mobile",
+  "crates/syncroh-windows",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +19,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 syncroh-core = { path = "crates/syncroh-core" }
 syncroh-node = { path = "crates/syncroh-node" }
+syncroh-windows = { path = "crates/syncroh-windows" }
 
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "metrics", "portmapper"] }
 iroh-mdns-address-lookup = "=0.6.1"
@@ -55,6 +63,12 @@ data-encoding = "=2.11.1"
 qrcode = { version = "=0.15.0", default-features = false }
 axum = { version = "=0.8.9", default-features = false }
 futures-util = { version = "=0.3.34", default-features = false }
+tray-icon = { version = "=0.29.0", default-features = false }
+winit = { version = "=0.30.13", default-features = false }
+notify-rust = "=4.19.1"
+uniffi = "=0.33.0"
+jni = "=0.22.5"
+windows-sys = "=0.101.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

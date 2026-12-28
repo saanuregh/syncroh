@@ -28,5 +28,8 @@ qrcode.workspace = true
 rustix = { workspace = true, features = ["termios"] }
 sd-notify.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+syncroh-windows.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

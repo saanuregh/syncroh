@@ -1,0 +1,31 @@
+[package]
+name = "syncroh-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+# UniFFI's generated exports and iroh's Android setup need `unsafe`; the rest of the workspace
+# denies it.
+[lints.rust]
+unsafe_code = "allow"
+
+[dependencies]
+syncroh-node.workspace = true
+keyring-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+iroh.workspace = true
+jni.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
