@@ -49,7 +49,7 @@ async fn copies_a_slow_source_sends(
     let cluster = Cluster::new(&all, &[(FOLDER, &all)]);
     let write = |files: &Files| {
         for (path, bytes) in files {
-            a.write(FOLDER, path, bytes);
+            a.save(FOLDER, path, bytes);
         }
     };
     let holds = |device: &Device, files: &Files| {
@@ -216,7 +216,7 @@ async fn an_edit_crosses_a_chain_as_what_changed() {
     sync_until(&node_c, "C's older copy", || holds(&c, &older)).await;
     sync_until(&node_b, "B's older copy", || holds(&b, &older)).await;
 
-    a.write(FOLDER, "big.bin", &newer);
+    a.save(FOLDER, "big.bin", &newer);
     sync(&source.node).await;
     source.set_slow(true);
     let before = sent(&node_c);

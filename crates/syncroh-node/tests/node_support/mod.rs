@@ -170,6 +170,15 @@ impl Device {
         std::fs::write(file, bytes).unwrap();
     }
 
+    /// [`Device::write`] in one step, as many programs save a file. A scan can catch a file
+    /// written in place while it is empty; that version then reaches the other devices, which have
+    /// nothing left to reuse for the finished one.
+    pub fn save(&self, folder: &str, path: &str, bytes: &[u8]) {
+        let new = self.dir.path().join("being-saved");
+        std::fs::write(&new, bytes).unwrap();
+        std::fs::rename(new, self.folder(folder).join(path)).unwrap();
+    }
+
     pub fn read(&self, folder: &str, path: &str) -> Option<Vec<u8>> {
         std::fs::read(self.folder(folder).join(path)).ok()
     }

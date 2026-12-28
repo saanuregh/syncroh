@@ -58,7 +58,7 @@ async fn start_speaking(device: &Device, cluster: &Cluster, newest: Version) -> 
         .unwrap()
 }
 
-/// `from` writes `bytes` at `path`; `to` syncs until it holds them. Returns the bytes `to`
+/// `from` saves `bytes` at `path`; `to` syncs until it holds them. Returns the bytes `to`
 /// received meanwhile.
 async fn send_file(
     (from, from_node): (&Device, &Node),
@@ -67,7 +67,7 @@ async fn send_file(
     bytes: &[u8],
 ) -> u64 {
     let before = received(to_node);
-    from.write("f", path, bytes);
+    from.save("f", path, bytes);
     sync(from_node).await;
     sync_until(to_node, path, || {
         to.read("f", path).as_deref() == Some(bytes)
