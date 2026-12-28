@@ -51,10 +51,10 @@ async fn two_nodes(seed: u8, folders: &[&str]) -> (Device, Node, Device, Node) {
     (a, node_a, b, node_b)
 }
 
-/// A writes `path` in `folder` and both nodes sync until B holds it.
+/// A saves `path` in `folder` and both nodes sync until B holds it.
 async fn share(a: &Device, node_a: &Node, b: &Device, node_b: &Node, folder: &str, path: &str) {
     let bytes = content(7);
-    a.write(folder, path, &bytes);
+    a.save(folder, path, &bytes);
     sync(node_a).await;
     sync_until(node_b, "the first copy", || {
         b.read(folder, path).as_deref() == Some(&bytes[..])
@@ -103,7 +103,7 @@ async fn a_duplicate_in_another_folder_is_copied_locally() {
     share(&a, &node_a, &b, &node_b, "one", "a.bin").await;
 
     let before = received(&node_b);
-    a.write("two", "copy.bin", &content(7));
+    a.save("two", "copy.bin", &content(7));
     sync(&node_a).await;
     sync_until(&node_b, "the duplicate", || {
         b.read("two", "copy.bin").as_deref() == Some(&content(7)[..])
@@ -138,7 +138,7 @@ async fn content_from_a_folder_with_fewer_readers_is_fetched() {
     share(&a, &node_a, &b, &node_b, "private", "a.bin").await;
 
     let before = received(&node_b);
-    a.write("shared", "copy.bin", &content(7));
+    a.save("shared", "copy.bin", &content(7));
     sync(&node_a).await;
     sync_until(&node_b, "the shared copy", || {
         b.read("shared", "copy.bin").as_deref() == Some(&content(7)[..])
@@ -169,7 +169,7 @@ async fn trashed_content_is_reused() {
     delete_then_add_again(&a, &node_a, &b, &node_b).await;
 
     let before = received(&node_b);
-    a.write("f", "back.bin", &content(7));
+    a.save("f", "back.bin", &content(7));
     sync(&node_a).await;
     sync_until(&node_b, "the re-added file", || {
         b.read("f", "back.bin").as_deref() == Some(&content(7)[..])
@@ -195,7 +195,7 @@ async fn a_corrupted_local_copy_falls_back_to_the_network() {
     std::fs::write(&data, &corrupted).unwrap();
 
     let before = received(&node_b);
-    a.write("f", "back.bin", &content(7));
+    a.save("f", "back.bin", &content(7));
     sync(&node_a).await;
     sync_until(&node_b, "the re-added file", || {
         b.read("f", "back.bin").as_deref() == Some(&content(7)[..])
