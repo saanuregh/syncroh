@@ -225,6 +225,10 @@
           homeManager = home-manager.nixosModules.home-manager;
           module = self.homeManagerModules.syncroh;
         };
+        syncroh-service = import ./nix/vm-service.nix {
+          inherit pkgs;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+        };
       });
 
       devShells = forAllSystems (

@@ -13,8 +13,8 @@ use clap::{Args, Parser, Subcommand};
     name = "syncroh",
     version,
     about = "Post-quantum peer-to-peer folder sync",
-    after_help = "Every command except `init`, `device keygen` and `config check` talks to the \
-                  running daemon (`syncroh run`) over its local socket; `device key` reads the \
+    after_help = "Every command except `init`, `service`, `device keygen` and `config check` talks \
+                  to the running daemon (`syncroh run`) over its local socket; `device key` reads the \
                   key itself when no daemon runs."
 )]
 pub struct Cli {
@@ -55,7 +55,14 @@ pub enum Command {
         cluster_name: String,
     },
     /// Run the daemon: sync folders and serve the local API
-    Run,
+    Run {
+        /// Write the log to a new file in this directory each day, keeping 7, instead of to
+        /// stderr or the journal
+        #[arg(long, value_name = "DIR")]
+        log_dir: Option<PathBuf>,
+    },
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Show this device, its peers and folders
     Status {
         /// Also list each folder's held deletes, unsent, waiting and out-of-sync edits in detail
@@ -97,6 +104,25 @@ pub enum Command {
     Trash(TrashCommand),
     #[command(subcommand)]
     Store(StoreCommand),
+}
+
+/// Run the daemon in the background whenever you are logged in: a systemd user service on
+/// Linux, a launchd agent on macOS
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Start the daemon now and at every login, with the --config, --state-dir and --socket
+    /// given here; run it again to change them
+    Install,
+    /// Stop the daemon and remove the service; your folders, config, keys and state stay
+    Uninstall,
+    /// Start the installed service
+    Start,
+    /// Stop the daemon until the next login or `service start`
+    Stop,
+    /// Stop the daemon and start it again
+    Restart,
+    /// Show whether the service is installed, who installed it, and whether it runs
+    Status,
 }
 
 /// Devices in the cluster

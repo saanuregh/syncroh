@@ -7,24 +7,40 @@
 //! gracefully; SIGHUP, or a change to `syncroh.toml` seen by a debounced file watcher,
 //! re-reads it (decision 19). Logs go to journald when systemd connected
 //! stderr to the journal (`JOURNAL_STREAM` names stderr's device and inode; a child that
-//! inherited the variable but redirected stderr logs to stderr), otherwise to stderr;
-//! `SYNCROH_LOG` sets the level (error, warn, info, debug or trace; info by default).
+//! inherited the variable but redirected stderr logs to stderr), otherwise to stderr; with
+//! `--log-dir`, to daily files instead, for launchd, which keeps no log. `SYNCROH_LOG`
+//! sets the level (error, warn, info, debug or trace; info by default).
 
+use std::path::Path;
 #[cfg(unix)]
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use tracing::error;
 use tracing::level_filters::LevelFilter;
 #[cfg(unix)]
 use tracing::{info, warn};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::paths::Paths;
 
-pub fn run(paths: &Paths) -> Result<()> {
-    init_logging();
+/// How many daily files `--log-dir` keeps.
+const LOG_FILES: usize = 7;
+
+pub fn run(paths: &Paths, log_dir: Option<&Path>) -> Result<()> {
+    init_logging(log_dir)?;
+    let result = run_daemon(paths);
+    // The caller prints it to stderr, which nobody sees when the log goes to files.
+    if let (Some(_), Err(error)) = (log_dir, &result) {
+        error!("{error:#}");
+    }
+    result
+}
+
+fn run_daemon(paths: &Paths) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -32,16 +48,22 @@ pub fn run(paths: &Paths) -> Result<()> {
     runtime.block_on(daemon(paths))
 }
 
-fn init_logging() {
+fn init_logging(log_dir: Option<&Path>) -> Result<()> {
     let level = std::env::var("SYNCROH_LOG")
         .ok()
         .and_then(|level| level.parse::<LevelFilter>().ok())
         .unwrap_or(LevelFilter::INFO);
-    let journald = stderr_is_journal()
+    let files = log_dir.map(open_log).transpose()?.map(|writer| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(writer)
+            .with_filter(level)
+    });
+    let journald = (files.is_none() && stderr_is_journal())
         .then(|| tracing_journald::layer().ok())
         .flatten()
         .map(|layer| layer.with_filter(level));
-    let stderr = journald.is_none().then(|| {
+    let stderr = (files.is_none() && journald.is_none()).then(|| {
         tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .with_filter(level)
@@ -49,7 +71,35 @@ fn init_logging() {
     tracing_subscriber::registry()
         .with(journald)
         .with(stderr)
+        .with(files)
         .init();
+    if log_dir.is_some() {
+        // A panic is printed to stderr too.
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            error!("{panic}");
+            print(panic);
+        }));
+    }
+    Ok(())
+}
+
+/// Opens today's `syncroh.log.<date>` (UTC) in `dir`, created for the owner only: the log names
+/// the user's files.
+fn open_log(dir: &Path) -> Result<RollingFileAppender> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .with_context(|| format!("creating the log directory {}", dir.display()))?;
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("syncroh.log")
+        .max_log_files(LOG_FILES)
+        .build(dir)
+        .with_context(|| format!("opening the log in {}", dir.display()))
 }
 
 /// Whether `JOURNAL_STREAM` (`<device>:<inode>`) is stderr, as systemd's documentation asks
@@ -145,7 +195,7 @@ const CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// watcher (it failed to start) the daemon still reloads on SIGHUP.
 #[cfg(unix)]
 fn watch_config(
-    config: &std::path::Path,
+    config: &Path,
 ) -> (
     Option<
         notify_debouncer_full::Debouncer<
@@ -189,7 +239,7 @@ fn watch_config(
     for name in &names {
         let dir = match name.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => std::path::Path::new("."),
+            _ => Path::new("."),
         };
         if let Err(error) = debouncer.watch(dir, RecursiveMode::NonRecursive) {
             warn!(%error, dir = %dir.display(), "not watching for config changes");

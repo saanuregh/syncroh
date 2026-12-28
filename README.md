@@ -40,7 +40,7 @@ On the first machine:
 
 ```sh
 syncroh init                # creates the cluster; shows 24 recovery words once
-syncroh run &               # the daemon; or run it under your service manager
+syncroh run &               # the daemon; `syncroh service install` runs it at every login instead
 syncroh folder add photos ~/Photos
 ```
 
@@ -74,6 +74,29 @@ holds.
 
 With relays off (`[network] relays = "none"`), the inviting machine must accept inbound UDP on
 the invite's random port as well as on the sync port.
+
+### Run at login
+
+On NixOS or with Home Manager, use the modules below (`services.syncroh`) instead; `install` refuses
+a syncroh from the Nix store. Elsewhere, once `syncroh.toml` exists, stop a daemon you started by
+hand and run:
+
+```sh
+syncroh service install     # start now, at every login, and again after a crash
+syncroh service status      # installed, by whom, and running
+syncroh service stop        # until the next login; also: start, restart
+syncroh service uninstall   # your folders, config, keys and state stay
+```
+
+- Linux: a systemd user unit, `~/.config/systemd/user/syncroh.service`; logs are in
+  `journalctl --user -u syncroh`. To run without a login, turn on lingering
+  (`loginctl enable-linger`).
+- macOS: a launchd agent in `~/Library/LaunchAgents`; logs are in `logs/` in the state directory, one
+  file a day, kept for 7 days (`syncroh run --log-dir`).
+- The service does not see your shell's environment variables. Give `--config`, `--state-dir` or
+  `--socket` to `install` when you use other paths, and to the other commands as well.
+- `install` and `uninstall` never touch a service that something else set up. Run `install` again
+  after moving the binary or to change the paths.
 
 ### Without an invite
 
@@ -140,9 +163,9 @@ Keyboard: `/` or Ctrl+K opens the command palette, `?` lists the keys.
 ### Platforms
 
 Linux is supported. macOS builds and passes the test suite in CI; its socket path may be at
-most 103 bytes. Windows only compiles: the daemon, `init`, folders, key files and hidden word
-prompts refuse with "not supported on this platform yet". The `cross` dev shell checks both from
-Linux (see Development).
+most 103 bytes. Windows compiles, and CI runs the tests there that need no Unix feature, but it is
+not usable yet: the daemon, `init`, folders, key files and hidden word prompts refuse to run. The
+`cross` dev shell checks both from Linux (see Development).
 
 ## Headless setup on NixOS
 
@@ -306,6 +329,7 @@ nix build .#checks.x86_64-linux.syncroh-tpm         # TPM-sealed device key in a
 nix build .#checks.x86_64-linux.syncroh-keychain    # device key in a GNOME keyring
 nix build .#checks.x86_64-linux.syncroh-pairing     # two VMs pair with an invite link
 nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager user service
+nix build .#checks.x86_64-linux.syncroh-service     # `syncroh service` with the real systemd
 nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links: two holders beat one, two receivers share
 # cargo check for macOS and Windows; zig compiles the C code in build scripts
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do

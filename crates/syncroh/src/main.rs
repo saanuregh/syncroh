@@ -23,6 +23,7 @@ mod invite;
 mod paths;
 mod proposals;
 mod root;
+mod service;
 mod spec_dir;
 mod status;
 mod words;
@@ -59,7 +60,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             name.as_deref(),
             &cluster_name,
         ),
-        Command::Run => daemon::run(&paths),
+        Command::Run { log_dir } => daemon::run(&paths, log_dir.as_deref()),
+        Command::Service(command) => service::service(&cli.paths, &paths, command),
         Command::Status { verbose, watch } => status::status(&paths, verbose, watch),
         Command::Sync => commands::sync(&paths),
         Command::Pause => commands::set_paused(&paths, true),
