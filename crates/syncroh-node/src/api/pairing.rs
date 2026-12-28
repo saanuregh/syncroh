@@ -21,7 +21,7 @@ pub(super) async fn invite(node: &Arc<Node>, name: &str, folders: &[String]) -> 
     Ok(Reply::Invite {
         link: invite.link,
         words: invite.words.iter().map(|word| (*word).to_owned()).collect(),
-        root: fingerprint_text(&node.pinned_root()),
+        root: fingerprint_text(&invite.root),
         expires_s: invite
             .expires_at
             .duration_since(UNIX_EPOCH)

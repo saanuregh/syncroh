@@ -127,6 +127,7 @@ impl Shared {
                 heads: log.heads(),
                 hashes: Arc::new(log.held_hashes()),
                 refused_late: None,
+                head_root: Some(log.head_root()),
             };
             (Some(log), trust)
         };
@@ -169,6 +170,11 @@ impl Shared {
     /// fingerprint, which no key has, so nothing verifies from it or binds it.
     pub(crate) fn root(&self) -> Fingerprint {
         self.cluster().map_or_else(unpinned, |cluster| cluster.root)
+    }
+
+    /// The root on the log head's branch, or the pinned root before enrollment.
+    pub(crate) fn head_root(&self) -> Fingerprint {
+        self.trust().head_root.unwrap_or_else(|| self.root())
     }
 
     pub(crate) fn cluster_id(&self) -> Fingerprint {
@@ -430,7 +436,12 @@ impl Shared {
             ..LogUpdate::default()
         };
         let refused_late = log.refused_late();
-        if !update.spec_changed && !update.heads_changed && refused_late == old.refused_late {
+        let head_root = Some(log.head_root());
+        if !update.spec_changed
+            && !update.heads_changed
+            && refused_late == old.refused_late
+            && head_root == old.head_root
+        {
             return (update, Ok(()));
         }
         let hashes = Arc::new(log.held_hashes());
@@ -447,6 +458,7 @@ impl Shared {
             heads,
             hashes,
             refused_late,
+            head_root,
         });
         (update, result)
     }

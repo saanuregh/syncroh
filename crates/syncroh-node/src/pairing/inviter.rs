@@ -95,14 +95,16 @@ impl Node {
         if self.network().relays != Relays::Disabled {
             let _ = tokio::time::timeout(RELAY_WAIT, endpoint.online()).await;
         }
+        let root = self.head_root();
         let link = InviteLink {
             secret,
-            root: self.pinned_root(),
+            root,
             addr: endpoint.addr(),
         };
         let invite = Invite {
             link: link.to_link().map_err(PairingError::Link)?,
             words: link.secret.to_words(),
+            root,
             expires_at: SystemTime::now() + pairing.lifetime,
         };
         drop(link);
@@ -418,7 +420,7 @@ async fn check_joiner(joiner: Joiner, incoming: Incoming) -> Result<Option<Prove
         };
         let offer = PairOffer {
             inviter_public: node.signing_key().public(),
-            root: cluster.root,
+            root: node.head_root(),
             cluster_id: cluster.id,
         };
         (offer, node.device())

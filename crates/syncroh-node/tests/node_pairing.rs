@@ -502,3 +502,78 @@ async fn a_reload_after_a_join_needs_no_restart() {
     node_b.stop().await.unwrap();
     stop(node_a).await;
 }
+
+/// After `root rotate`, an inviter still pinned to the old root creates invites with the
+/// rotated root and the cluster ID, so the new device pins the current root and enrolls
+/// without a stale-root warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invite_after_root_rotation_uses_new_root_without_restart() {
+    let (a, b, c) = (
+        Device::new("a", 11),
+        Device::new("b", 12),
+        Device::new("c", 13),
+    );
+    let (cluster, node_a) = admin(&a).await;
+    let old_root = cluster.root_fp();
+
+    let plan = node_a.rotation_plan().await.unwrap();
+    let new_root_key = SigningKey::from_seed(&Seed::from_bytes(&[88; 32]), "root").unwrap();
+    let new_root = new_root_key.public().fingerprint();
+    let mut rotation = Entry::new(
+        plan.head,
+        EntryBody::RootRotate {
+            new_root: new_root_key.public(),
+        },
+    );
+    rotation.sign(&cluster.root).unwrap();
+    rotation.sign(&new_root_key).unwrap();
+    node_a.apply_rotation(rotation).await.unwrap();
+    assert_eq!(node_a.pinned_root(), old_root);
+
+    // Link join: carries and pins the new root, keeps the genesis root as cluster ID.
+    let node_b = newcomer(&b, &["docs"]).await;
+    let invite_b = invite(&node_a, "b", &["docs"]).await;
+    assert_eq!(invite_b.root, new_root);
+    let parsed = InviteLink::parse(&invite_b.link).unwrap();
+    assert_eq!(
+        parsed.root, new_root,
+        "invite link must carry the rotated root"
+    );
+    let JoinResult::Joined { root, outcome } = join_link(&node_b, &invite_b.link).await.unwrap()
+    else {
+        panic!("a link join asked for confirmation");
+    };
+    assert_eq!(root, new_root);
+    assert_eq!(outcome, JoinOutcome::Added);
+    let config = std::fs::read_to_string(b.config_path()).unwrap();
+    assert!(
+        config.contains(&format!("root = \"sha384:{new_root}\"")),
+        "{config}"
+    );
+    assert!(
+        config.contains(&format!("id = \"sha384:{old_root}\"")),
+        "{config}"
+    );
+    eventually("b enrolls from the rotated root", || enrolled(&node_b)).await;
+    assert_eq!(node_b.pinned_root(), new_root);
+
+    // Words join: PairOffer offers the rotated root and the genesis cluster ID.
+    let node_c = newcomer(&c, &["docs"]).await;
+    let invite_c = invite(&node_a, "c", &["docs"]).await;
+    let secret = InviteSecret::from_words(&invite_c.words).unwrap();
+    let addr = InviteLink::parse(&invite_c.link).unwrap().addr;
+    let JoinResult::ConfirmRoot {
+        root, cluster_id, ..
+    } = node_c.join(secret, None, Some(addr)).await.unwrap()
+    else {
+        panic!("a words join did not ask to confirm the root");
+    };
+    assert_eq!(root, new_root);
+    assert_eq!(cluster_id, old_root);
+    node_c.confirm_join(new_root).await.unwrap();
+    eventually("c enrolls from the rotated root", || enrolled(&node_c)).await;
+
+    node_c.stop().await.unwrap();
+    node_b.stop().await.unwrap();
+    stop(node_a).await;
+}

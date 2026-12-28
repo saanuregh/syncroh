@@ -61,6 +61,8 @@ pub const CONFIRM_WITHIN: Duration = Duration::from_secs(2 * 60);
 pub struct Invite {
     pub link: String,
     pub words: [&'static str; INVITE_WORD_COUNT],
+    /// The cluster root fingerprint the invite pins and offers.
+    pub root: Fingerprint,
     pub expires_at: SystemTime,
 }
 

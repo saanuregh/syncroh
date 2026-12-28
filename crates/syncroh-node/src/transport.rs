@@ -418,6 +418,11 @@ impl Transport {
         self.shared.root()
     }
 
+    /// The root on the log head's branch, or the pinned root before enrollment.
+    pub fn head_root(&self) -> Fingerprint {
+        self.shared.head_root()
+    }
+
     /// The cluster ID that hellos, acknowledgements and batch signatures bind; zero before a
     /// root is pinned, when no folder runs.
     pub fn cluster_id(&self) -> Fingerprint {

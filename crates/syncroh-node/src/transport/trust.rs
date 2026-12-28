@@ -26,6 +26,8 @@ pub(crate) struct Trust {
     /// A late entry the log refused ([`Log::refused_late`]); cluster changes are frozen
     /// while there is one.
     pub(crate) refused_late: Option<LogHash>,
+    /// The root on the head's branch ([`Log::head_root`]); `None` before enrollment.
+    pub(crate) head_root: Option<Fingerprint>,
 }
 
 impl Trust {
@@ -73,6 +75,7 @@ pub(crate) fn unenrolled_trust() -> Result<Trust, SessionError> {
         heads: Vec::new(),
         hashes: Arc::default(),
         refused_late: None,
+        head_root: None,
     })
 }
 

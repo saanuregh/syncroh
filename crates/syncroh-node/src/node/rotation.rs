@@ -37,6 +37,13 @@ impl Node {
         self.transport.root()
     }
 
+    /// The root on the membership log head's branch, or [`Node::pinned_root`] before
+    /// enrollment. Differs from `pinned_root` after a rotation until this device re-pins and
+    /// restarts.
+    pub fn head_root(&self) -> Fingerprint {
+        self.transport.head_root()
+    }
+
     /// Checks that a rotation can be appended now and names what to sign.
     pub async fn rotation_plan(&self) -> Result<RotationPlan, NodeError> {
         let gate = self.version_gate(ROTATION_VERSION);
