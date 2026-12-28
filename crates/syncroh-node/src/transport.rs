@@ -62,7 +62,7 @@ pub use discovery::{BindEndpointError, NetworkConfig, Relays, bind_endpoint, bin
 pub use proposals::Submitted;
 pub use session::Session;
 pub(crate) use session::exporter_with;
-pub(crate) use shared::Shared;
+pub(crate) use shared::{LogUpdate, Shared};
 
 /// The only key-exchange group accepted between syncroh devices (decision 9).
 pub const DEVICE_KX_GROUP: NamedGroup = NamedGroup::MLKEM1024;
@@ -183,6 +183,9 @@ pub enum SessionEvent {
     /// Log entries from a peer changed the effective spec (for `Event::SpecChanged`). Not sent
     /// for [`Transport::reload_log`], whose caller made the change.
     LogChanged { spec: EffectiveSpec },
+    /// Cluster state changed without changing the effective spec: a proposal arrived, a root
+    /// rotated, a snapshot landed, or a fork or refused late entry froze changes.
+    ClusterChanged,
     /// A batch whose signature verified, from a peer that may read its folder. `stored` is the
     /// store's answer: a [`BatchOutcome::Conflict`] was not stored.
     RemoteBatch {

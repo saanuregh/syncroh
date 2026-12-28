@@ -488,12 +488,20 @@ impl Node {
             Ok(vec![log.append(body, &key)?])
         };
         let (mut entries, update) = self.transport.append_own(build).await?;
+        self.notify_log_update(update);
+        let entry = entries.pop().expect("build returns the appended entry");
+        Ok(entry)
+    }
+
+    /// Tells the event loop when an own log change altered the spec, or sends `Event::Cluster`
+    /// directly when only heads or the freeze state changed (rotations, snapshots, merges).
+    pub(super) fn notify_log_update(&self, update: crate::transport::LogUpdate) {
         if update.spec_changed {
             let spec = self.transport.spec();
             let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
+        } else if update.heads_changed || update.refused_changed {
+            let _ = self.events.send(crate::api::Event::Cluster);
         }
-        let entry = entries.pop().expect("build returns the appended entry");
-        Ok(entry)
     }
 
     /// Finishes running steps, saves every folder's state, closes the endpoint and waits

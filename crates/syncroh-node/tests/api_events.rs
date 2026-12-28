@@ -209,3 +209,77 @@ async fn idle_subscriber_does_not_block_other_connections() {
     drop(idle);
     served.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proposal_rotation_and_snapshot_send_cluster_events() {
+    let (a, b) = (Device::new("a", 46), Device::new("b", 47));
+    let mut cluster = Cluster::with_admins(
+        1,
+        &[a.member(), b.member()],
+        &[("photos", &["a", "b"])],
+        &[("a", &a), ("b", &b)],
+    );
+    let mut two = cluster.log.head_spec();
+    two.approvals = 2;
+    cluster.log.apply(two, &cluster.root).unwrap();
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    b.write_config(&cluster.root_fp(), &["photos"]);
+    let served_a = serve(&a, a.start(&cluster).await.unwrap()).await;
+    let served_b = serve(&b, b.start(&cluster).await.unwrap()).await;
+    introduce(&a, &served_a.node, &b, &served_b.node);
+    sync(&served_a.node).await;
+    sync(&served_b.node).await;
+
+    // Creating and receiving an open proposal both emit Event::Cluster.
+    let sub_a = drain(subscribe(&served_a.socket).await).await;
+    let sub_b = drain(subscribe(&served_b.socket).await).await;
+    let mut proposed = served_a.node.log().await.unwrap().head_spec();
+    proposed.folders.push(FolderEntry {
+        id: "docs".to_owned(),
+        devices: vec!["a".to_owned(), "b".to_owned()],
+        groups: Vec::new(),
+        receive_only: Vec::new(),
+        send_only: Vec::new(),
+    });
+    let syncroh_node::node::ApplyOutcome::Proposed(proposal, _) =
+        served_a.node.apply_or_propose(proposed).await.unwrap()
+    else {
+        panic!("expected a proposal with approvals = 2");
+    };
+    let sub_a = wait_for(sub_a, Event::Cluster).await;
+    let sub_b = wait_for(sub_b, Event::Cluster).await;
+
+    // Approve so the head moves cleanly before rotating.
+    served_b.node.approve(proposal.id().unwrap()).await.unwrap();
+    let sub_a = wait_for(sub_a, Event::Cluster).await;
+    let sub_b = wait_for(sub_b, Event::Cluster).await;
+    let sub_a = drain(sub_a).await;
+    let sub_b = drain(sub_b).await;
+
+    // Root rotation emits Event::Cluster on both the author and peers.
+    let plan = served_a.node.rotation_plan().await.unwrap();
+    let new_root = SigningKey::from_seed(&Seed::from_bytes(&[91; 32]), "root").unwrap();
+    let mut rotation = Entry::new(
+        plan.head,
+        EntryBody::RootRotate {
+            new_root: new_root.public(),
+        },
+    );
+    rotation.sign(&cluster.root).unwrap();
+    rotation.sign(&new_root).unwrap();
+    served_a.node.apply_rotation(rotation).await.unwrap();
+    let sub_a = wait_for(sub_a, Event::Cluster).await;
+    let sub_b = wait_for(sub_b, Event::Cluster).await;
+    let sub_a = drain(sub_a).await;
+    let sub_b = drain(sub_b).await;
+
+    // Snapshot emits Event::Cluster on both the author and peers.
+    let mut snap = served_a.node.snapshot_plan().await.unwrap().entry;
+    snap.sign(&new_root).unwrap();
+    served_a.node.apply_snapshot(snap).await.unwrap();
+    let _sub_a = wait_for(sub_a, Event::Cluster).await;
+    let _sub_b = wait_for(sub_b, Event::Cluster).await;
+
+    served_b.stop().await;
+    served_a.stop().await;
+}

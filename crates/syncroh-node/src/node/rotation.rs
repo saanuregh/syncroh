@@ -13,7 +13,6 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::{Entry, EntryBody, Log, LogError, LogHash, ROTATION_VERSION};
 
 use super::admin::extend;
-use super::control::Control;
 use super::{Node, NodeError};
 use crate::config::Config;
 use crate::store::Store;
@@ -74,10 +73,7 @@ impl Node {
             Ok(vec![rotation])
         };
         let (_, update) = self.transport.append_own(build).await?;
-        if update.spec_changed {
-            let spec = self.transport.spec();
-            let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
-        }
+        self.notify_log_update(update);
         Ok(entry)
     }
 

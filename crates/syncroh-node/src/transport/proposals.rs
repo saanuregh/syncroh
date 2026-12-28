@@ -125,7 +125,10 @@ impl Shared {
         let (update, taken) = blocking(move || worker.take_proposal(proposal, now_s())).await;
         self.log_updated(update, true).await;
         match taken {
-            Ok(Admitted::Open(proposal, _)) => self.send_proposal(&proposal, Some(peer), false),
+            Ok(Admitted::Open(proposal, _)) => {
+                self.send_proposal(&proposal, Some(peer), false);
+                self.emit(super::SessionEvent::ClusterChanged).await;
+            }
             Ok(Admitted::Complete(_) | Admitted::Unchanged) => {}
             Err(SessionError::Store(error)) => return Err(error.into()),
             Err(error) => debug!(

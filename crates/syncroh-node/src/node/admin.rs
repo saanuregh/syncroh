@@ -11,7 +11,6 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::{Accepted, Entry, EntryBody, Log, LogHash, check_base};
 use syncroh_core::spec::ClusterSpec;
 
-use super::control::Control;
 use super::rotation::{gate_below, stored_log};
 use super::{Node, NodeError};
 use crate::transport::blocking;
@@ -130,10 +129,7 @@ impl Node {
             Ok(appended)
         };
         let (appended, update) = self.transport.append_own(build).await?;
-        if update.spec_changed {
-            let spec = self.transport.spec();
-            let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
-        }
+        self.notify_log_update(update);
         Ok(appended)
     }
 }

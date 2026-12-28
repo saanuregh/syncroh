@@ -47,6 +47,8 @@ pub(crate) const MAX_ENROLLMENT_SETUPS: usize = 4;
 pub(crate) struct LogUpdate {
     pub(crate) spec_changed: bool,
     pub(crate) heads_changed: bool,
+    /// `refused_late` changed (a late entry for pruned history froze or unfroze cluster changes).
+    pub(crate) refused_changed: bool,
     /// Some entry was placed in the log, stored now or before; late entries the log cannot
     /// check are not.
     pub(crate) placed: bool,
@@ -430,16 +432,17 @@ impl Shared {
         let old = self.trust();
         let heads = log.heads();
         let spec = log.current_spec();
+        let refused_late = log.refused_late();
+        let head_root = Some(log.head_root());
         let update = LogUpdate {
             spec_changed: spec != old.spec,
             heads_changed: heads != old.heads,
+            refused_changed: refused_late != old.refused_late,
             ..LogUpdate::default()
         };
-        let refused_late = log.refused_late();
-        let head_root = Some(log.head_root());
         if !update.spec_changed
             && !update.heads_changed
-            && refused_late == old.refused_late
+            && !update.refused_changed
             && head_root == old.head_root
         {
             return (update, Ok(()));
@@ -467,7 +470,7 @@ impl Shared {
     /// closes sessions with devices the spec no longer lists and pushes new heads to the rest,
     /// and drops the acknowledgements of devices no longer members.
     pub(crate) async fn log_updated(&self, update: LogUpdate, from_peer: bool) {
-        if !update.spec_changed && !update.heads_changed {
+        if !update.spec_changed && !update.heads_changed && !update.refused_changed {
             return;
         }
         if update.spec_changed {
@@ -486,11 +489,15 @@ impl Shared {
                 let _ = link.push(Message::LogHeads { heads });
             }
         }
-        if update.spec_changed && from_peer {
-            self.emit(SessionEvent::LogChanged {
-                spec: trust.spec.clone(),
-            })
-            .await;
+        if from_peer {
+            if update.spec_changed {
+                self.emit(SessionEvent::LogChanged {
+                    spec: trust.spec.clone(),
+                })
+                .await;
+            } else {
+                self.emit(SessionEvent::ClusterChanged).await;
+            }
         }
     }
 

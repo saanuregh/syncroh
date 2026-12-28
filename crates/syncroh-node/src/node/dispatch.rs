@@ -108,6 +108,7 @@ impl Engine {
                 debug!(%peer, reason, "peer disconnected");
             }
             SessionEvent::LogChanged { spec } => self.spec_changed(spec).await,
+            SessionEvent::ClusterChanged => self.events.cluster(),
             SessionEvent::RemoteBatch {
                 peer,
                 batch,

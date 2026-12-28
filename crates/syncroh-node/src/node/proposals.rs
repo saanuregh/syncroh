@@ -102,10 +102,15 @@ impl Node {
                 if spec_changed {
                     let spec = self.transport.spec();
                     let _ = self.control.send(Control::SpecApplied(Box::new(spec)));
+                } else {
+                    let _ = self.events.send(crate::api::Event::Cluster);
                 }
                 ApplyOutcome::Applied(entry)
             }
-            Submitted::Open(proposal, approvals) => ApplyOutcome::Proposed(proposal, approvals),
+            Submitted::Open(proposal, approvals) => {
+                let _ = self.events.send(crate::api::Event::Cluster);
+                ApplyOutcome::Proposed(proposal, approvals)
+            }
         }
     }
 }

@@ -59,6 +59,7 @@ impl Node {
             Ok(vec![entry])
         };
         let (_, update) = self.transport.append_own(build).await?;
+        self.notify_log_update(update);
         Ok(update.archived)
     }
 }
