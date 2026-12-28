@@ -298,11 +298,28 @@ fn purge_continues_past_an_entry_it_cannot_remove() {
     assert_eq!(outcome.failed[0].0, ids[0]);
 }
 
-async fn next_scope(scopes: &mut tokio::sync::mpsc::UnboundedReceiver<ScanScope>) -> ScanScope {
-    tokio::time::timeout(Duration::from_secs(5), scopes.recv())
+/// The next scan request for more than the files in `written`, which the test wrote before:
+/// macOS may report one write twice, the second time after the debounce window.
+async fn next_scope(
+    scopes: &mut tokio::sync::mpsc::UnboundedReceiver<ScanScope>,
+    written: &[NfcPath],
+) -> ScanScope {
+    let next = async {
+        loop {
+            match scopes.recv().await.unwrap() {
+                ScanScope::Paths(mut paths) => {
+                    paths.retain(|path| !written.contains(path));
+                    if !paths.is_empty() {
+                        return ScanScope::Paths(paths);
+                    }
+                }
+                ScanScope::Full => return ScanScope::Full,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), next)
         .await
         .expect("a scan request")
-        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -319,8 +336,8 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
     let (_watcher, mut scopes) = FolderWatcher::start(root.path(), settings).unwrap();
     // Wait for a post-start probe file to come through the watcher so macOS FSEvents flushes
     // pre-start creations (`.syncroh`, `link`) before we test the symlink below.
-    let mut step = 0u32;
     let mut probe = path("ready-0.txt");
+    let mut written = vec![probe.clone()];
     fs::write(root.path().join(probe.as_str()), b"ready").unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -335,8 +352,8 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
             ScanScope::Full => {
                 // A pre-start `.syncroh` event in the same debounce window turns the batch into
                 // `Full`; write a fresh probe name so an earlier probe cannot break early.
-                step += 1;
-                probe = path(&format!("ready-{step}.txt"));
+                probe = path(&format!("ready-{}.txt", written.len()));
+                written.push(probe.clone());
                 fs::write(root.path().join(probe.as_str()), b"ready").unwrap();
             }
         }
@@ -344,13 +361,15 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
     fs::write(outside.path().join("deep/f"), b"outside").unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     fs::write(root.path().join("inside.txt"), b"inside").unwrap();
+    let inside = path("inside.txt");
     assert_eq!(
-        next_scope(&mut scopes).await,
-        ScanScope::Paths(vec![path("inside.txt")])
+        next_scope(&mut scopes, &written).await,
+        ScanScope::Paths(vec![inside.clone()])
     );
+    written.push(inside);
 
     fs::remove_dir_all(root.path().join(".syncroh")).unwrap();
-    assert_eq!(next_scope(&mut scopes).await, ScanScope::Full);
+    assert_eq!(next_scope(&mut scopes, &written).await, ScanScope::Full);
 }
 
 /// One fetched content serves several replaces, each with its own mode bits, and stays in
