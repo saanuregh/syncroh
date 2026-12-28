@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::net::UdpSocket;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,9 +26,20 @@ pub fn binary() -> &'static str {
 
 /// Writes the recovery words of the root seed `[seed; 32]`, readable by the owner only.
 pub fn write_words(path: &Path, seed: u8) {
-    let words = seed_to_words(&Seed::from_bytes(&[seed; 32])).join(" ");
-    fs::write(path, words + "\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let words = seed_to_words(&Seed::from_bytes(&[seed; 32])).join(" ") + "\n";
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, words).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let _ = fs::remove_file(path);
+        let mut file = syncroh_windows::security::create_file(path).unwrap();
+        file.write_all(words.as_bytes()).unwrap();
+    }
 }
 
 /// A free UDP port for a daemon to bind later. It is below the range the OS hands out for port 0
@@ -206,6 +216,7 @@ impl Device {
         let mut daemon = Daemon {
             child,
             log: self.path("daemon.log"),
+            socket: self.socket(),
         };
         let deadline = Instant::now() + WAIT;
         loop {
@@ -237,10 +248,12 @@ impl Device {
     }
 }
 
-/// A running `syncroh run`; stopped with SIGTERM when dropped.
+/// A running `syncroh run`; stopped when dropped, with SIGTERM, or on Windows, which has none,
+/// with [`Command::Shutdown`](syncroh_node::api::Command::Shutdown).
 pub struct Daemon {
     child: Child,
     log: PathBuf,
+    socket: PathBuf,
 }
 
 impl Daemon {
@@ -248,7 +261,13 @@ impl Daemon {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Stops the daemon with SIGTERM and waits for it; panics unless it exits cleanly.
+    /// Ends the daemon as a crash or a power loss does.
+    pub fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    /// Asks the daemon to stop and waits for it; panics unless it exits cleanly.
     pub fn stop(mut self) {
         let status = self.terminate();
         assert!(
@@ -259,9 +278,7 @@ impl Daemon {
     }
 
     fn terminate(&mut self) -> std::process::ExitStatus {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
+        ask_to_stop(&self.child, &self.socket);
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -273,6 +290,17 @@ impl Daemon {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// Asks the daemon `child`, which serves `socket`, to stop.
+pub fn ask_to_stop(child: &Child, socket: &Path) {
+    if cfg!(unix) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+    } else {
+        let _ = syncroh_node::api::call(socket, syncroh_node::api::Command::Shutdown);
     }
 }
 

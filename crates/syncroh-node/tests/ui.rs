@@ -6,9 +6,6 @@
 //! Host, session and form-token checks, the security headers, every page with hostile names,
 //! each action, the event stream, and the join page (client and fixtures in `ui_support`).
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 mod ui_support;
 
@@ -23,8 +20,21 @@ use ui_support::*;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
                    frame-ancestors 'none'";
-const HOSTILE_PATH: &str = "<script>x</script>";
-const HOSTILE_FILE: &str = "\"<img src=x>.txt";
+#[cfg(unix)]
+mod hostile {
+    pub const PATH: &str = "<script>x</script>";
+    pub const PATH_ESCAPED: &str = "&lt;script&gt;x&lt;/script&gt;";
+    pub const FILE: &str = "\"<img src=x>.txt";
+    pub const FILE_ESCAPED: &str = "&quot;&lt;img src=x&gt;.txt";
+}
+/// Windows allows no `<`, `>` or `"` in names.
+#[cfg(windows)]
+mod hostile {
+    pub const PATH: &str = "x' & y";
+    pub const PATH_ESCAPED: &str = "x&#39; &amp; y";
+    pub const FILE: &str = "&lt;img&gt;.txt";
+    pub const FILE_ESCAPED: &str = "&amp;lt;img&amp;gt;.txt";
+}
 
 /// A cluster of admin `a` and members `b` and `c`, with `photos` (at a path with markup in it
 /// on `a`) shared by `a` and `b`; `a`'s config names it `a"b`. Only `a` runs, with its UI.
@@ -36,7 +46,7 @@ async fn admin_with_ui(a: &Device, b: &Device) -> (Cluster, Served, PathBuf) {
         &[("photos", &["a", "b"])],
         &[("a", a)],
     );
-    let photos = folder_dir(a, HOSTILE_PATH);
+    let photos = folder_dir(a, hostile::PATH);
     let text = config(
         "a\"b",
         Some(&cluster.root_fp()),
@@ -237,7 +247,7 @@ async fn every_page_renders_and_escapes_names() {
         "keep.txt", "k1.txt", "k2.txt", "k3.txt", "k4.txt", "k5.txt", "k6.txt", "k7.txt", "k8.txt",
         "k9.txt",
     ];
-    let trashed = [HOSTILE_FILE, "t1.txt", "t2.txt", "t3.txt", "t4.txt"];
+    let trashed = [hostile::FILE, "t1.txt", "t2.txt", "t3.txt", "t4.txt"];
     for name in kept.into_iter().chain(trashed) {
         std::fs::write(b_photos.join(name), b"x").unwrap();
     }
@@ -277,21 +287,17 @@ async fn every_page_renders_and_escapes_names() {
         assert_eq!(page.status, 200, "{path}: {page:?}");
         assert!(page.body.contains("a&quot;b"), "{path} names the device");
         assert!(!page.body.contains("a\"b"), "{path} has an unescaped quote");
-        assert!(!page.body.contains(HOSTILE_PATH), "{path} has raw markup");
-        assert!(!page.body.contains("<img src=x>"), "{path} has raw markup");
+        assert!(!page.body.contains(hostile::PATH), "{path} has raw markup");
+        assert!(!page.body.contains(hostile::FILE), "{path} has raw markup");
     }
     let folders = client.get("/folders").await;
     assert!(
-        folders.body.contains("&lt;script&gt;x&lt;/script&gt;"),
+        folders.body.contains(hostile::PATH_ESCAPED),
         "{}",
         folders.body
     );
     let trash = client.get("/trash/photos").await;
-    assert!(
-        trash.body.contains("&quot;&lt;img src=x&gt;.txt"),
-        "{}",
-        trash.body
-    );
+    assert!(trash.body.contains(hostile::FILE_ESCAPED), "{}", trash.body);
     // Folder page paginates all trash, shows exact count (5) and the 3 newest in reverse order.
     let folder = client.get("/folders/photos").await;
     assert!(folder.body.contains("Trash <b>5</b>"), "{}", folder.body);

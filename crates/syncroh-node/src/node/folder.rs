@@ -110,7 +110,7 @@ pub(super) struct FolderRuntime {
     pub(super) rules: Option<IgnoreRules>,
     pub(super) known: KnownMap,
     watcher: Option<FolderWatcher>,
-    /// Hourly full scans when the watcher could not start.
+    /// Hourly full scans when the watcher is off or could not start.
     rescan_timer: Option<TimerTask>,
     pub(super) scan_running: bool,
     pub(super) scan_queue: Vec<ScanScope>,
@@ -383,8 +383,13 @@ impl Engine {
         };
         if let Some(handle) = &runtime.handle {
             self.transport.add_folder(&id, handle.clone());
-            match FolderWatcher::start(handle.root(), self.watch) {
-                Ok((watcher, mut scopes)) => {
+            let watch = self.watch;
+            match watch
+                .watcher
+                .then(|| FolderWatcher::start(handle.root(), watch))
+            {
+                None => runtime.rescan_timer = Some(self.hourly_rescans(&id, generation)),
+                Some(Ok((watcher, mut scopes))) => {
                     runtime.watcher = Some(watcher);
                     let (internal, folder) = (self.internal.clone(), id.clone());
                     tokio::spawn(async move {
@@ -401,7 +406,7 @@ impl Engine {
                         }
                     });
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     warn!(folder = id, %error, "watching failed; changes are seen by hourly scans");
                     runtime.rescan_timer = Some(self.hourly_rescans(&id, generation));
                 }
@@ -417,7 +422,7 @@ impl Engine {
     }
 
     /// Full scans every [`crate::scan::WatchSettings::full_rescan_every`], for a folder whose
-    /// watcher, which normally sends them, could not start.
+    /// watcher, which normally sends them, is off or could not start.
     fn hourly_rescans(&self, folder: &str, generation: u64) -> TimerTask {
         let (internal, folder, every) = (
             self.internal.clone(),

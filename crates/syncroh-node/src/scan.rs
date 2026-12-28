@@ -252,7 +252,13 @@ fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, St
             }
         }
     };
-    let entries = match folder.backend().list(&dir_raw) {
+    let wanted = |name: &[u8]| {
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| NfcPath::normalize(name).ok())
+            .is_some_and(|name| name.as_str() == leaf)
+    };
+    let entries = match folder.backend().list_matching(&dir_raw, &wanted) {
         Ok(entries) => entries,
         Err(FsError::NotFound | FsError::NotDir | FsError::SymlinkInPath) => {
             return Ok(Some(Vec::new()));
@@ -263,12 +269,6 @@ fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, St
     Ok(Some(
         entries
             .into_iter()
-            .filter(|(name, _)| {
-                std::str::from_utf8(name)
-                    .ok()
-                    .and_then(|name| NfcPath::normalize(name).ok())
-                    .is_some_and(|name| name.as_str() == leaf)
-            })
             .map(|(name, meta)| (join(&dir_raw, &name), meta))
             .collect(),
     ))

@@ -117,12 +117,14 @@ impl Node {
         if self.transport().cluster().is_some() || self.transport().is_enrolled() {
             return Err(PairingError::AlreadyInCluster.into());
         }
-        let path = self.config_path().to_owned();
+        let file = self.config_file().clone();
         let config = blocking(move || -> Result<Config, ConfigError> {
-            if config::is_managed(&path)? {
+            let path = file.path();
+            if config::is_managed(path)? {
+                let path = path.to_owned();
                 return Err(ConfigError::Managed { path });
             }
-            Config::load(&path)
+            file.load()
         })
         .await?;
         if config.cluster_root.is_some() {
@@ -222,9 +224,9 @@ impl Node {
         } = paired;
         {
             let _editing = self.lock_config().await;
-            let (path, addr) = (self.config_path().to_owned(), inviter_addr.clone());
+            let (file, addr) = (self.config_file().clone(), inviter_addr.clone());
             blocking(move || {
-                config::prepare_joined_cluster(&path, &cluster.root, &cluster.id, &addr)?.commit()
+                config::prepare_joined_cluster(&file, &cluster.root, &cluster.id, &addr)?.commit()
             })
             .await?;
         }

@@ -10,3 +10,6 @@ pub mod console;
 pub mod fs;
 pub mod pipe;
 pub mod security;
+pub mod shell;
+
+mod text;

@@ -7,34 +7,30 @@
 use std::sync::Arc;
 
 use super::{NodeError, STORE_FILE_NAME};
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::keys;
 use crate::store::Store;
 
 pub(super) fn open_state(
-    config_path: &std::path::Path,
+    config_file: &ConfigFile,
     state_dir: &std::path::Path,
     keychain: &keys::Keychain,
 ) -> Result<(Config, Arc<Store>, keys::DeviceKeys), NodeError> {
-    let config = Config::load(config_path)?;
+    let config = config_file.load()?;
     create_state_dir(state_dir)?;
     let store = Arc::new(Store::open(state_dir.join(STORE_FILE_NAME))?);
     let keys = keys::load(state_dir, &config.device, &store, keychain)?;
     Ok((config, store, keys))
 }
 
-/// Creates the state directory with mode 0700, or checks an existing one (see
-/// `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it before a node runs.
+/// Creates the state directory with mode 0700 (on Windows, for this user and SYSTEM), or checks an
+/// existing one (see `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it before a node runs.
 pub fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
     let error = |source| NodeError::StateDir {
         path: path.to_owned(),
         source,
     };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path).map_err(error)?;
+    crate::files::create_dir_owner_only(path).map_err(error)?;
     check_state_dir(path)
 }
 
@@ -64,7 +60,25 @@ fn check_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_state_dir(_: &std::path::Path) -> Result<(), NodeError> {
-    Ok(())
+/// The state directory must belong to this user, SYSTEM or Administrators. One that lets in
+/// anyone else is tightened, with everything in it that takes its access over from it.
+#[cfg(windows)]
+fn check_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
+    use syncroh_windows::security::{Exposure, exposure, open_dir, restrict_dir};
+    let error = |source| NodeError::StateDir {
+        path: path.to_owned(),
+        source,
+    };
+    let dir = open_dir(path).map_err(error)?;
+    match exposure(&dir).map_err(error)? {
+        None => Ok(()),
+        Some(Exposure::Owner(uid)) => Err(NodeError::StateDirOwner {
+            path: path.to_owned(),
+            uid,
+        }),
+        Some(Exposure::Access(user)) => {
+            tracing::info!(path = %path.display(), %user, "closing the state directory to other users");
+            restrict_dir(path).map_err(error)
+        }
+    }
 }

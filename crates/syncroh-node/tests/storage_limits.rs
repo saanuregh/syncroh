@@ -5,9 +5,6 @@
 //! Folders on filesystems that cannot store everything that syncs: exec bits, symlinks. Two
 //! planners exchange their batches and run their steps on in-memory folders, as nodes do.
 
-// Needs the storage test helpers, which use unix permissions.
-#![cfg(unix)]
-
 mod storage_support;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -223,25 +220,30 @@ fn folders_report_what_their_filesystem_cannot_store() {
             .unwrap()
             .target()
     };
-    assert_eq!(target(MemFs::new()), Target::default());
+    let all = Target {
+        windows_names: cfg!(windows),
+        ..Target::default()
+    };
+    assert_eq!(target(MemFs::new()), all);
     assert_eq!(
         target(MemFs::new().without_exec_bit()),
         Target {
             no_exec_bit: true,
-            ..Target::default()
+            ..all
         }
     );
     assert_eq!(
         target(MemFs::new().without_symlinks()),
         Target {
             no_symlinks: true,
-            ..Target::default()
+            ..all
         }
     );
 
     let root = local_root();
     let local = open_local(LocalFs::new(), root.path()).target();
-    assert!(!local.no_exec_bit && !local.no_symlinks, "{local:?}");
+    assert_eq!(local.no_exec_bit, cfg!(windows), "{local:?}");
+    assert_eq!(local.no_symlinks, cfg!(windows), "{local:?}");
     let left: Vec<_> = fs::read_dir(root.path().join(".syncroh/tmp"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

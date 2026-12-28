@@ -6,9 +6,6 @@
 //! pieces it verified and says which they are, and devices that each hold a part finish from
 //! each other. x is a member run by hand, so each test decides which pieces it gives out.
 
-// The nodes here need folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod protocol_support;
 
 use iroh::endpoint::SendStream;

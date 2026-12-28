@@ -5,12 +5,18 @@
 //! `syncroh service`: registers `syncroh run` with the operating system, so it starts at login
 //! and again after a crash. Nothing else in syncroh does this.
 //!
-//! The definition file (a systemd unit, a launchd plist) carries [`MARKER`]. A definition
-//! without it, or behind a link, belongs to someone else, such as Home Manager: `install` and
-//! `uninstall` name it and change nothing.
+//! The definition (a systemd unit, a launchd plist, a task of the Windows Task Scheduler) carries
+//! [`MARKER`]. A definition without it, or behind a link, belongs to someone else, such as Home
+//! Manager: `install` and `uninstall` name it and change nothing.
 
+#[cfg(unix)]
 mod launchd;
+#[cfg(any(windows, test))]
+mod logon_task;
+#[cfg(unix)]
 mod systemd;
+#[cfg(windows)]
+mod windows;
 
 use std::fs;
 use std::io;
@@ -35,6 +41,18 @@ trait Manager {
     fn definition(&self) -> &Path;
     /// The definition that runs `command`, with [`MARKER`] in a comment.
     fn text(&self, command: &[String]) -> Result<String>;
+    /// Writes `text` where [`definition`](Self::definition) says.
+    fn write(&self, text: &str) -> Result<()> {
+        let file = self.definition();
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        fs::write(file, text).with_context(|| format!("writing {}", file.display()))
+    }
+    /// Who set the service up. `loaded` is what [`loaded`](Self::loaded) returned.
+    fn owner(&self, loaded: Option<&Loaded>) -> Result<Owner> {
+        file_owner(self.definition(), loaded)
+    }
     /// What the manager knows under syncroh's name; `None` when it knows nothing.
     fn loaded(&self) -> Result<Option<Loaded>>;
     /// Makes the definition just written take effect now and at every login. `was` is what
@@ -70,13 +88,7 @@ pub fn service(options: &PathOptions, paths: &Paths, command: ServiceCommand) ->
              NixOS module (services.syncroh), or a system unit that runs `syncroh --system run`"
         );
     }
-    let manager: Box<dyn Manager> = if cfg!(target_os = "linux") {
-        Box::new(systemd::Systemd::new()?)
-    } else if cfg!(target_os = "macos") {
-        Box::new(launchd::Launchd::new(&paths.state_dir)?)
-    } else {
-        bail!("`syncroh service` is not supported on this platform yet");
-    };
+    let manager = manager(paths)?;
     let manager = &*manager;
     match command {
         ServiceCommand::Install => install(manager, options, paths),
@@ -103,6 +115,22 @@ pub fn service(options: &PathOptions, paths: &Paths, command: ServiceCommand) ->
     }
 }
 
+#[cfg(unix)]
+fn manager(paths: &Paths) -> Result<Box<dyn Manager>> {
+    if cfg!(target_os = "linux") {
+        Ok(Box::new(systemd::Systemd::new()?))
+    } else if cfg!(target_os = "macos") {
+        Ok(Box::new(launchd::Launchd::new(&paths.state_dir)?))
+    } else {
+        bail!("`syncroh service` is not supported on this platform yet");
+    }
+}
+
+#[cfg(windows)]
+fn manager(paths: &Paths) -> Result<Box<dyn Manager>> {
+    Ok(Box::new(windows::LogonTask::new(paths)?))
+}
+
 fn install(manager: &dyn Manager, options: &PathOptions, paths: &Paths) -> Result<()> {
     let program = std::env::current_exe().context("finding the syncroh program")?;
     check_program(&program)?;
@@ -113,7 +141,7 @@ fn install(manager: &dyn Manager, options: &PathOptions, paths: &Paths) -> Resul
     )?;
     let command = daemon_command(&program, options)?;
     let loaded = manager.loaded()?;
-    if let Owner::Other(file) = owner(manager.definition(), loaded.as_ref())? {
+    if let Owner::Other(file) = manager.owner(loaded.as_ref())? {
         bail!(
             "syncroh is already set up as a service by {}; change or remove it there",
             describe(&file)
@@ -121,10 +149,7 @@ fn install(manager: &dyn Manager, options: &PathOptions, paths: &Paths) -> Resul
     }
     let file = manager.definition();
     let text = manager.text(&command)?;
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    fs::write(file, text).with_context(|| format!("writing {}", file.display()))?;
+    manager.write(&text)?;
     manager.register(loaded.as_ref()).with_context(|| {
         format!(
             "{} is written, but the service did not start; run `syncroh service install` again \
@@ -138,7 +163,7 @@ fn install(manager: &dyn Manager, options: &PathOptions, paths: &Paths) -> Resul
 }
 
 fn uninstall(manager: &dyn Manager) -> Result<()> {
-    match owner(manager.definition(), manager.loaded()?.as_ref())? {
+    match manager.owner(manager.loaded()?.as_ref())? {
         Owner::Nobody => {
             out!("syncroh is not installed as a service; nothing to remove");
             return Ok(());
@@ -160,7 +185,7 @@ fn uninstall(manager: &dyn Manager) -> Result<()> {
 
 fn status(manager: &dyn Manager) -> Result<()> {
     let loaded = manager.loaded()?;
-    match owner(manager.definition(), loaded.as_ref())? {
+    match manager.owner(loaded.as_ref())? {
         Owner::Nobody => out!("installed: no; `syncroh service install` sets it up"),
         Owner::Syncroh => out!(
             "installed: yes, by `syncroh service install` in {}",
@@ -179,13 +204,13 @@ fn status(manager: &dyn Manager) -> Result<()> {
 /// `start`, `stop` and `restart` work on anyone's definition: who set the service up decides
 /// whether it exists, the user decides whether it runs.
 fn check_installed(manager: &dyn Manager) -> Result<()> {
-    if let Owner::Nobody = owner(manager.definition(), manager.loaded()?.as_ref())? {
+    if let Owner::Nobody = manager.owner(manager.loaded()?.as_ref())? {
         bail!("syncroh is not installed as a service; run `syncroh service install`");
     }
     Ok(())
 }
 
-fn owner(definition: &Path, loaded: Option<&Loaded>) -> Result<Owner> {
+fn file_owner(definition: &Path, loaded: Option<&Loaded>) -> Result<Owner> {
     match fs::symlink_metadata(definition) {
         Ok(meta) if meta.is_symlink() => Ok(Owner::Other(definition.to_owned())),
         Ok(_) => {

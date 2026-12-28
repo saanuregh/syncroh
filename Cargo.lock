@@ -5659,7 +5659,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-appender",
  "tracing-journald",
  "tracing-subscriber",
  "zeroize",
@@ -5708,6 +5707,7 @@ dependencies = [
  "bao-tree",
  "blake3",
  "data-encoding",
+ "directories",
  "futures-util",
  "ignore",
  "iroh",
@@ -5731,6 +5731,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "tracing-appender",
  "tracing-subscriber",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
@@ -5754,6 +5755,8 @@ dependencies = [
 name = "syncroh-windows"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 

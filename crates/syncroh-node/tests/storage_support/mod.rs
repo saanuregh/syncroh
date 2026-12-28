@@ -7,6 +7,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub use std::fs;
+#[cfg(unix)]
 pub use std::os::unix::fs::{PermissionsExt, symlink};
 pub use std::path::{Path, PathBuf};
 pub use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -173,6 +174,7 @@ impl Fixture {
         }
     }
 
+    #[cfg(unix)]
     fn symlink(&self, rel: &str, target: &str) {
         match self {
             Fixture::Local(root) => symlink(target, root.path().join(rel)).unwrap(),
@@ -180,6 +182,7 @@ impl Fixture {
         }
     }
 
+    #[cfg(unix)]
     fn set_exec(&self, rel: &str) {
         match self {
             Fixture::Local(root) => {
@@ -245,9 +248,14 @@ pub fn run_script(fixture: &Fixture) -> Vec<String> {
     fixture.write("a.txt", b"alpha", T1);
     fixture.mkdir("dir");
     fixture.write("dir/b.sh", b"#!/bin/sh", T2);
+    #[cfg(unix)]
     fixture.set_exec("dir/b.sh");
     fixture.mkdir("empty");
+    #[cfg(unix)]
     fixture.symlink("ln", "a.txt");
+    // Windows has no exec bits, and links only with a privilege.
+    #[cfg(windows)]
+    fixture.write("ln", b"no link", T1);
     let folder = fixture.open();
     let mut log = Vec::new();
 

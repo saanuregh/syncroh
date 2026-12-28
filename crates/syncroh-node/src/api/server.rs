@@ -2,29 +2,38 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The daemon's side of the local API: the owner-only socket, the peer-credential check,
-//! and the accept loop.
+//! The daemon's side of the local API: the accept loop and the requests of a connection. The
+//! owner-only socket or named pipe and who may connect to it are in one file per platform.
 
-use std::fs;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::frames::{read_frame_async, write_frame_async};
 use super::{
-    API_VERSION, ApiError, Command, Event, MAX_API_FRAME, Reply, Request, Response, StateLock,
-    handlers,
+    API_VERSION, ApiError, Command, Event, MAX_API_FRAME, Reply, Request, Response, handlers,
 };
-use crate::files::effective_uid;
 use crate::node::Node;
+
+#[cfg(unix)]
+pub use unix::ApiListener;
+#[cfg(unix)]
+use unix::refusal;
+#[cfg(windows)]
+pub use windows::ApiListener;
+#[cfg(windows)]
+use windows::refusal;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -36,21 +45,41 @@ pub enum ServeError {
     },
     #[error("a syncroh daemon already answers at {0}")]
     AlreadyServing(PathBuf),
+    #[cfg(unix)]
     #[error("{0} exists and is not a socket; remove it or choose another socket path")]
     NotASocket(PathBuf),
+    #[cfg(unix)]
     #[error("the socket directory {path} belongs to user {uid}, not to this user")]
     WrongOwner { path: PathBuf, uid: u32 },
+    #[cfg(unix)]
     #[error(
         "the socket directory {path} is open to other users (mode {mode:o}); make it 0700 \
          (systemd: RuntimeDirectoryMode=0700) or choose another --socket"
     )]
     OpenSocketDir { path: PathBuf, mode: u32 },
+    #[cfg(unix)]
     #[error(
         "the socket path {path} is too long for a Unix socket (at most {max} bytes); choose a \
          shorter --socket",
         max = super::MAX_SOCKET_PATH_BYTES
     )]
     SocketPathTooLong {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[cfg(windows)]
+    #[error("the pipe for the socket path {path} belongs to user {owner}, not to this user")]
+    PipeOwner {
+        path: PathBuf,
+        owner: crate::files::UserId,
+    },
+    #[cfg(windows)]
+    #[error(
+        "the pipe for the socket path {path} exists and does not let this user in; choose another \
+         --socket"
+    )]
+    PipeTaken {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -62,104 +91,6 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ServeError + '_ {
         path: path.to_owned(),
         source,
     }
-}
-
-/// The bound socket. Dropping it removes the socket file if it is still this one.
-#[derive(Debug)]
-pub struct ApiListener {
-    listener: UnixListener,
-    path: PathBuf,
-    identity: (u64, u64),
-}
-
-impl ApiListener {
-    /// Binds `path` with mode 0600 inside a directory of mode 0700 that belongs to this user,
-    /// creating the directory if needed. A socket file left by an earlier daemon is replaced;
-    /// the state lock proves that daemon is gone, and a socket that still answers is refused.
-    pub async fn bind(path: &Path, _lock: &StateLock) -> Result<ApiListener, ServeError> {
-        let dir = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        prepare_socket_dir(dir)?;
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_socket() => {
-                if UnixStream::connect(path).await.is_ok() {
-                    return Err(ServeError::AlreadyServing(path.to_owned()));
-                }
-                debug!(path = %path.display(), "removing a stale API socket");
-                fs::remove_file(path).map_err(io_error(path))?;
-            }
-            Ok(_) => return Err(ServeError::NotASocket(path.to_owned())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(path)(error)),
-        }
-        let listener = UnixListener::bind(path).map_err(|source| {
-            if source.kind() == io::ErrorKind::InvalidInput {
-                ServeError::SocketPathTooLong {
-                    path: path.to_owned(),
-                    source,
-                }
-            } else {
-                io_error(path)(source)
-            }
-        })?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io_error(path))?;
-        let meta = fs::symlink_metadata(path).map_err(io_error(path))?;
-        Ok(ApiListener {
-            listener,
-            path: path.to_owned(),
-            identity: (meta.dev(), meta.ino()),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ApiListener {
-    fn drop(&mut self) {
-        let ours = fs::symlink_metadata(&self.path)
-            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.identity);
-        if ours {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// A missing directory is created with mode 0700. An existing one is never changed: it must
-/// belong to this user and be closed to group and others, or the socket is refused, since
-/// tightening it could lock others out of a directory such as `$HOME`.
-fn prepare_socket_dir(dir: &Path) -> Result<(), ServeError> {
-    match fs::metadata(dir) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .map_err(io_error(dir))?;
-            // The umask may have cleared bits, never set them; this pins the exact mode.
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_error(dir))?;
-        }
-        Err(error) => return Err(io_error(dir)(error)),
-    }
-    let meta = fs::metadata(dir).map_err(io_error(dir))?;
-    if meta.uid() != effective_uid() {
-        return Err(ServeError::WrongOwner {
-            path: dir.to_owned(),
-            uid: meta.uid(),
-        });
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        return Err(ServeError::OpenSocketDir {
-            path: dir.to_owned(),
-            mode,
-        });
-    }
-    Ok(())
 }
 
 /// Answers API requests until `shutdown` completes or a client asks for [`Command::Shutdown`],
@@ -175,11 +106,15 @@ pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Futur
                 info!("a client asked the daemon to stop");
                 break;
             }
-            accepted = listener.listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => {
                     let (node, asked_to_stop) = (node.clone(), asked_to_stop.clone());
                     connections.spawn(async move {
-                        if let Err(error) = connection(stream, &node, &asked_to_stop).await {
+                        let served = match refusal(&stream) {
+                            Ok(refusal) => connection(stream, refusal, &node, &asked_to_stop).await,
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = served {
                             debug!(%error, "API connection ended");
                         }
                     });
@@ -192,18 +127,15 @@ pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Futur
     connections.shutdown().await;
 }
 
-async fn connection(
-    mut stream: UnixStream,
+/// Answers one client's requests until it closes, or sends it the `refusal` instead.
+async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    refusal: Option<String>,
     node: &Arc<Node>,
     asked_to_stop: &Notify,
 ) -> io::Result<()> {
-    let uid = stream.peer_cred()?.uid();
-    let own = effective_uid();
-    if uid != own {
-        warn!(uid, "refused an API connection from another user");
-        let refusal: Response = Err(ApiError::new(format!(
-            "refused: the daemon serves only user {own}, and this connection is from user {uid}"
-        )));
+    if let Some(refusal) = refusal {
+        let refusal: Response = Err(ApiError::new(refusal));
         return write_frame_async(&mut stream, &refusal).await;
     }
     loop {

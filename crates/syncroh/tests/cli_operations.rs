@@ -7,25 +7,17 @@
 //! the signing-plan check, the admin rule, init's early checks, the socket directory rule and
 //! `store vacuum`.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod cli_support;
 
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
 use std::process::{Command as Command_, Stdio};
+use std::time::{Duration, Instant};
 
 use cli_support::*;
-use syncroh_node::api::{
-    ApiError, Command, Reply, Request, Response, call, read_frame, write_frame,
-};
-use syncroh_node::syncroh_core::crypto::{Seed, SigningKey};
-use syncroh_node::syncroh_core::log::{EntryBody, LogHash};
-use syncroh_node::syncroh_core::spec::{SpecFile, SpecFiles, parse_spec_dir};
-use syncroh_node::text::hex;
+use syncroh_node::api::{Command, Reply, call};
 
 /// The line of `cluster status` for device `name`.
 fn device_line(status: &str, name: &str) -> String {
@@ -184,6 +176,33 @@ fn conflict_list_reads_the_index() {
     daemon.stop();
 }
 
+/// A second daemon on another state directory cannot take over the API of the first.
+#[test]
+fn a_socket_in_use_is_refused() {
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    for device in [&a, &b] {
+        device.write_config(None, &[], None);
+        device.init(7);
+    }
+    let daemon = a.start();
+    let mut second = b
+        .command(&["run", "--socket", a.socket().to_str().unwrap()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while second.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = second.kill();
+    let output = second.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("already answers at"), "stderr: {stderr}");
+    assert!(a.ok(&["status"]).starts_with("device a "));
+    daemon.stop();
+}
+
 /// Output into a closed pipe, as with `| head`, ends the command quietly.
 #[test]
 fn closed_stdout_pipe_is_quiet() {
@@ -208,100 +227,115 @@ fn closed_stdout_pipe_is_quiet() {
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
 }
 
-/// A device key's fingerprint and public key from a fixed seed.
-fn device_key(seed: u8) -> SigningKey {
-    SigningKey::from_seed(&Seed::from_bytes(&[seed; 32]), "device").unwrap()
-}
+/// A daemon played by the test, which only the Unix socket makes easy; the CLI's check is the same
+/// everywhere.
+#[cfg(unix)]
+mod signing_plan {
+    use std::os::unix::net::UnixListener;
 
-/// `cluster.toml` with devices a and b (keys from seeds 1 and 2) on `base`.
-fn two_device_spec(base: LogHash, admins: &str) -> String {
-    let mut text = format!("format = 1\nbase = \"{base}\"\nadmins = [{admins}]\n");
-    for (name, seed) in [("a", 1u8), ("b", 2u8)] {
-        text += &format!(
-            "\n[[device]]\nname = {name:?}\nfingerprint = \"sha384:{}\"\nendpoint_id = \"{}\"\n",
-            device_key(seed).public().fingerprint(),
-            hex(&[seed; 32])
-        );
+    use syncroh_node::api::{ApiError, Request, Response, read_frame, write_frame};
+    use syncroh_node::syncroh_core::crypto::{Seed, SigningKey};
+    use syncroh_node::syncroh_core::log::{EntryBody, LogHash};
+    use syncroh_node::syncroh_core::spec::{SpecFile, SpecFiles, parse_spec_dir};
+    use syncroh_node::text::hex;
+
+    use super::*;
+
+    /// A device key's fingerprint and public key from a fixed seed.
+    fn device_key(seed: u8) -> SigningKey {
+        SigningKey::from_seed(&Seed::from_bytes(&[seed; 32]), "device").unwrap()
     }
-    text
-}
 
-/// The CLI checks the daemon's signing plan before it asks for the recovery words: a plan
-/// that certifies a device the spec does not add is refused, nothing is signed, and the
-/// changes were shown first.
-#[test]
-fn signing_plan_with_an_extra_certificate_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let base = LogHash::from_bytes([9; 48]);
-    let files = |admins: &str| SpecFiles {
-        files: vec![SpecFile {
-            name: "cluster.toml".to_owned(),
-            contents: two_device_spec(base, admins),
-        }],
-    };
-    let head = parse_spec_dir(&files("\"a\"")).unwrap();
-    let spec_dir = dir.path().join("spec");
-    fs::create_dir(&spec_dir).unwrap();
-    fs::write(
-        spec_dir.join("cluster.toml"),
-        two_device_spec(base, "\"a\", \"b\""),
-    )
-    .unwrap();
-
-    let socket = dir.path().join("fake.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let fake = std::thread::spawn(move || {
-        let mut answered = Vec::new();
-        for stream in listener.incoming().take(2) {
-            let mut stream = stream.unwrap();
-            let request: Request = read_frame(&mut stream).unwrap();
-            let response: Response = match request.command {
-                Command::ClusterExport { at: None } => Ok(Reply::Spec(head.clone())),
-                Command::PrepareAdminApply { .. } => {
-                    let certificate = |seed| EntryBody::AdminCert {
-                        device: device_key(seed).public().fingerprint(),
-                        key: device_key(seed).public(),
-                    };
-                    Ok(Reply::AdminPlan {
-                        head: base,
-                        root: format!("sha384:{}", "ab".repeat(48)),
-                        certificates: vec![certificate(2), certificate(3)],
-                        sign_spec_as_root: false,
-                    })
-                }
-                other => Err(ApiError::new(format!("unexpected {other:?}"))),
-            };
-            answered.push(response.is_ok());
-            write_frame(&mut stream, &response).unwrap();
+    /// `cluster.toml` with devices a and b (keys from seeds 1 and 2) on `base`.
+    fn two_device_spec(base: LogHash, admins: &str) -> String {
+        let mut text = format!("format = 1\nbase = \"{base}\"\nadmins = [{admins}]\n");
+        for (name, seed) in [("a", 1u8), ("b", 2u8)] {
+            text += &format!(
+                "\n[[device]]\nname = {name:?}\nfingerprint = \"sha384:{}\"\nendpoint_id = \"{}\"\n",
+                device_key(seed).public().fingerprint(),
+                hex(&[seed; 32])
+            );
         }
-        answered
-    });
+        text
+    }
 
-    let output = Command_::new(binary())
-        .arg("--config")
-        .arg(dir.path().join("syncroh.toml"))
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .arg("--socket")
-        .arg(&socket)
-        .args(["cluster", "apply", spec_dir.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .output()
+    /// The CLI checks the daemon's signing plan before it asks for the recovery words: a plan
+    /// that certifies a device the spec does not add is refused, nothing is signed, and the
+    /// changes were shown first.
+    #[test]
+    fn signing_plan_with_an_extra_certificate_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let base = LogHash::from_bytes([9; 48]);
+        let files = |admins: &str| SpecFiles {
+            files: vec![SpecFile {
+                name: "cluster.toml".to_owned(),
+                contents: two_device_spec(base, admins),
+            }],
+        };
+        let head = parse_spec_dir(&files("\"a\"")).unwrap();
+        let spec_dir = dir.path().join("spec");
+        fs::create_dir(&spec_dir).unwrap();
+        fs::write(
+            spec_dir.join("cluster.toml"),
+            two_device_spec(base, "\"a\", \"b\""),
+        )
         .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "stdout: {stdout}");
-    assert!(
-        stdout.contains("+ admin b"),
-        "the changes come first: {stdout}"
-    );
-    assert!(
-        stderr.contains("refusing the daemon's signing plan")
-            && stderr.contains("which the spec does not add as an admin"),
-        "stderr: {stderr}"
-    );
-    assert!(!stderr.contains("recovery words"), "no prompt: {stderr}");
-    assert_eq!(fake.join().unwrap(), vec![true, true]);
+
+        let socket = dir.path().join("fake.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut answered = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let request: Request = read_frame(&mut stream).unwrap();
+                let response: Response = match request.command {
+                    Command::ClusterExport { at: None } => Ok(Reply::Spec(head.clone())),
+                    Command::PrepareAdminApply { .. } => {
+                        let certificate = |seed| EntryBody::AdminCert {
+                            device: device_key(seed).public().fingerprint(),
+                            key: device_key(seed).public(),
+                        };
+                        Ok(Reply::AdminPlan {
+                            head: base,
+                            root: format!("sha384:{}", "ab".repeat(48)),
+                            certificates: vec![certificate(2), certificate(3)],
+                            sign_spec_as_root: false,
+                        })
+                    }
+                    other => Err(ApiError::new(format!("unexpected {other:?}"))),
+                };
+                answered.push(response.is_ok());
+                write_frame(&mut stream, &response).unwrap();
+            }
+            answered
+        });
+
+        let output = Command_::new(binary())
+            .arg("--config")
+            .arg(dir.path().join("syncroh.toml"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(["cluster", "apply", spec_dir.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "stdout: {stdout}");
+        assert!(
+            stdout.contains("+ admin b"),
+            "the changes come first: {stdout}"
+        );
+        assert!(
+            stderr.contains("refusing the daemon's signing plan")
+                && stderr.contains("which the spec does not add as an admin"),
+            "stderr: {stderr}"
+        );
+        assert!(!stderr.contains("recovery words"), "no prompt: {stderr}");
+        assert_eq!(fake.join().unwrap(), vec![true, true]);
+    }
 }
 
 /// A spec without admins is refused on apply, and `config check` reports it offline, also in
@@ -365,7 +399,9 @@ fn init_refuses_before_writing() {
 
     a.write_config(None, &[], None);
     let before = fs::read_to_string(a.config_path()).unwrap();
-    fs::set_permissions(a.config_path(), fs::Permissions::from_mode(0o444)).unwrap();
+    let mut permissions = fs::metadata(a.config_path()).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(a.config_path(), permissions).unwrap();
     let refused = a.fails(&["init", "--words-file", words_arg]);
     assert!(refused.contains("managed"), "stderr: {refused}");
     assert_eq!(fs::read_to_string(a.config_path()).unwrap(), before);
@@ -382,9 +418,10 @@ fn init_refuses_before_writing() {
     assert!(!a.path("state").join("device.key").exists());
 
     // A clean run then works, and the config is written last with the escaped-safe name.
-    // Without a config, `key_backend = "auto"` picks the macOS login keychain, which a test
-    // must not write to, so this last step runs where auto falls back to a file here.
-    if cfg!(target_os = "macos") {
+    // Without a config, `key_backend = "auto"` picks the macOS login keychain or the Windows
+    // Credential Manager, which a test must not write to, so this last step runs where auto
+    // falls back to a file here.
+    if cfg!(any(target_os = "macos", windows)) {
         return;
     }
     a.ok(&["init", "--words-file", words_arg, "--name", "a"]);
@@ -397,6 +434,7 @@ fn init_refuses_before_writing() {
 
 /// The daemon refuses to put its socket in an existing directory open to other users rather
 /// than change that directory's mode.
+#[cfg(unix)]
 #[test]
 fn open_socket_directory_is_refused() {
     let a = Device::new("a");
@@ -411,6 +449,7 @@ fn open_socket_directory_is_refused() {
 }
 
 /// A socket path too long for a Unix socket address is named as such, in plain words.
+#[cfg(unix)]
 #[test]
 fn too_long_socket_path_is_explained() {
     let a = Device::new("a");
@@ -440,6 +479,7 @@ fn too_long_socket_path_is_explained() {
 /// `device key` reads a key file that systemd's `LoadCredential=` made group-readable (mode
 /// 0440) when it lies in `$CREDENTIALS_DIRECTORY`, refuses it anywhere else, and falls back to
 /// reading the key itself when the socket path is too long for a Unix socket.
+#[cfg(unix)]
 #[test]
 fn device_key_reads_systemd_credentials_and_long_socket_paths() {
     let device = Device::new("s");

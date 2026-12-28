@@ -21,7 +21,7 @@ pub fn status(paths: &Paths, verbose: bool, watch: bool) -> Result<()> {
     }
     // Subscribed before the first print, so no change after it is missed.
     let mut events = subscribe(paths)?;
-    let terminal = std::io::stdout().is_terminal();
+    let terminal = std::io::stdout().is_terminal() && crate::system::enable_escape_codes().is_ok();
     loop {
         if terminal {
             let mut stdout = std::io::stdout().lock();

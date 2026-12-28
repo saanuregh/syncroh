@@ -31,7 +31,7 @@ pub fn write_key_file(path: &Path, seed: &Seed) -> Result<(), KeyError> {
         },
     };
     let text = key_file_text(seed);
-    let mut file = create_owner_only(path).map_err(io_error)?;
+    let mut file = crate::files::create_owner_only(path).map_err(io_error)?;
     file.write_all(text.as_bytes()).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
     crate::files::sync_parent(path).map_err(io_error)
@@ -64,7 +64,7 @@ pub(super) fn read_key_file_with(
             path: path.to_owned(),
         });
     }
-    check_owner_only(path, &meta, credentials)?;
+    check_owner_only(path, &file, &meta, credentials)?;
     let mut text = Zeroizing::new(Vec::with_capacity(MAX_FILE_LEN as usize));
     (&mut file)
         .take(MAX_FILE_LEN + 1)
@@ -78,7 +78,7 @@ pub(super) fn read_key_file_with(
 /// Reads a secret that is not a device key, such as the recovery words of `--words-file`,
 /// with the key file's checks but no credential exception: a regular file, opened without
 /// blocking (so a FIFO cannot hang the read), owned by this user or root, and closed to group
-/// and others. Reads at most `max_len` bytes.
+/// and others (on Windows, to other accounts). Reads at most `max_len` bytes.
 pub fn read_owner_only_file(path: &Path, max_len: u64) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     let io_error = |source| KeyError::Io {
         path: path.to_owned(),
@@ -91,7 +91,7 @@ pub fn read_owner_only_file(path: &Path, max_len: u64) -> Result<Zeroizing<Vec<u
             path: path.to_owned(),
         });
     }
-    check_owner_only(path, &meta, None)?;
+    check_owner_only(path, &file, &meta, None)?;
     let mut data = Zeroizing::new(Vec::new());
     (&mut file)
         .take(max_len)
@@ -148,7 +148,8 @@ fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+/// Opening never waits here, and asking for the metadata of a pipe or device fails.
+#[cfg(windows)]
 fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
     fs::File::open(path)
 }
@@ -158,6 +159,7 @@ fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
 #[cfg(unix)]
 fn check_owner_only(
     path: &Path,
+    _: &fs::File,
     meta: &fs::Metadata,
     credentials: Option<&Path>,
 ) -> Result<(), KeyError> {
@@ -239,25 +241,21 @@ fn allow_systemd_credential(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_owner_only(_: &Path, _: &fs::Metadata, _: Option<&Path>) -> Result<(), KeyError> {
-    Err(KeyError::Unsupported)
-}
-
-#[cfg(unix)]
-fn create_owner_only(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_owner_only(_: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "key files need Unix permissions",
-    ))
+/// The file must belong to this user, SYSTEM or Administrators, and its access list must let in
+/// nobody else, as OpenSSH asks of its keys on Windows. There are no systemd credentials here.
+#[cfg(windows)]
+fn check_owner_only(
+    path: &Path,
+    file: &fs::File,
+    _: &fs::Metadata,
+    _: Option<&Path>,
+) -> Result<(), KeyError> {
+    use syncroh_windows::security::{Exposure, exposure};
+    let path = path.to_owned();
+    match exposure(file) {
+        Ok(None) => Ok(()),
+        Ok(Some(Exposure::Owner(uid))) => Err(KeyError::WrongOwner { path, uid }),
+        Ok(Some(Exposure::Access(user))) => Err(KeyError::OpenToOthers { path, user }),
+        Err(source) => Err(KeyError::Io { path, source }),
+    }
 }

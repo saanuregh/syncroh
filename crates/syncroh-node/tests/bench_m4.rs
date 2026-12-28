@@ -16,7 +16,7 @@
 //! --test-threads=1`. `SYNCROH_BENCH_MIB` (default 1024) scales the big file and the number of
 //! small files, so a small value smoke-runs every scenario.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
+// Reads `/proc/self/io` and writes at offsets with the unix `FileExt`.
 #![cfg(unix)]
 
 mod node_support;

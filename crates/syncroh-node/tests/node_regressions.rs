@@ -4,12 +4,8 @@
 
 //! Engine regressions from the task 12 review, and headless enrollment.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
-use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,6 +95,7 @@ async fn sync_once_returns_while_a_file_keeps_changing() {
     node.stop().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_key_file_refused_without_hanging() {
     let c = Device::without_key("c", 73);
@@ -139,6 +136,7 @@ async fn fifo_key_file_refused_without_hanging() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_state_dir_is_tightened() {
     let a = Device::new("a", 74);
@@ -186,7 +184,10 @@ async fn add_folder_validates_before_creating_anything() {
         "{error:?}"
     );
 
-    let raw = std::ffi::OsStr::from_bytes(b"not-utf8-\xff");
+    #[cfg(unix)]
+    let raw: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"not-utf8-\xff");
+    #[cfg(windows)]
+    let raw: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800]);
     let odd = a.dir.path().join(raw);
     let error = node
         .add_folder(FolderConfig::new("odd", &odd))

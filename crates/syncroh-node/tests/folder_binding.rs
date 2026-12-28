@@ -4,9 +4,6 @@
 
 //! Which directory a folder runs in: the `.syncroh/identity` binding, and nested folder paths.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use std::path::Path;
@@ -137,6 +134,54 @@ async fn folder_with_saved_state_never_gets_a_new_marker() {
     node.stop().await.unwrap();
 }
 
+/// iOS moves an app's directories on updates: a folder below `NodeOptions::folder_base` is
+/// stored relative to it and keeps its state when the base moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn folders_below_the_base_move_with_it() {
+    let a = Device::new("a", 95);
+    let cluster = Cluster::new(&[&a], &[("photos", &[&a])]);
+    let (old, new) = (a.dir.path().join("old"), a.dir.path().join("new"));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(
+        a.config_path(),
+        config_with_paths(&a, &cluster.root_fp(), &[]),
+    )
+    .unwrap();
+    a.start(&cluster).await.unwrap().stop().await.unwrap();
+    let below = |base: &Path| {
+        let base = base.to_owned();
+        a.launch_with(move |options| options.folder_base = Some(base))
+    };
+
+    let node = below(&old).await.unwrap();
+    let outside = FolderConfig::new("photos", a.dir.path().join("elsewhere"));
+    let error = node.add_folder(outside).await.unwrap_err().to_string();
+    assert!(error.contains("not below"), "{error}");
+    assert!(!a.dir.path().join("elsewhere").exists());
+    node.add_folder(FolderConfig::new("photos", old.join("My Photos")))
+        .await
+        .unwrap();
+    std::fs::write(old.join("My Photos/keep.txt"), b"keep").unwrap();
+    sync(&node).await;
+    node.stop().await.unwrap();
+    let text = std::fs::read_to_string(a.config_path()).unwrap();
+    assert!(text.contains("path = \"My Photos\""), "{text}");
+
+    std::fs::rename(&old, &new).unwrap();
+    let node = below(&new).await.unwrap();
+    sync(&node).await;
+    assert_eq!(folder_state(&node, "photos").await, FolderState::Running);
+    assert_eq!(
+        node.status().await.unwrap().folders[0].path,
+        new.join("My Photos")
+    );
+    let path = NfcPath::parse("keep.txt").unwrap();
+    let entry = node.index_entry("photos", &path).await.unwrap().unwrap();
+    assert!(!entry.record.deleted);
+    node.remove_folder("photos").await.unwrap();
+    node.stop().await.unwrap();
+}
+
 /// Regression: an outer folder indexed an inner folder's files and sent them to its own
 /// members.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -161,10 +206,10 @@ async fn nested_folder_paths_are_refused() {
         assert!(error.contains("may not nest"), "{inner:?}: {error}");
     }
 
-    // A symlink hides the nesting from the config; opening compares resolved paths.
+    // A link hides the nesting from the config; opening compares resolved paths.
     std::fs::create_dir_all(outer.join("inner")).unwrap();
     let link = a.dir.path().join("link");
-    std::os::unix::fs::symlink(outer.join("inner"), &link).unwrap();
+    link_dir(&outer.join("inner"), &link);
     let text = config_with_paths(
         &a,
         &cluster.root_fp(),

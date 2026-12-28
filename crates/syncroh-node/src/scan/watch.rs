@@ -23,6 +23,9 @@ const MAX_PATHS_PER_BATCH: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchSettings {
+    /// Whether folders are watched. Without a watcher (iOS) changes are seen by the full scans
+    /// at start, every `full_rescan_every` and on `Node::sync_once`.
+    pub watcher: bool,
     pub debounce: Duration,
     pub full_rescan_every: Duration,
 }
@@ -30,6 +33,7 @@ pub struct WatchSettings {
 impl Default for WatchSettings {
     fn default() -> WatchSettings {
         WatchSettings {
+            watcher: true,
             debounce: Duration::from_secs(1),
             full_rescan_every: Duration::from_secs(60 * 60),
         }

@@ -10,9 +10,6 @@
 //! add the rest. B adds the folder only once it is connected to every holder, so each fetch
 //! starts with all of them.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use std::time::{Duration, Instant};
@@ -273,6 +270,7 @@ async fn every_peer_lacking_the_content_fails_the_fetch() {
     let quiet = WatchSettings {
         debounce: Duration::from_secs(3600),
         full_rescan_every: Duration::from_secs(3600),
+        ..WatchSettings::default()
     };
     let store = Store::open(a.state_dir().join("index.redb")).unwrap();
     store.put_log_entries(&net.cluster.entries()).unwrap();

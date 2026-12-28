@@ -22,7 +22,6 @@
 //!
 //! The root seed and key live only in memory and are wiped when `init` returns.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -265,11 +264,7 @@ fn first_entries(
 
 /// The host name, kept to the characters a spec device name allows.
 fn host_name() -> Result<String> {
-    let raw = ["/proc/sys/kernel/hostname", "/etc/hostname"]
-        .iter()
-        .find_map(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    let name: String = raw
+    let name: String = crate::system::host_name()
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

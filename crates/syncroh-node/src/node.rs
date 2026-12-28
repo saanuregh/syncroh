@@ -55,7 +55,7 @@ use syncroh_core::spec::ClusterSpec;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::config::{self, Config, ConfigError, FolderConfig, NetworkSettings};
+use crate::config::{self, Config, ConfigError, ConfigFile, FolderConfig, NetworkSettings};
 use crate::keys::{KeyBackend, Keychain};
 use crate::pairing::{INVITE_LIFETIME, Pairing};
 use crate::protocol::Version;
@@ -95,6 +95,9 @@ pub struct NodeOptions {
     /// `transport::bind_endpoint`).
     pub bind: Option<EndpointBinder>,
     pub watch: WatchSettings,
+    /// The directory every folder is below and stored relative to, for an app whose
+    /// directories move (iOS); without it folder paths are absolute.
+    pub folder_base: Option<PathBuf>,
     /// The OS keychain for `key_backend = "auto"` and `"keychain"`; none by default, so tests
     /// and embedders never touch the user's keychain. The daemon passes the platform's.
     pub keychain: Arc<Keychain>,
@@ -112,6 +115,7 @@ impl NodeOptions {
             state_dir: state_dir.into(),
             bind: None,
             watch: WatchSettings::default(),
+            folder_base: None,
             keychain: Arc::new(Keychain::none()),
             invite_lifetime: INVITE_LIFETIME,
             newest_protocol: Version::CURRENT,
@@ -132,7 +136,7 @@ pub struct FolderBinding {
 pub struct Node {
     control: mpsc::UnboundedSender<Control>,
     task: JoinHandle<()>,
-    config_path: PathBuf,
+    config_file: ConfigFile,
     store: Arc<Store>,
     transport: Transport,
     key: Arc<SigningKey>,
@@ -188,14 +192,15 @@ impl Node {
             state_dir,
             bind,
             watch,
+            folder_base,
             keychain,
             invite_lifetime,
             newest_protocol,
         } = options;
+        let config_file = ConfigFile::new(config_path, folder_base);
         let (config, store, keys) = {
-            let (config_path, state_dir, keychain) =
-                (config_path.clone(), state_dir.clone(), keychain.clone());
-            blocking(move || state_dir::open_state(&config_path, &state_dir, &keychain)).await?
+            let (file, dir, chain) = (config_file.clone(), state_dir.clone(), keychain.clone());
+            blocking(move || state_dir::open_state(&file, &dir, &chain)).await?
         };
         if config.network.relay_token_file.is_some() {
             return Err(NodeError::RelayTokenUnsupported);
@@ -256,7 +261,7 @@ impl Node {
         Ok(Node {
             control,
             task,
-            config_path,
+            config_file,
             store,
             transport,
             key,
@@ -299,15 +304,15 @@ impl Node {
     /// Returns the keychain account.
     pub async fn store_key_in_keychain(&self) -> Result<String, NodeError> {
         let mut backend = self.key_backend.lock().await;
-        let (config_path, store, keychain, state_dir, device) = (
-            self.config_path.clone(),
+        let (config_file, store, keychain, state_dir, device) = (
+            self.config_file.clone(),
             self.store.clone(),
             self.keychain.clone(),
             self.state_dir.clone(),
             self.device,
         );
         let account = blocking(move || {
-            let config = Config::load(&config_path)?;
+            let config = config_file.load()?;
             crate::keys::store_in_keychain(&state_dir, &config.device, &store, &keychain, device)
                 .map_err(NodeError::from)
         })
@@ -361,8 +366,8 @@ impl Node {
     }
 
     async fn reload_locked(&self) -> Result<ReloadOutcome, NodeError> {
-        let path = self.config_path.clone();
-        let config = blocking(move || Config::load(&path)).await?;
+        let file = self.config_file.clone();
+        let config = blocking(move || file.load()).await?;
         self.call(|reply| Control::Reload(Box::new(config), reply))
             .await
     }
@@ -372,10 +377,10 @@ impl Node {
     /// state (`open.rs`). Refused for a managed config.
     pub async fn add_folder(&self, folder: FolderConfig) -> Result<ReloadOutcome, NodeError> {
         let _editing = self.editing.lock().await;
-        let path = self.config_path.clone();
+        let file = self.config_file.clone();
         blocking(move || -> Result<(), NodeError> {
             // Validate the whole edit before anything is created on disk.
-            let edit = config::prepare_add_folder(&path, &folder)?;
+            let edit = config::prepare_add_folder(&file, &folder)?;
             std::fs::create_dir_all(&folder.path).map_err(|source| ConfigError::Write {
                 path: folder.path.clone(),
                 source,
@@ -390,8 +395,8 @@ impl Node {
     /// Removes a folder from `syncroh.toml` and stops it; its files and saved state stay.
     pub async fn remove_folder(&self, id: &str) -> Result<ReloadOutcome, NodeError> {
         let _editing = self.editing.lock().await;
-        let (path, id) = (self.config_path.clone(), id.to_owned());
-        blocking(move || config::remove_folder(&path, &id)).await?;
+        let (file, id) = (self.config_file.clone(), id.to_owned());
+        blocking(move || config::remove_folder(&file, &id)).await?;
         self.reload_locked().await
     }
 
@@ -545,8 +550,8 @@ impl Node {
         &self.network
     }
 
-    pub(crate) fn config_path(&self) -> &std::path::Path {
-        &self.config_path
+    pub(crate) fn config_file(&self) -> &ConfigFile {
+        &self.config_file
     }
 
     /// Held across a config edit and what follows from it, as for folder changes.

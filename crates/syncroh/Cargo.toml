@@ -10,6 +10,15 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Builds `syncroh-background`, which only the Windows packages ship.
+background = []
+
+[[bin]]
+name = "syncroh-background"
+path = "src/bin/syncroh-background.rs"
+required-features = ["background"]
+
 [dependencies]
 syncroh-node.workspace = true
 anyhow.workspace = true
@@ -18,7 +27,6 @@ directories.workspace = true
 notify-debouncer-full.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 tracing.workspace = true
-tracing-appender.workspace = true
 tracing-journald.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true

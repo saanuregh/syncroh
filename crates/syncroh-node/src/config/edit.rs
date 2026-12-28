@@ -17,16 +17,21 @@ use syncroh_core::spec::parse_fingerprint;
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
 
 use super::{
-    Config, ConfigError, DEFAULT_MTIME_TOLERANCE_S, DEFAULT_TRASH_DAYS, FolderConfig, is_managed,
+    Config, ConfigError, ConfigFile, DEFAULT_MTIME_TOLERANCE_S, DEFAULT_TRASH_DAYS, FolderConfig,
+    is_managed,
 };
 
 /// Checks that `folder` can be added as a `[[folder]]` table (the config is not managed, the
 /// id and path are free and valid) and returns the edited file, written only by
 /// [`PreparedEdit::commit`]. Settings at their defaults are left out.
-pub fn prepare_add_folder(path: &Path, folder: &FolderConfig) -> Result<PreparedEdit, ConfigError> {
-    let Some(folder_path) = folder.path.to_str() else {
+pub fn prepare_add_folder(
+    file: &ConfigFile,
+    folder: &FolderConfig,
+) -> Result<PreparedEdit, ConfigError> {
+    let written = file.written_path(folder)?;
+    let Some(folder_path) = written.to_str() else {
         return Err(ConfigError::Invalid {
-            path: path.to_owned(),
+            path: file.path().to_owned(),
             message: format!(
                 "folder {:?}: path {} is not valid UTF-8, which syncroh.toml cannot hold",
                 folder.id,
@@ -34,7 +39,7 @@ pub fn prepare_add_folder(path: &Path, folder: &FolderConfig) -> Result<Prepared
             ),
         });
     };
-    prepare(path, |doc| {
+    prepare(file, |doc| {
         let folders = doc
             .entry("folder")
             .or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
@@ -53,8 +58,8 @@ pub fn prepare_add_folder(path: &Path, folder: &FolderConfig) -> Result<Prepared
 }
 
 /// Removes the `[[folder]]` table with this id.
-pub fn remove_folder(path: &Path, id: &str) -> Result<(), ConfigError> {
-    prepare(path, |doc| {
+pub fn remove_folder(file: &ConfigFile, id: &str) -> Result<(), ConfigError> {
+    prepare(file, |doc| {
         let Some(folders) = doc.get_mut("folder").and_then(Item::as_array_of_tables_mut) else {
             return Err(EditRefusal::Missing(id.to_owned()));
         };
@@ -76,7 +81,7 @@ pub fn remove_folder(path: &Path, id: &str) -> Result<(), ConfigError> {
 /// not managed, pins no root, names no other cluster ID, and stays valid. Returns the edited
 /// file, written only by [`PreparedEdit::commit`].
 pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedEdit, ConfigError> {
-    prepare(path, |doc| {
+    prepare(&ConfigFile::new(path, None), |doc| {
         let cluster = doc
             .entry("cluster")
             .or_insert(Item::Table(Table::new()))
@@ -105,12 +110,12 @@ pub fn prepare_cluster_root(path: &Path, root: &Fingerprint) -> Result<PreparedE
 /// the same EndpointId), so the device can reach the inviter to enroll without discovery.
 /// Returns the edited file, written only by [`PreparedEdit::commit`].
 pub fn prepare_joined_cluster(
-    path: &Path,
+    file: &ConfigFile,
     root: &Fingerprint,
     cluster_id: &Fingerprint,
     inviter: &EndpointAddr,
 ) -> Result<PreparedEdit, ConfigError> {
-    prepare(path, |doc| {
+    prepare(file, |doc| {
         let cluster = doc
             .entry("cluster")
             .or_insert(Item::Table(Table::new()))
@@ -159,7 +164,7 @@ pub fn prepare_rotated_root(
     root: &Fingerprint,
     cluster_id: &Fingerprint,
 ) -> Result<PreparedEdit, ConfigError> {
-    prepare(path, |doc| {
+    prepare(&ConfigFile::new(path, None), |doc| {
         let cluster = doc
             .entry("cluster")
             .or_insert(Item::Table(Table::new()))
@@ -199,6 +204,11 @@ pub fn prepare_new_config(
     cluster["root"] = value(format!("sha384:{root}"));
     cluster["id"] = value(format!("sha384:{root}"));
     doc["cluster"] = Item::Table(cluster);
+    new_file(path, &doc)
+}
+
+/// `doc` as a file that must not exist yet, validated.
+pub(super) fn new_file(path: &Path, doc: &DocumentMut) -> Result<PreparedEdit, ConfigError> {
     let text = doc.to_string();
     let config = Config::parse(&text, path)?;
     Ok(PreparedEdit {
@@ -209,7 +219,7 @@ pub fn prepare_new_config(
     })
 }
 
-enum EditRefusal {
+pub(super) enum EditRefusal {
     NotFolderList,
     NotClusterTable,
     NotNetworkTable,
@@ -303,10 +313,11 @@ fn create_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
 }
 
 /// Reads, edits and validates the result as a [`Config`].
-fn prepare(
-    path: &Path,
+pub(super) fn prepare(
+    file: &ConfigFile,
     change: impl FnOnce(&mut DocumentMut) -> Result<(), EditRefusal>,
 ) -> Result<PreparedEdit, ConfigError> {
+    let path = file.path();
     if is_managed(path)? {
         return Err(ConfigError::Managed {
             path: path.to_owned(),
@@ -355,7 +366,7 @@ fn prepare(
         },
     })?;
     let edited = doc.to_string();
-    let config = Config::parse(&edited, path)?;
+    let config = file.parse(&edited)?;
     Ok(PreparedEdit {
         path: path.to_owned(),
         text: edited,

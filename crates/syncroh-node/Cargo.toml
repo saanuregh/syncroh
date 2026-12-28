@@ -19,6 +19,7 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tracing.workspace = true
+tracing-appender.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bao-tree.workspace = true
@@ -33,6 +34,7 @@ toml_edit.workspace = true
 zeroize.workspace = true
 keyring-core.workspace = true
 data-encoding.workspace = true
+directories.workspace = true
 axum = { workspace = true, features = ["http1", "tokio", "form", "query"] }
 futures-util.workspace = true
 qrcode = { workspace = true, features = ["svg"] }

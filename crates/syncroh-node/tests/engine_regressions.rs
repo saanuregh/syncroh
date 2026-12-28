@@ -5,9 +5,6 @@
 //! Engine regressions from the full deep review: startup with a broken policy, identical
 //! content at several paths, retries of files that keep changing.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use iroh::endpoint::{ConnectionError, Endpoint, presets::Empty};
@@ -114,12 +111,8 @@ async fn identical_content_at_several_paths_all_lands() {
         a.write("photos", &format!("copy{index}.txt"), b"the same bytes");
     }
     a.write("photos", "bin/tool", b"the same bytes");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        a.folder("photos").join("bin/tool"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    set_mode(&a.folder("photos").join("bin/tool"), 0o755);
     let node_a = a.start(&cluster).await.unwrap();
     let node_b = b.start(&cluster).await.unwrap();
     introduce(&a, &node_a, &b, &node_b);
@@ -134,10 +127,18 @@ async fn identical_content_at_several_paths_all_lands() {
             "{name}"
         );
     }
-    let tool = std::fs::metadata(b.folder("photos").join("bin/tool")).unwrap();
-    assert_ne!(tool.permissions().mode() & 0o100, 0);
-    let copy = std::fs::metadata(b.folder("photos").join("copy0.txt")).unwrap();
-    assert_eq!(copy.permissions().mode() & 0o100, 0);
+    assert_eq!(
+        b.read("photos", "bin/tool").as_deref(),
+        Some(&b"the same bytes"[..])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = std::fs::metadata(b.folder("photos").join("bin/tool")).unwrap();
+        assert_ne!(tool.permissions().mode() & 0o100, 0);
+        let copy = std::fs::metadata(b.folder("photos").join("copy0.txt")).unwrap();
+        assert_eq!(copy.permissions().mode() & 0o100, 0);
+    }
     let tmp = b.folder("photos").join(".syncroh/tmp");
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
@@ -173,6 +174,7 @@ async fn fetch_every_member_lacks_fails_its_step() {
     let quiet = WatchSettings {
         debounce: std::time::Duration::from_secs(3600),
         full_rescan_every: std::time::Duration::from_secs(3600),
+        ..WatchSettings::default()
     };
     let store = Store::open(a.state_dir().join("index.redb")).unwrap();
     store.put_log_entries(&cluster.entries()).unwrap();

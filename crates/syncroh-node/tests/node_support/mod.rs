@@ -205,9 +205,33 @@ pub fn blake3_of(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
+/// Windows has no mode bits: there the file only becomes read-only without the owner's write bit.
 pub fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    #[cfg(windows)]
+    let permissions = {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(mode & 0o200 == 0);
+        permissions
+    };
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// Makes `link` lead to the directory `target`: a symlink, or on Windows a junction, which needs
+/// no privilege.
+pub fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

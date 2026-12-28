@@ -5,13 +5,11 @@
 //! Regression tests for storage and scanner safety and upkeep: concurrent chmod, unseen
 //! paths, directory-only ignore patterns, temp cleanup and outboard removal.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod storage_support;
 
 use storage_support::*;
 
+#[cfg(unix)]
 #[test]
 fn replace_detects_concurrent_chmod() {
     let root = local_root();
@@ -51,6 +49,7 @@ fn replace_detects_concurrent_chmod() {
     assert!(folder.list_trash().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn scan_reports_unseen_paths_as_unknown() {
     let root = local_root();
@@ -204,12 +203,20 @@ fn failed_replace_creates_no_parents() {
     assert!(!root.path().join("new").exists());
 }
 
+fn file_id(file: &Path) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::ino(&fs::metadata(file).unwrap());
+    #[cfg(windows)]
+    syncroh_windows::fs::stat(&fs::File::open(file).unwrap())
+        .unwrap()
+        .id
+}
+
 /// A crash between staging and the exchange, or between the exchange and the final
 /// metadata, leaves unfinished trash entries; opening the folder settles them from what
 /// their `data` holds, never from what was expected.
 #[test]
 fn unfinished_trash_entries_are_settled_on_open() {
-    use std::os::unix::fs::MetadataExt;
     let root = local_root();
     open_local(LocalFs::new(), root.path());
     let trash = root.path().join(".syncroh/trash");
@@ -222,7 +229,7 @@ fn unfinished_trash_entries_are_settled_on_open() {
             hex(&hash(b"old"))
         );
         if staged {
-            let ino = fs::metadata(dir.join("data")).unwrap().ino();
+            let ino = file_id(&dir.join("data"));
             meta.push_str(&format!("staged_ino={ino}\n"));
         }
         fs::write(dir.join("meta"), meta).unwrap();
@@ -266,6 +273,7 @@ fn scoped_scan_of_a_twin_directory_is_unknown() {
     assert_eq!(report.result.unknown, [path("caf\u{e9}/x.txt")]);
 }
 
+#[cfg(unix)]
 #[test]
 fn purge_continues_past_an_entry_it_cannot_remove() {
     let root = local_root();
@@ -328,10 +336,12 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
     let root = local_root();
     let outside = TempDir::new().unwrap();
     fs::create_dir(outside.path().join("deep")).unwrap();
+    #[cfg(unix)]
     symlink(outside.path(), root.path().join("link")).unwrap();
     let settings = WatchSettings {
         debounce: Duration::from_millis(200),
         full_rescan_every: Duration::from_secs(3600),
+        ..WatchSettings::default()
     };
     let (_watcher, mut scopes) = FolderWatcher::start(root.path(), settings).unwrap();
     // Wait for a post-start probe file to come through the watcher so macOS FSEvents flushes
@@ -388,11 +398,11 @@ fn one_prepared_content_serves_several_replaces() {
                 old: OldFile::Trash,
             })
             .unwrap();
-        let mode = fs::metadata(root.path().join(name))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o100 != 0, exec, "{name}");
+        #[cfg(unix)]
+        {
+            let metadata = fs::metadata(root.path().join(name)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o100 != 0, exec, "{name}");
+        }
         assert_eq!(mtime_of(&root.path().join(name)), T1);
     }
     let content = root

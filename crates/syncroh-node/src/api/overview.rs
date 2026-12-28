@@ -73,6 +73,8 @@ pub struct Overview {
     pub others: usize,
     pub others_online: usize,
     pub folders: Vec<FolderOverview>,
+    /// Folders the cluster shares with this device that it has not added, by id.
+    pub offered: Vec<String>,
     /// What waits for the user, worst first.
     pub needs: Vec<Need>,
 }
@@ -123,6 +125,7 @@ pub(super) async fn answer(node: &Arc<Node>) -> Answer {
             state: folder_state(folder),
         })
         .collect();
+    let offered = offered(node, &snapshot.status);
     Ok(Reply::Overview(Overview {
         device: snapshot.status.device.name.clone(),
         state: device_state(&snapshot, needs.len()),
@@ -130,8 +133,24 @@ pub(super) async fn answer(node: &Arc<Node>) -> Answer {
         others,
         others_online,
         folders,
+        offered,
         needs,
     }))
+}
+
+/// The folders whose members include this device in the spec the node enforces, which expands
+/// groups, without those it has already.
+fn offered(node: &Node, status: &StatusReply) -> Vec<String> {
+    let me = node.device();
+    node.transport()
+        .spec()
+        .folders
+        .into_iter()
+        .filter(|(id, folder)| {
+            folder.members.contains(&me) && status.folders.iter().all(|added| added.id != *id)
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Which side's deletes the delete guard holds.

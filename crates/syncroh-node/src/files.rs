@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! File helpers shared by the key, config and state-directory code: who owns a file, and
-//! syncing a directory after a create or rename in it.
+//! File helpers shared by the key, config and state-directory code: who owns a file, creating one
+//! for its owner alone, and syncing a directory after a create or rename in it.
 
 #[cfg(unix)]
 use std::fs;
@@ -19,10 +19,48 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+/// Does nothing: Windows documents no way to sync a directory. NTFS and ReFS log creates and
+/// renames in order, and callers sync a new file itself, which writes the log up to there, so
+/// the file should survive a crash. A later rename or delete may be undone by one, but not left
+/// half done.
+#[cfg(windows)]
 pub(crate) fn sync_parent(_: &Path) -> io::Result<()> {
     Ok(())
 }
+
+/// How the operating system names a user: a uid, or a SID on Windows.
+#[cfg(unix)]
+pub type UserId = u32;
+#[cfg(windows)]
+pub type UserId = syncroh_windows::security::Sid;
+
+/// Creates `path` for writing, for its owner alone; fails when it exists.
+#[cfg(unix)]
+pub(crate) fn create_owner_only(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+pub(crate) use syncroh_windows::security::create_file as create_owner_only;
+
+/// Creates `path` and every missing directory above it, for their owner alone. An existing one
+/// is left as it is.
+#[cfg(unix)]
+pub fn create_dir_owner_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(windows)]
+pub use syncroh_windows::security::create_dir_all as create_dir_owner_only;
 
 /// This process's effective user id.
 #[cfg(unix)]

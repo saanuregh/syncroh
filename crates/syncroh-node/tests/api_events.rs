@@ -4,9 +4,6 @@
 
 //! The local API's event stream (M3 decision 9) against a running node and API server.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use std::path::PathBuf;

@@ -52,6 +52,8 @@ mod names;
 mod probe;
 mod steps;
 mod trash;
+#[cfg(windows)]
+mod windows;
 
 use std::fmt;
 use std::io;
@@ -63,7 +65,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use syncroh_core::paths::{NfcPath, Target};
 use syncroh_core::planner::{MetadataPlan, ReplacePlan, TrashPlan};
 
-pub(crate) use backend::{Backend, FileRead, FsError, Rename};
+pub(crate) use backend::{Backend, FileRead, FsError, Rename, in_use};
 pub use content::TempFile;
 #[cfg(unix)]
 pub use local::LocalFs;
@@ -71,11 +73,8 @@ pub use memory::MemFs;
 pub(crate) use probe::CASE_PROBE;
 pub(crate) use trash::TrashContents;
 pub use trash::{PurgeOutcome, TrashEntry, TrashId, TrashReason};
-
-#[cfg(not(unix))]
-mod local_unsupported;
-#[cfg(not(unix))]
-pub use local_unsupported::LocalFs;
+#[cfg(windows)]
+pub use windows::LocalFs;
 
 pub(crate) const MARKER: &[u8] = b".syncroh";
 pub(crate) const TMP_DIR: &[u8] = b".syncroh/tmp";
@@ -229,8 +228,6 @@ pub enum StorageError {
     TrashEntryCorrupt { id: TrashId, reason: String },
     #[error("invalid temp file name {0:?}")]
     InvalidTempName(String),
-    #[error("{0}")]
-    Unsupported(&'static str),
     #[error("{op} {path}")]
     Io {
         op: &'static str,

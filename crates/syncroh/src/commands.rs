@@ -20,6 +20,7 @@ use crate::cli::{
 };
 use crate::client::{request, try_request, unexpected};
 use crate::paths::Paths;
+use crate::system;
 
 pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
     match command {
@@ -115,9 +116,10 @@ pub fn set_paused(paths: &Paths, paused: bool) -> Result<()> {
 }
 
 /// `syncroh ui`: asks the daemon for a one-time login link and opens it with the desktop's
-/// opener (`xdg-open`, or `open` on macOS); with `print`, only prints it. The opener gets a
-/// private file that redirects to the link ([`login_redirect_file`]), so the token is in no
-/// process's arguments, which other local users can read.
+/// opener (`xdg-open`, `open` on macOS, the program for web pages on Windows); with `print`, only
+/// prints it. The opener gets a private file that redirects to the link
+/// ([`login_redirect_file`]), so the token is in no process's arguments, which other local users
+/// can read.
 pub fn ui(paths: &Paths, print: bool) -> Result<()> {
     let url = match request(paths, Command::UiLogin)? {
         Reply::UiLogin { url } => url,
@@ -127,63 +129,25 @@ pub fn ui(paths: &Paths, print: bool) -> Result<()> {
         out!("{url}");
         return Ok(());
     }
-    open_in_browser(&url)
-}
-
-#[cfg(windows)]
-fn open_in_browser(_url: &str) -> Result<()> {
-    bail!("syncroh ui opens a browser only on Linux and macOS; use --print");
-}
-
-#[cfg(unix)]
-fn open_in_browser(url: &str) -> Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let file = login_redirect_file(url)?;
-    let opened = std::process::Command::new(opener)
-        .arg(&file)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match opened {
-        Ok(status) if status.success() => {
-            out!("opened the web UI in your browser");
-            Ok(())
-        }
-        Ok(status) => bail!(
-            "{opener} failed ({status}); run `syncroh ui --print` and open the link within 2 \
-             minutes"
-        ),
-        Err(error) => bail!(
-            "could not run {opener}: {error}; run `syncroh ui --print` and open the link within \
-             2 minutes"
-        ),
-    }
+    system::open_in_browser(&login_redirect_file(&url)?)?;
+    out!("opened the web UI in your browser");
+    Ok(())
 }
 
 /// Writes an owner-only HTML file that sends the browser on to `url`, replacing the one the
 /// last run wrote, and returns its path. It lives in `syncroh` under `$XDG_RUNTIME_DIR`, or
-/// under the temporary directory (per user on macOS); that folder must be this user's and
-/// closed to others. The link in it works once and for 2 minutes only.
-#[cfg(unix)]
+/// under the temporary directory (per user on macOS and Windows); that folder must be this user's
+/// and closed to others. The link in it works once and for 2 minutes only.
 fn login_redirect_file(url: &str) -> Result<std::path::PathBuf> {
     use std::fs;
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("syncroh");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
+    syncroh_node::paths::create_dir_owner_only(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
     let file = dir.join("ui-login.html");
     match fs::remove_file(&file) {
@@ -192,16 +156,11 @@ fn login_redirect_file(url: &str) -> Result<std::path::PathBuf> {
         }
         _ => {}
     }
-    let mut written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&file)
+    let mut written = system::create_private_file(&file)
         .with_context(|| format!("creating {}", file.display()))?;
-    let folder =
-        fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
-    let mine = written.metadata()?.uid();
-    if !folder.is_dir() || folder.uid() != mine || folder.mode() & 0o077 != 0 {
+    let private = system::is_private_dir(&dir, &written)
+        .with_context(|| format!("reading {}", dir.display()))?;
+    if !private {
         let _ = fs::remove_file(&file);
         bail!(
             "{} is not a folder that only you can open; remove it, or run `syncroh ui --print`",

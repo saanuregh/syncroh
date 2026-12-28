@@ -27,7 +27,8 @@
 //! All use the same format: the line `syncroh-device-seed 1`, then the seed as 64 lowercase
 //! hex digits on the next line. A key file must be a regular file (a symlink to one is fine)
 //! owned by this user or root that only its owner may read or write; anything else is
-//! refused, as ssh does. One exception: a systemd credential (`LoadCredential=`), which
+//! refused, as ssh does; on Windows the owner may also be SYSTEM or Administrators, and those two
+//! may have access. One exception: a systemd credential (`LoadCredential=`), which
 //! systemd shows as mode 0440 (an ACL grants the service's user read access) inside
 //! `$CREDENTIALS_DIRECTORY`, a directory only the service can reach; its rules are all in
 //! `allow_systemd_credential`.
@@ -122,8 +123,20 @@ pub enum KeyError {
          (chmod 600)"
     )]
     LoosePermissions { path: PathBuf, mode: u32 },
-    #[error("{path} belongs to user {uid}, not to this user or root")]
-    WrongOwner { path: PathBuf, uid: u32 },
+    #[cfg(windows)]
+    #[error(
+        "{path} may be opened by others (account {user}); allow only yourself, for example with \
+         `icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%\":F /remove:g *{user}` in cmd"
+    )]
+    OpenToOthers {
+        path: PathBuf,
+        user: crate::files::UserId,
+    },
+    #[error("{path} belongs to user {uid}, not to this user or {ROOT}")]
+    WrongOwner {
+        path: PathBuf,
+        uid: crate::files::UserId,
+    },
     #[error("{path} is not a regular file")]
     NotAFile { path: PathBuf },
     #[error("{path} is in $CREDENTIALS_DIRECTORY but cannot be trusted as a credential: {reason}")]
@@ -173,8 +186,6 @@ pub enum KeyError {
     Store(#[from] StoreError),
     #[error("the device record in the index store is damaged")]
     BadRecord,
-    #[error("key files need Unix permissions, which this platform lacks")]
-    Unsupported,
     #[error("the OS keychain is not available ({reason}); {why}")]
     KeychainUnavailable { why: &'static str, reason: String },
     #[error(
@@ -218,6 +229,13 @@ pub enum KeyError {
     #[error("cannot store the device key in the OS keychain: {reason}")]
     NotMovable { reason: &'static str },
 }
+
+/// Who else may own a key file, for messages.
+const ROOT: &str = if cfg!(windows) {
+    "an administrator"
+} else {
+    "root"
+};
 
 /// What the store keeps about the key (decision 37).
 #[derive(Serialize, Deserialize)]
@@ -499,3 +517,5 @@ fn key_location_with(
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;

@@ -5,10 +5,9 @@
 //! The engine end to end: real nodes on tempdirs over in-process iroh endpoints, the plan's
 //! task 12 tests.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
+
+use std::time::Duration;
 
 use node_support::*;
 
@@ -78,6 +77,11 @@ async fn sync_once_returns_when_idle() {
     for (path, bytes) in &files {
         assert_eq!(b.read("photos", path).as_ref(), Some(bytes), "{path}");
     }
+    // On Windows the watcher can report the files B just wrote after sync_once returned.
+    #[cfg(windows)]
+    while node_b.status().await.unwrap().folders[0].busy {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let status = node_b.status().await.unwrap();
     assert_eq!(status.device, b.fp());
     assert_eq!(
@@ -99,6 +103,7 @@ async fn sync_once_returns_when_idle() {
     node_b.stop().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loose_key_permissions_refused() {
     let a = Device::new("a", 31);
@@ -159,8 +164,7 @@ async fn missing_key_in_recorded_backend_is_error() {
 
     // The key is gone: a hard error, and no new identity appears.
     let key_copy = a.dir.path().join("key-copy");
-    std::fs::copy(a.key_path(), &key_copy).unwrap();
-    std::fs::remove_file(a.key_path()).unwrap();
+    std::fs::rename(a.key_path(), &key_copy).unwrap();
     let error = a.start(&cluster).await.err().unwrap();
     assert!(
         matches!(
@@ -308,5 +312,39 @@ async fn managed_config_edit_refused() {
     assert_eq!(status.folders.len(), 1);
 
     set_mode(&a.config_path(), 0o644);
+    node.stop().await.unwrap();
+}
+
+/// iOS runs no watcher: a change waits for a scan, which `sync_once` starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_watcher_a_change_waits_for_sync_once() {
+    let a = Device::new("a", 90);
+    let cluster = Cluster::new(&[&a], &[("photos", &[&a])]);
+    a.write_config(&cluster.root_fp(), &["photos"]);
+    a.write("photos", "first.txt", b"found by the scan at start");
+    a.start(&cluster).await.unwrap().stop().await.unwrap();
+    let node = a
+        .launch_watching(WatchSettings {
+            watcher: false,
+            debounce: Duration::from_millis(50),
+            ..WatchSettings::default()
+        })
+        .await
+        .unwrap();
+    let indexed = async |name: &str| {
+        let path = NfcPath::parse(name).unwrap();
+        node.index_entry("photos", &path).await.unwrap().is_some()
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !indexed("first.txt").await {
+        assert!(tokio::time::Instant::now() < deadline, "no scan at start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    a.write("photos", "later.txt", b"later");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!indexed("later.txt").await);
+    sync(&node).await;
+    assert!(indexed("later.txt").await);
     node.stop().await.unwrap();
 }

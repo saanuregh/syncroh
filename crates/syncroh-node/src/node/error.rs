@@ -32,7 +32,10 @@ pub enum NodeError {
         source: std::io::Error,
     },
     #[error("the state directory {path} belongs to user {uid}, not to this user")]
-    StateDirOwner { path: PathBuf, uid: u32 },
+    StateDirOwner {
+        path: PathBuf,
+        uid: crate::files::UserId,
+    },
     #[error("network.relay_token_file is not supported yet; remove it from syncroh.toml")]
     RelayTokenUnsupported,
     #[error("the endpoint's id {found} is not this device's routing key {expected}")]

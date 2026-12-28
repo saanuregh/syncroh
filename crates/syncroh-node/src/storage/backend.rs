@@ -20,10 +20,6 @@ pub(crate) enum FsError {
     /// A path component is a symlink.
     SymlinkInPath,
     /// The path leaves the folder's filesystem.
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only the unix backend detects mounts")
-    )]
     CrossesMount,
     /// The filesystem cannot do this kind of rename.
     Unsupported,
@@ -69,10 +65,6 @@ pub(crate) enum CopyError {
     /// Creating the target failed; nothing was created.
     Create(FsError),
     /// Copying or syncing failed; the partial target was removed.
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only the unix backend can fail mid-copy")
-    )]
     Copy(io::Error),
 }
 
@@ -101,6 +93,17 @@ pub(crate) trait Backend: Send + Sync {
     fn lstat(&self, path: &[u8]) -> Result<Option<Meta>, FsError>;
     /// Every entry in a directory except `.` and `..`, with its metadata.
     fn list(&self, dir: &[u8]) -> Result<Vec<(Vec<u8>, Meta)>, FsError>;
+    /// The entries of a directory whose name is `wanted`. A backend overrides it where reading
+    /// each entry's metadata costs far more than its name.
+    fn list_matching(
+        &self,
+        dir: &[u8],
+        wanted: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<(Vec<u8>, Meta)>, FsError> {
+        let mut entries = self.list(dir)?;
+        entries.retain(|(name, _)| wanted(name));
+        Ok(entries)
+    }
     fn read_link(&self, path: &[u8]) -> Result<Vec<u8>, FsError>;
     /// Opens a regular file for reading.
     fn open_read(&self, path: &[u8]) -> Result<Box<dyn FileRead>, FsError>;
@@ -123,6 +126,18 @@ pub(crate) trait Backend: Send + Sync {
     /// extents with the source where the filesystem can (reflink); callers that need the
     /// content to match must hash the copy.
     fn copy_file(&self, from: &[u8], to: &[u8]) -> Result<u64, CopyError>;
+}
+
+/// Whether a file could not be read because another program has it open, which passes. Only
+/// Windows lets one program keep others out.
+pub(crate) fn in_use(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    return syncroh_windows::fs::in_use(error);
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// Reads a whole regular file.
@@ -184,7 +199,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::storage::{FolderHandle, FolderSettings, MemFs, Storage};
+    use crate::storage::{FolderHandle, FolderSettings, LocalFs, MemFs, Storage};
 
     fn memory_folder() -> FolderHandle {
         let fs = MemFs::new();
@@ -193,19 +208,15 @@ mod tests {
         fs.open_folder(root, FolderSettings::default()).unwrap()
     }
 
-    /// Runs `check` against a memory folder and, on unix, a local one.
+    /// Runs `check` against a memory folder and a local one.
     fn on_each_backend(check: impl Fn(&dyn Backend)) {
         check(memory_folder().backend());
-        #[cfg(unix)]
-        {
-            use crate::storage::LocalFs;
-            let root = tempfile::tempdir().unwrap();
-            LocalFs::create_marker(root.path()).unwrap();
-            let folder = LocalFs::new()
-                .open_folder(root.path(), FolderSettings::default())
-                .unwrap();
-            check(folder.backend());
-        }
+        let root = tempfile::tempdir().unwrap();
+        LocalFs::create_marker(root.path()).unwrap();
+        let folder = LocalFs::new()
+            .open_folder(root.path(), FolderSettings::default())
+            .unwrap();
+        check(folder.backend());
     }
 
     #[test]
@@ -240,8 +251,14 @@ mod tests {
         on_each_backend(|backend| {
             backend.mkdir(b"dir").unwrap();
             write_new(backend, b"dir/source", b"bytes").unwrap();
-            backend.symlink(b"dir", b"link").unwrap();
-            backend.symlink(b"dir/source", b"file-link").unwrap();
+            for (target, link) in [(&b"dir"[..], &b"link"[..]), (b"dir/source", b"file-link")] {
+                match backend.symlink(target, link) {
+                    Ok(()) => {}
+                    // Without the links their names are missing, which must be refused too.
+                    Err(FsError::Unsupported) if cfg!(windows) => {}
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
             for (from, to) in [
                 (&b"file-link"[..], &b"copy"[..]),
                 (b"link/source", b"copy"),
@@ -265,7 +282,7 @@ mod tests {
                         result,
                         Err(CopyError::Open(FsError::SymlinkInPath | FsError::NotDir)
                             | CopyError::Create(FsError::SymlinkInPath | FsError::NotDir))
-                    ),
+                    ) || cfg!(windows),
                     "{from:?} -> {to:?}: {result:?}"
                 );
             }

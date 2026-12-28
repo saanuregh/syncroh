@@ -6,22 +6,23 @@
 //!
 //! No test reaches the service manager of the user running it: `HOME` and the XDG directories
 //! are in a tempdir, and `PATH` holds nothing but fake tools that record their arguments. The
-//! real systemd is covered by the VM test `nix/vm-service.nix`.
-
-// The service managers and the daemon are Unix-only for now.
-#![cfg(unix)]
+//! real systemd is covered by the VM test `nix/vm-service.nix`. Windows finds its own `schtasks`
+//! before any fake one, so its test uses the real one, and only when asked to.
 
 mod cli_support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 use cli_support::*;
 
 /// Prints the file named by the test for a query, fails when the file `fail` exists, and
 /// records every call. It uses shell builtins only, as `PATH` holds nothing else.
+#[cfg(unix)]
 const FAKE_TOOL: &str = r#"#!/bin/sh
 here=${0%/*}
 echo "$*" >> "$here/calls"
@@ -42,10 +43,12 @@ fi
 "#;
 
 /// A device whose `syncroh service` calls the fake tools.
+#[cfg(unix)]
 struct Host {
     device: Device,
 }
 
+#[cfg(unix)]
 impl Host {
     fn new() -> Host {
         let device = Device::new("a");
@@ -317,6 +320,7 @@ mod macos {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn service_refuses_the_system_paths_and_an_unusable_config() {
     let host = Host::new();
@@ -326,6 +330,95 @@ fn service_refuses_the_system_paths_and_an_unusable_config() {
     let error = host.fails("install");
     assert!(error.contains("syncroh init"), "{error}");
     assert_eq!(host.calls(), [""; 0]);
+}
+
+#[cfg(windows)]
+mod logon_task {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::*;
+
+    /// Removes the task even when the test fails.
+    struct Installed(Device, PathBuf);
+
+    impl Installed {
+        fn service(&self, verb: &str) -> (bool, String) {
+            let asked = self.0.command(&["service", verb]);
+            let output = Command::new(&self.1)
+                .args(asked.get_args())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            (output.status.success(), text)
+        }
+
+        fn ok(&self, verb: &str) -> String {
+            let (success, text) = self.service(verb);
+            assert!(success, "service {verb} failed:\n{text}");
+            text
+        }
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let _ = self.service("uninstall");
+        }
+    }
+
+    /// Registers a real task for the user running it and replaces one that is there, so it runs
+    /// only where `SYNCROH_TEST_LOGON_TASK` says that is fine, such as on CI.
+    #[test]
+    fn install_runs_the_daemon_and_uninstall_keeps_the_users_files() {
+        if std::env::var_os("SYNCROH_TEST_LOGON_TASK").is_none() {
+            println!("skipped: SYNCROH_TEST_LOGON_TASK is not set");
+            return;
+        }
+        let device = Device::new("a");
+        device.write_config(None, &[], None);
+        // The packages put both programs in one directory; the tests' own build may have only
+        // one of them, and they differ only in having a console window.
+        let bin = device.path("bin");
+        fs::create_dir(&bin).unwrap();
+        let program = bin.join("syncroh.exe");
+        for name in ["syncroh.exe", "syncroh-background.exe"] {
+            fs::copy(binary(), bin.join(name)).unwrap();
+        }
+        let host = Installed(device, program);
+        let status = host.ok("status");
+        assert!(status.contains("installed: no"), "{status}");
+
+        host.ok("install");
+        let status = host.ok("status");
+        assert!(status.contains("installed: yes"), "{status}");
+        assert!(status.contains("running: yes (pid "), "{status}");
+        assert!(host.0.ok(&["status"]).starts_with("device a "));
+        assert!(host.0.path("state/logs").is_dir());
+
+        host.ok("stop");
+        host.ok("stop");
+        let status = host.ok("status");
+        assert!(status.contains("running: no"), "{status}");
+        host.ok("start");
+        host.ok("restart");
+        // Installing again replaces the task and restarts the daemon.
+        host.ok("install");
+        assert!(host.0.ok(&["status"]).starts_with("device a "));
+
+        host.ok("uninstall");
+        let status = host.ok("status");
+        assert!(status.contains("installed: no"), "{status}");
+        assert!(host.0.config_path().exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_system_paths_are_refused() {
+    let error = Device::new("a").fails(&["--system", "status"]);
+    assert!(error.contains("not supported on Windows"), "{error}");
 }
 
 /// With `--log-dir` nothing reads stderr, so the reason a daemon gave up must be in the file.
@@ -364,18 +457,23 @@ fn run_logs_to_daily_files_in_an_owner_only_directory() {
         log.contains("ERROR") && log.contains("syncroh.toml"),
         "{log}"
     );
-    let mode = fs::metadata(&logs).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&logs).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    #[cfg(windows)]
+    {
+        use syncroh_windows::security::{exposure, open_dir};
+        assert_eq!(exposure(&open_dir(&logs).unwrap()).unwrap(), None);
+    }
 
     let child = run(true);
     wait_until("the daemon answers", || {
         device.run(&["status"]).status.success()
     });
-    let stopped = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(stopped.success());
+    ask_to_stop(&child, &device.socket());
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");

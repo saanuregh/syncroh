@@ -6,9 +6,6 @@
 //! another folder or in the trash, is copied locally instead of fetched, and every copy is
 //! re-hashed before use.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use std::path::PathBuf;

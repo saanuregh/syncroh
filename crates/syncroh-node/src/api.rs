@@ -10,6 +10,10 @@
 //!   directory of mode 0700 that belongs to the daemon's user.
 //! - Every connection's peer credentials must name the daemon's own user id; any other user is
 //!   sent one refusal and disconnected before a request is read. Root gets no exception.
+//! - On Windows the transport is a named pipe instead. The socket path only identifies it (see
+//!   `pipe_name.rs`), or names it when it is `\\.\pipe\...`. Only the daemon's user may open the
+//!   pipe, and not from another computer; the client checks that this user owns it before it
+//!   sends anything, since anyone may take a free pipe name.
 //! - Framing as in `syncroh/2`: a u32 big-endian length, then a postcard body of at most
 //!   [`MAX_API_FRAME`] bytes. The client sends a [`Request`] carrying [`API_VERSION`]; the
 //!   daemon answers each with one [`Response`]. A connection may carry several requests, except
@@ -27,7 +31,6 @@
 //! and words do cross it ([`Reply::Invite`], [`Command::DeviceJoin`]): they are short-lived,
 //! single-use, and the daemon never logs or stores them.
 
-#[cfg(unix)]
 pub mod server;
 
 pub(crate) mod folder_rows;
@@ -39,6 +42,8 @@ mod client;
 mod frames;
 mod lock;
 mod pairing;
+#[cfg(windows)]
+mod pipe_name;
 mod proposals;
 
 use std::fmt;
@@ -49,12 +54,13 @@ use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::{Entry, EntryBody, LogHash};
 use syncroh_core::spec::ClusterSpec;
 
+#[cfg(windows)]
+pub use client::daemon_process;
 pub use client::{ClientError, EventStream, call, subscribe};
 pub use frames::{read_frame, write_frame};
 pub use handlers::handle;
 pub use lock::{LockError, StateLock, lock_state_dir};
 pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, State};
-#[cfg(unix)]
 pub use server::{ApiListener, ServeError, serve};
 
 /// The request format version; a daemon refuses any other.

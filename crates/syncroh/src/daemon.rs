@@ -5,30 +5,28 @@
 //! `syncroh run`: the daemon. It takes the state directory's lock, binds the API socket,
 //! starts the node, then tells systemd it is ready (`Type=notify`). SIGTERM or SIGINT stops it
 //! gracefully; SIGHUP, or a change to `syncroh.toml` seen by a debounced file watcher,
-//! re-reads it (decision 19). Logs go to journald when systemd connected
-//! stderr to the journal (`JOURNAL_STREAM` names stderr's device and inode; a child that
-//! inherited the variable but redirected stderr logs to stderr), otherwise to stderr; with
-//! `--log-dir`, to daily files instead, for launchd, which keeps no log. `SYNCROH_LOG`
-//! sets the level (error, warn, info, debug or trace; info by default).
+//! re-reads it (decision 19). On Windows, Ctrl-C, Ctrl-Break and closing the console window
+//! stop it, and only the file watcher re-reads the config.
+//!
+//! Logs go to journald when systemd connected stderr to the journal (`JOURNAL_STREAM` names
+//! stderr's device and inode; a child that inherited the variable but redirected stderr logs to
+//! stderr), otherwise to stderr; with `--log-dir`, to daily files instead, for launchd and the
+//! Windows Task Scheduler, which keep no log. `SYNCROH_LOG` sets the level (error, warn, info,
+//! debug or trace; info by default).
 
 use std::path::Path;
-#[cfg(unix)]
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::error;
 use tracing::level_filters::LevelFilter;
-#[cfg(unix)]
 use tracing::{info, warn};
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::paths::Paths;
-
-/// How many daily files `--log-dir` keeps.
-const LOG_FILES: usize = 7;
+use crate::system::{self, Signal};
 
 pub fn run(paths: &Paths, log_dir: Option<&Path>) -> Result<()> {
     init_logging(log_dir)?;
@@ -53,13 +51,17 @@ fn init_logging(log_dir: Option<&Path>) -> Result<()> {
         .ok()
         .and_then(|level| level.parse::<LevelFilter>().ok())
         .unwrap_or(LevelFilter::INFO);
+    let open_log = |dir: &Path| {
+        syncroh_node::log_files::open(dir)
+            .with_context(|| format!("opening the log in {}", dir.display()))
+    };
     let files = log_dir.map(open_log).transpose()?.map(|writer| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(writer)
             .with_filter(level)
     });
-    let journald = (files.is_none() && stderr_is_journal())
+    let journald = (files.is_none() && system::stderr_is_journal())
         .then(|| tracing_journald::layer().ok())
         .flatten()
         .map(|layer| layer.with_filter(level));
@@ -84,56 +86,11 @@ fn init_logging(log_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Opens today's `syncroh.log.<date>` (UTC) in `dir`, created for the owner only: the log names
-/// the user's files.
-fn open_log(dir: &Path) -> Result<RollingFileAppender> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(dir)
-        .with_context(|| format!("creating the log directory {}", dir.display()))?;
-    RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("syncroh.log")
-        .max_log_files(LOG_FILES)
-        .build(dir)
-        .with_context(|| format!("opening the log in {}", dir.display()))
-}
-
-/// Whether `JOURNAL_STREAM` (`<device>:<inode>`) is stderr, as systemd's documentation asks
-/// services to check.
-#[cfg(unix)]
-fn stderr_is_journal() -> bool {
-    use std::os::fd::AsFd;
-    use std::os::unix::fs::MetadataExt;
-    let Some(stream) = std::env::var("JOURNAL_STREAM").ok() else {
-        return false;
-    };
-    let Some((device, inode)) = stream.split_once(':') else {
-        return false;
-    };
-    let stderr = std::io::stderr()
-        .as_fd()
-        .try_clone_to_owned()
-        .map(std::fs::File::from)
-        .and_then(|file| file.metadata());
-    stderr.is_ok_and(|meta| device.parse() == Ok(meta.dev()) && inode.parse() == Ok(meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn stderr_is_journal() -> bool {
-    false
-}
-
-#[cfg(unix)]
 async fn daemon(paths: &Paths) -> Result<()> {
     use syncroh_node::api::{ApiListener, lock_state_dir, serve};
     use syncroh_node::keys::Keychain;
     use syncroh_node::node::create_state_dir;
     use syncroh_node::{Node, NodeOptions};
-    use tokio::signal::unix::{SignalKind, signal};
 
     create_state_dir(&paths.state_dir)?;
     let lock = lock_state_dir(&paths.state_dir)?;
@@ -154,18 +111,18 @@ async fn daemon(paths: &Paths) -> Result<()> {
         socket = %listener.path().display(),
         "syncroh is running"
     );
-    notify(&[sd_notify::NotifyState::Ready]);
+    system::notify_ready();
 
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hangup = signal(SignalKind::hangup())?;
+    let mut asked = system::DaemonSignals::new()?;
     let (_watcher, mut config_changed) = watch_config(&paths.config);
     let signals = async {
         loop {
             tokio::select! {
-                _ = terminate.recv() => break,
-                _ = interrupt.recv() => break,
-                _ = hangup.recv() => reload(&node).await,
+                signal = asked.next() => match signal {
+                    Signal::Stop => break,
+                    #[cfg(unix)]
+                    Signal::Reload => reload(&node).await,
+                },
                 Some(()) = config_changed.recv() => reload(&node).await,
             }
         }
@@ -174,7 +131,7 @@ async fn daemon(paths: &Paths) -> Result<()> {
 
     info!("stopping");
     ui.stop().await;
-    notify(&[sd_notify::NotifyState::Stopping]);
+    system::notify_stopping();
     drop(listener);
     match Arc::try_unwrap(node) {
         Ok(node) => node.stop().await.context("stopping the node")?,
@@ -186,14 +143,12 @@ async fn daemon(paths: &Paths) -> Result<()> {
 
 /// How long the config must stay unchanged before it is reloaded, so an editor's several
 /// writes cause one reload.
-#[cfg(unix)]
 const CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Watches the directories holding the config file and, when it is a symlink, its target, and
 /// sends one message per settled change to the file. Editors and Nix replace the file or the
 /// link rather than writing in place, so the directory is watched, not the file. Without a
 /// watcher (it failed to start) the daemon still reloads on SIGHUP.
-#[cfg(unix)]
 fn watch_config(
     config: &Path,
 ) -> (
@@ -232,7 +187,11 @@ fn watch_config(
     let mut debouncer = match new_debouncer(CONFIG_SETTLE, None, handler) {
         Ok(debouncer) => debouncer,
         Err(error) => {
-            warn!(%error, "not watching syncroh.toml for changes; reload with SIGHUP");
+            warn!(
+                %error,
+                "not watching syncroh.toml for changes; {}",
+                system::RELOAD_BY_HAND
+            );
             return (None, receiver);
         }
     };
@@ -248,30 +207,13 @@ fn watch_config(
     (Some(debouncer), receiver)
 }
 
-#[cfg(not(unix))]
-async fn daemon(_: &Paths) -> Result<()> {
-    anyhow::bail!("the daemon needs Unix sockets for its API; Windows support comes later")
-}
-
-#[cfg(unix)]
 async fn reload(node: &syncroh_node::Node) {
-    let mut reloading = vec![sd_notify::NotifyState::Reloading];
-    if let Ok(now) = sd_notify::NotifyState::monotonic_usec_now() {
-        reloading.push(now);
-    }
-    notify(&reloading);
+    system::notify_reloading();
     match node.reload().await {
         Ok(outcome) => info!(?outcome, "reloaded syncroh.toml"),
         Err(error) => {
             warn!(error = %syncroh_node::text::error_chain(&error), "reloading syncroh.toml")
         }
     }
-    notify(&[sd_notify::NotifyState::Ready]);
-}
-
-#[cfg(unix)]
-fn notify(states: &[sd_notify::NotifyState]) {
-    if let Err(error) = sd_notify::notify(states) {
-        warn!(%error, "notifying systemd");
-    }
+    system::notify_ready();
 }

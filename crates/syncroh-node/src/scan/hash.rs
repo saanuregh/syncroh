@@ -12,7 +12,9 @@ use bao_tree::io::outboard::PostOrderMemOutboard;
 use bao_tree::{BaoTree, BlockSize, blake3};
 use syncroh_core::paths::NfcPath;
 
-use crate::storage::{FileRead, FolderHandle, FsError, Meta, StorageError, display, hex, io_error};
+use crate::storage::{
+    FileRead, FolderHandle, FsError, Meta, StorageError, display, hex, in_use, io_error,
+};
 
 /// log2 of the chunk group size in 1 KiB BLAKE3 chunks: 64 KiB groups.
 pub const CHUNK_GROUP_LOG: u8 = 6;
@@ -29,7 +31,8 @@ pub(crate) enum Outcome {
         content: [u8; 32],
         meta: Meta,
     },
-    /// The file changed or disappeared while it was hashed.
+    /// The file changed or disappeared while it was hashed, or another program keeps others
+    /// from reading it.
     Changed,
     Failed(StorageError),
 }
@@ -64,6 +67,7 @@ pub(crate) fn hash_file(
     let reader = match folder.backend().open_read(raw) {
         Ok(reader) => reader,
         Err(FsError::NotFound) => return Outcome::Changed,
+        Err(FsError::Io(error)) if in_use(&error) => return Outcome::Changed,
         Err(error) => return Outcome::Failed(error.into_storage("open", &display(raw))),
     };
     let before = match reader.meta() {
@@ -83,7 +87,9 @@ pub(crate) fn hash_file(
     };
     let root = match bao_tree::io::sync::outboard_post_order(source, tree, &mut outboard) {
         Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Outcome::Changed,
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof || in_use(&error) => {
+            return Outcome::Changed;
+        }
         Err(source) => {
             return Outcome::Failed(io_error("read", &display(raw), source));
         }

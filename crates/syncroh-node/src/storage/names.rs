@@ -115,14 +115,13 @@ fn spelling(
         None if component.is_ascii() => return Ok(Spelling::Missing),
         _ => {}
     }
-    let entries = match folder.backend().list(dir) {
+    let wanted = |name: &[u8]| nfc_name(name).as_deref() == Some(component);
+    let entries = match folder.backend().list_matching(dir, &wanted) {
         Ok(entries) => entries,
         Err(FsError::NotFound) => return Ok(Spelling::Missing),
         Err(error) => return Err(error.into_storage("list", path.as_str())),
     };
-    let mut matches = entries
-        .into_iter()
-        .filter(|(name, _)| nfc_name(name).as_deref() == Some(component));
+    let mut matches = entries.into_iter();
     match (matches.next(), matches.next()) {
         (Some((name, meta)), None) => Ok(Spelling::Found(name, meta)),
         (Some(_), Some(_)) => Err(refused(path, Refusal::AmbiguousName)),

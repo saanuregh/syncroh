@@ -2,24 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Where syncroh keeps its files. Each path is `--config`, `--state-dir` or `--socket` when
-//! given; otherwise:
-//!
-//! | | user (default) | `--system` |
-//! | --- | --- | --- |
-//! | config | `<config dir>/syncroh/syncroh.toml` | `/etc/syncroh/syncroh.toml` |
-//! | state | `<local data dir>/syncroh` | `/var/lib/syncroh` |
-//! | socket | `$XDG_RUNTIME_DIR/syncroh/api.sock`, else `<state>/api.sock` | `/run/syncroh/api.sock` |
-//!
-//! The user directories come from `directories`: on Linux `$XDG_CONFIG_HOME` (`~/.config`) and
-//! `$XDG_DATA_HOME` (`~/.local/share`). The system paths match systemd's `StateDirectory=` and
-//! `RuntimeDirectory=` named `syncroh`.
+//! Where syncroh keeps its files, from the command line's `--config`, `--state-dir`,
+//! `--socket` and `--system`; the defaults are in [`syncroh_node::paths`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use directories::ProjectDirs;
-use syncroh_node::api::SOCKET_FILE_NAME;
+use anyhow::{Result, bail};
+use syncroh_node::paths::{self, Given};
 
 use crate::cli::PathOptions;
 
@@ -34,47 +23,23 @@ pub struct Paths {
 
 impl Paths {
     pub fn resolve(options: &PathOptions) -> Result<Paths> {
-        if let (Some(config), Some(state_dir), Some(socket)) =
-            (&options.config, &options.state_dir, &options.socket)
-        {
-            return Ok(Paths {
-                config: config.clone(),
-                config_given: true,
-                state_dir: state_dir.clone(),
-                socket: socket.clone(),
-            });
+        if cfg!(windows) && options.system {
+            bail!(
+                "--system is not supported on Windows yet; run the daemon for your own user, for \
+                 example with `syncroh service install`"
+            );
         }
-        let (config, state_dir, socket) = if options.system {
-            let state = PathBuf::from("/var/lib/syncroh");
-            let socket = Path::new("/run/syncroh").join(SOCKET_FILE_NAME);
-            (
-                PathBuf::from("/etc/syncroh/syncroh.toml"),
-                state,
-                Some(socket),
-            )
-        } else {
-            let dirs = ProjectDirs::from("", "", "syncroh").context(
-                "no home directory to put syncroh's files in; pass --config, --state-dir and \
-                 --socket",
-            )?;
-            let socket = dirs.runtime_dir().map(|dir| dir.join(SOCKET_FILE_NAME));
-            (
-                dirs.config_dir().join("syncroh.toml"),
-                dirs.data_local_dir().to_owned(),
-                socket,
-            )
-        };
-        let state_dir = options.state_dir.clone().unwrap_or(state_dir);
-        let socket = options
-            .socket
-            .clone()
-            .or(socket)
-            .unwrap_or_else(|| state_dir.join(SOCKET_FILE_NAME));
+        let paths = paths::Paths::resolve(&Given {
+            config: options.config.clone(),
+            state_dir: options.state_dir.clone(),
+            socket: options.socket.clone(),
+            system: options.system,
+        })?;
         Ok(Paths {
-            config: options.config.clone().unwrap_or(config),
+            config: paths.config,
             config_given: options.config.is_some(),
-            state_dir,
-            socket,
+            state_dir: paths.state_dir,
+            socket: paths.socket,
         })
     }
 }

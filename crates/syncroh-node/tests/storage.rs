@@ -4,17 +4,16 @@
 
 //! Behaviour tests for folder storage and the scanner, on temp directories.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod storage_support;
 
 use std::cell::Cell;
 use std::io::Write;
+#[cfg(unix)]
 use std::process::Command;
 
 use storage_support::*;
 
+#[cfg(unix)]
 #[test]
 fn symlink_component_cannot_escape() {
     let outside = TempDir::new().unwrap();
@@ -96,6 +95,7 @@ fn replace_moves_old_to_trash() {
     let target = root.path().join("docs/report.txt");
     assert_eq!(fs::read(&target).unwrap(), b"version two!");
     assert_eq!(mtime_of(&target), T2);
+    #[cfg(unix)]
     assert_ne!(
         fs::metadata(&target).unwrap().permissions().mode() & 0o100,
         0
@@ -244,13 +244,17 @@ fn fallback_replace_without_exchange() {
     assert_eq!(folder.list_trash().unwrap().len(), 1);
 }
 
+#[cfg(unix)]
 const MOUNT_TEST_INNER: &str = "SYNCROH_MOUNT_TEST_INNER";
+#[cfg(unix)]
 const MOUNT_TEST_RAN: &str = "mount test ran inside a user namespace";
+#[cfg(unix)]
 const MOUNT_UNAVAILABLE: &str = "mount unavailable in the user namespace";
 
 /// Needs a second filesystem inside the folder: the test re-runs itself under
 /// `unshare --user --map-root-user --mount` and mounts a tmpfs there. Without user namespaces
 /// it prints why and passes.
+#[cfg(unix)]
 #[test]
 fn scan_stops_at_mount_boundary() {
     if std::env::var_os(MOUNT_TEST_INNER).is_some() {
@@ -282,6 +286,7 @@ fn scan_stops_at_mount_boundary() {
     assert!(output.status.success(), "inner test failed:\n{text}");
 }
 
+#[cfg(unix)]
 fn mount_boundary_inside_namespace() {
     println!("{MOUNT_TEST_RAN}");
     let root = local_root();

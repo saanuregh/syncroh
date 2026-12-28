@@ -43,8 +43,8 @@ pub struct Keychain {
 impl Keychain {
     /// The platform's keychain: the macOS login keychain; on Linux the Secret Service on the
     /// session D-Bus named by `DBUS_SESSION_BUS_ADDRESS` when its default collection is
-    /// unlocked and it answers within 2 s; on Windows the Credential Manager, which `auto`
-    /// does not pick (decision 2).
+    /// unlocked and it answers within 2 s; on Windows the Credential Manager, with entries that
+    /// stay on this computer.
     pub fn platform() -> Keychain {
         Keychain {
             open: platform::open,
@@ -288,15 +288,145 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use std::sync::Arc;
+
+    use keyring_core::{CredentialStore, Entry, Error};
+
     use super::Opened;
+    use super::this_computer::ThisComputer;
 
-    /// Windows is not supported yet (decision 2); only an explicit `keychain` uses it.
-    pub(super) const AUTO: bool = false;
+    pub(super) const AUTO: bool = true;
 
+    /// Looks for an entry that never exists, because a logon session without the user's password,
+    /// such as one over ssh with a key, has no Credential Manager, and only using it shows that.
     pub(super) fn open() -> Opened {
-        let store = windows_native_keyring_store::Store::new()
-            .map_err(|error| format!("the Windows Credential Manager cannot be opened: {error}"))?;
-        Ok(store)
+        let unavailable =
+            |error| format!("the Windows Credential Manager cannot be opened: {error}");
+        let store = windows_native_keyring_store::Store::new().map_err(unavailable)?;
+        let store: Arc<CredentialStore> = Arc::new(ThisComputer(store));
+        let probe = Entry::new_in_store(&store, super::KEYCHAIN_SERVICE, "probe");
+        match probe.and_then(|entry| entry.get_attributes()) {
+            Ok(_) | Err(Error::NoEntry) => Ok(store),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+mod this_computer {
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::sync::Arc;
+
+    use keyring_core::api::{CredentialPersistence, CredentialStoreApi};
+    use keyring_core::{CredentialStore, Entry, Result};
+
+    /// The Credential Manager with entries that stay on this computer. Its own default,
+    /// `Enterprise`, copies them to other computers with a roaming profile, and two computers
+    /// must never share one device identity.
+    pub(super) struct ThisComputer(pub(super) Arc<CredentialStore>);
+
+    impl CredentialStoreApi for ThisComputer {
+        fn vendor(&self) -> String {
+            self.0.vendor()
+        }
+
+        fn id(&self) -> String {
+            self.0.id()
+        }
+
+        fn build(
+            &self,
+            service: &str,
+            user: &str,
+            modifiers: Option<&HashMap<&str, &str>>,
+        ) -> Result<Entry> {
+            let mut modifiers = modifiers.cloned().unwrap_or_default();
+            modifiers.insert("persistence", "Local");
+            self.0.build(service, user, Some(&modifiers))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn persistence(&self) -> CredentialPersistence {
+            self.0.persistence()
+        }
+
+        fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.debug_fmt(f)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Mutex;
+
+        use super::*;
+
+        type Modifiers = Vec<(String, String)>;
+
+        /// Notes the modifiers each entry is built with, which the mock store refuses.
+        struct Recording(Arc<Mutex<Modifiers>>, Arc<CredentialStore>);
+
+        impl CredentialStoreApi for Recording {
+            fn vendor(&self) -> String {
+                self.1.vendor()
+            }
+
+            fn id(&self) -> String {
+                self.1.id()
+            }
+
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> Result<Entry> {
+                self.0.lock().unwrap().extend(
+                    modifiers
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+                );
+                self.1.build(service, user, None)
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        #[test]
+        fn every_entry_is_made_for_this_computer_only() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mock = keyring_core::mock::Store::new().unwrap();
+            let store: Arc<CredentialStore> =
+                Arc::new(ThisComputer(Arc::new(Recording(seen.clone(), mock))));
+            let seed = syncroh_core::crypto::Seed::from_bytes(&[7; 32]);
+            super::super::write_seed(&store, "device-seed-test", &seed).unwrap();
+            let read = super::super::read_seed(&store, "device-seed-test").unwrap();
+            assert_eq!(read.unwrap().as_bytes(), seed.as_bytes());
+            let seen = seen.lock().unwrap();
+            assert!(!seen.is_empty());
+            for modifier in seen.iter() {
+                assert_eq!(*modifier, ("persistence".to_owned(), "Local".to_owned()));
+            }
+        }
+
+        /// Builds an entry without writing it, so nothing reaches the Credential Manager.
+        #[cfg(windows)]
+        #[test]
+        fn the_credential_manager_knows_the_modifier() {
+            let store = windows_native_keyring_store::Store::new().unwrap();
+            let store: Arc<CredentialStore> = Arc::new(ThisComputer(store));
+            let entry = Entry::new_in_store(&store, "syncroh-test", "nobody").unwrap();
+            let entry = format!("{entry:?}");
+            assert!(entry.contains("persistence: Local"), "{entry}");
+        }
     }
 }
 

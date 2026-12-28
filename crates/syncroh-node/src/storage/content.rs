@@ -322,7 +322,7 @@ impl FolderHandle {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 
@@ -375,8 +375,11 @@ mod tests {
         let bytes: Vec<u8> = (0..200_000u32).map(|n| (n % 253) as u8).collect();
         let content = *blake3::hash(&bytes).as_bytes();
         std::fs::write(one.path().join("a.bin"), &bytes).unwrap();
-        std::os::unix::fs::symlink("a.bin", one.path().join("link.bin")).unwrap();
-        std::os::unix::fs::symlink(".", one.path().join("dir")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.bin", one.path().join("link.bin")).unwrap();
+            std::os::unix::fs::symlink(".", one.path().join("dir")).unwrap();
+        }
         let size = bytes.len() as u64;
 
         let other = *blake3::hash(b"other").as_bytes();

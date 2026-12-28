@@ -67,9 +67,9 @@ fn with_probe_name(
 /// filesystems accept the change and drop it, and some show every file as executable.
 fn keeps_exec_bit(backend: &dyn Backend, raw: &[u8]) -> Result<bool, FsError> {
     if let Err(error) = backend.create_new(raw) {
-        // A full disk, say, which tells nothing about exec bits.
+        // A full disk, say, which tells nothing about exec bits; but Windows has none anywhere.
         tracing::debug!(?error, "no file to probe exec bits with");
-        return Ok(true);
+        return Ok(!cfg!(windows));
     }
     for exec in [true, false] {
         backend.set_exec(raw, exec)?;

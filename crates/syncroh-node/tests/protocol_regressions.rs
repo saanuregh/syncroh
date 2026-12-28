@@ -6,9 +6,6 @@
 //! batch request in flight, one session per device; and from the product fix pass: outboard
 //! rebuilds only for the recorded file.
 
-// Needs folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod protocol_support;
 
 use protocol_support::*;

@@ -6,9 +6,6 @@
 //! the link or the 12 words, and then enrolls through the usual path. Relays and mDNS are off,
 //! so the joiner reaches the inviter's temporary endpoint through the addresses in the link.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 mod pairing_support;

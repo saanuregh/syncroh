@@ -5,14 +5,9 @@
 //! `syncroh device invite` and `syncroh device join` between two daemons on localhost with
 //! relays and mDNS off: the link carries the addresses.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod cli_support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 
 use cli_support::*;
 
@@ -89,9 +84,13 @@ fn join_checks_its_input_before_asking_the_daemon() {
 
 /// `syncroh ui` hands the browser an owner-only file that redirects to the login link, so the
 /// token is in no process's arguments; the next run replaces the file, and `--print` still
-/// prints the link itself.
+/// prints the link itself. On Windows the shell opens the file, which a test cannot stand in for.
+#[cfg(unix)]
 #[test]
 fn ui_opens_a_private_redirect_file_instead_of_the_link() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
     let a = Device::new("a");
     a.write_config(None, &[], None);
     let config = fs::read_to_string(a.config_path()).unwrap().replace(

@@ -1,6 +1,4 @@
 # Builds and tests syncroh on Linux, macOS and Windows (plan M3 decisions 1 and 2).
-# Windows compiles everything and runs the core tests and the syncroh-node tests that are not
-# Unix-only: the daemon refuses to run there.
 name: ci
 
 on:
@@ -46,7 +44,15 @@ jobs:
         with:
           rustflags: -D warnings
       - run: cargo check --locked --workspace --all-targets
-      - run: cargo test --locked -p syncroh-core -p syncroh-node --no-fail-fast
+      # `syncroh-background.exe`, which only the Windows packages ship.
+      - run: cargo build --locked -p syncroh --features background
+      - run: cargo test --locked --workspace --no-fail-fast
+      # Registers a real logon task. It runs only in a session a user is logged on to, and whether
+      # the runner's is one is up to GitHub, so a failure here does not fail the job.
+      - run: cargo test --locked -p syncroh --test cli_service -- --nocapture logon_task
+        continue-on-error: true
+        env:
+          SYNCROH_TEST_LOGON_TASK: "1"
 
   # Compiles the engine for phones; ubuntu runners carry an Android NDK. Nothing runs there yet.
   android:

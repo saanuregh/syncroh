@@ -6,9 +6,6 @@
 //! are written, so an older file that changes during the fetch, or a peer's outboard that does
 //! not verify, still ends in exactly the content asked for.
 
-// The writer changing the older file uses positioned writes, which `std` has only on unix.
-#![cfg(unix)]
-
 mod protocol_support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,27 +72,35 @@ async fn an_older_file_changing_during_the_fetch_still_gives_the_content() {
 /// Until `stop`: gives every group of the file at `path` other bytes, then `old`'s again, and
 /// truncates the file to half and writes it back. Says when the first group changed; returns
 /// the sweeps done.
+fn write_at(file: &std::fs::File, data: &[u8], offset: u64) {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::write_all_at(file, data, offset).unwrap();
+    #[cfg(windows)]
+    assert_eq!(
+        std::os::windows::fs::FileExt::seek_write(file, data, offset).unwrap(),
+        data.len()
+    );
+}
+
 fn sweep(
     path: &std::path::Path,
     old: &[u8],
     stop: &AtomicBool,
     started: std::sync::mpsc::Sender<()>,
 ) -> usize {
-    use std::os::unix::fs::FileExt;
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     let other = bytes(9, old.len());
     let mut sweeps = 0;
     while !stop.load(Ordering::Relaxed) {
         for source in [&other[..], old] {
             for offset in (0..old.len()).step_by(GROUP) {
-                file.write_all_at(&source[offset..offset + GROUP], offset as u64)
-                    .unwrap();
+                write_at(&file, &source[offset..offset + GROUP], offset as u64);
                 let _ = started.send(());
             }
         }
         let half = old.len() / 2;
         file.set_len(half as u64).unwrap();
-        file.write_all_at(&old[half..], half as u64).unwrap();
+        write_at(&file, &old[half..], half as u64);
         sweeps += 1;
     }
     sweeps
@@ -433,7 +438,7 @@ impl Relay {
 
 /// Flips the first byte of every part file in `tmp`.
 fn damage_part_files(tmp: &std::path::Path) {
-    use std::os::unix::fs::FileExt;
+    use std::io::Read;
     let mut damaged = 0;
     for entry in std::fs::read_dir(tmp).unwrap() {
         let path = entry.unwrap().path();
@@ -445,14 +450,14 @@ fn damage_part_files(tmp: &std::path::Path) {
         {
             continue;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .unwrap();
         let mut first = [0u8; 1];
-        file.read_exact_at(&mut first, 0).unwrap();
-        file.write_all_at(&[first[0] ^ 0xff], 0).unwrap();
+        file.read_exact(&mut first).unwrap();
+        write_at(&file, &[first[0] ^ 0xff], 0);
         damaged += 1;
     }
     assert_eq!(damaged, 1);

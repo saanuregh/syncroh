@@ -5,14 +5,9 @@
 //! Behaviour tests of the `syncroh` binary: the local API's owner check, cluster spec
 //! diff/apply, admin promotion with the recovery words, `config check`, and trash restore.
 
-// Needs the unix daemon, key files and folder storage, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod cli_support;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::process::Command;
 
 use cli_support::*;
 use syncroh_node::store::Store;
@@ -22,9 +17,14 @@ use syncroh_node::syncroh_core::spec::parse_fingerprint;
 /// Another user may not use the daemon's API even when the socket's file permissions would
 /// let them connect: the daemon checks the peer's credentials, and the client checks the
 /// daemon's. Switching users needs root, so
-/// this runs only as root (the NixOS VM test) and is skipped otherwise.
+/// this runs only as root (the NixOS VM test) and is skipped otherwise. The tests of
+/// `syncroh-windows` check the same for Windows' named pipe.
+#[cfg(unix)]
 #[test]
 fn api_socket_rejects_other_uid() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
     let probe = TempDir::new().unwrap();
     if fs::metadata(probe.path()).unwrap().uid() != 0 {
         println!("skipping api_socket_rejects_other_uid: switching users needs root");
@@ -334,6 +334,7 @@ fn trash_restore_via_cli() {
 
 /// Regression: a symlinked policy file was skipped, so `config check` and `cluster diff`
 /// reported a spec without it and "no changes"; it is refused instead.
+#[cfg(unix)]
 #[test]
 fn symlinked_spec_files_are_refused() {
     let a = Device::new("a");
@@ -364,6 +365,7 @@ fn symlinked_spec_files_are_refused() {
 }
 
 /// Regression: a FIFO as `--words-file` hung `init`; only a regular file is read.
+#[cfg(unix)]
 #[test]
 fn fifo_words_file_is_refused_without_hanging() {
     let a = Device::new("a");
@@ -421,6 +423,33 @@ fn status_and_device_key_answer_while_the_config_is_invalid() {
     assert!(status.contains("device a "), "{status}");
     let key = a.ok(&["device", "key"]);
     assert!(key.contains("name = \"a\""), "{key}");
+    daemon.stop();
+}
+
+/// A daemon that is killed, as Windows does at logoff, leaves nothing that keeps the next one
+/// from starting or that it takes for a change.
+#[test]
+fn a_killed_daemon_starts_again_with_its_files() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    a.init(7);
+    let daemon = a.start();
+    let docs = a.folder("docs");
+    a.ok(&["folder", "add", "docs", docs.to_str().unwrap()]);
+    fs::write(docs.join("keep.txt"), "kept").unwrap();
+    a.ok(&["sync"]);
+    daemon.kill();
+
+    let daemon = a.start();
+    a.ok(&["sync"]);
+    assert_eq!(fs::read_to_string(docs.join("keep.txt")).unwrap(), "kept");
+    let status = a.ok(&["status"]);
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with("folder docs running")),
+        "{status}"
+    );
     daemon.stop();
 }
 

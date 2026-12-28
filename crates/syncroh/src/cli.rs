@@ -33,6 +33,13 @@ pub struct PathOptions {
     #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
     /// Daemon API socket [default: $XDG_RUNTIME_DIR/syncroh/api.sock; --system: /run/syncroh/api.sock]
+    #[cfg_attr(
+        windows,
+        arg(
+            help = "Names the daemon's API pipe: a \\\\.\\pipe\\ name, or any path, which only \
+                    identifies it [default: <state dir>\\api.sock]"
+        )
+    )]
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
     /// Use the system service's default paths
@@ -107,7 +114,7 @@ pub enum Command {
 }
 
 /// Run the daemon in the background whenever you are logged in: a systemd user service on
-/// Linux, a launchd agent on macOS
+/// Linux, a launchd agent on macOS, a logon task on Windows
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
     /// Start the daemon now and at every login, with the --config, --state-dir and --socket

@@ -7,8 +7,6 @@
 //! (`split_scan_fewer_than_threshold_first`), where the first scan's deletes, under the
 //! threshold, went out before the folder paused.
 
-#![cfg(unix)]
-
 mod cli_support;
 
 use std::fs;

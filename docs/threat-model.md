@@ -239,6 +239,13 @@ The daemon's API socket is owner-only and checks the caller's uid; the client ch
 daemon's uid too (decision 40). Key files must be owner-only 0600, except inside a private
 systemd credentials directory (decision 65).
 
+On Windows the API is a named pipe whose access list lets in the daemon's user alone, not even
+administrators, and not over the network. Any user may take a free pipe name, so the daemon insists
+on being the first with its name, and the client checks that its own user owns the pipe before it
+sends anything. Key files and the state directory carry access lists for the user (and SYSTEM for
+directories); a key file others can read is refused. SYSTEM and Administrators are trusted as root is
+on Unix: they can take over any file.
+
 ### New devices joining
 
 A new device trusts only the root fingerprint (and, after a rotation, the cluster ID) in its

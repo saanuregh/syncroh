@@ -4,9 +4,6 @@
 
 //! Pausing a whole device, and the overview the web UI, the tray and the phone apps show.
 
-// Needs folder storage and key files, which Windows refuses (M3 decision 2).
-#![cfg(unix)]
-
 mod node_support;
 
 use std::sync::Arc;
@@ -14,6 +11,7 @@ use std::time::Duration;
 
 use node_support::*;
 use syncroh_node::api::{self, Command, Event, Health, NeedKind, Overview, Reply};
+use syncroh_node::syncroh_core::spec::FolderEntry;
 
 const PAUSE: Command = Command::SetPaused { paused: true };
 const CONTINUE: Command = Command::SetPaused { paused: false };
@@ -150,5 +148,42 @@ async fn overview_names_the_worst_state() {
         NeedKind::Folder | NeedKind::BrokenFolder
     ));
     assert!(shown.state.health <= Health::NeedsYou, "{shown:?}");
+    stop(node).await;
+}
+
+/// A folder shared with this device, by name or through a group, is offered until it is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overview_offers_shared_folders_this_device_has_not_added() {
+    let (a, b) = (Device::new("a", 8), Device::new("b", 9));
+    let cluster = Cluster::with_admins(
+        1,
+        &[a.member(), b.member()],
+        &[("notes", &["a", "b"]), ("b-only", &["b"])],
+        &[("a", &a)],
+    );
+    a.write_config(&cluster.root_fp(), &[]);
+    let node = Arc::new(a.start(&cluster).await.unwrap());
+    assert_eq!(overview(&node).await.offered, ["notes"]);
+
+    let mut spec = node.log().await.unwrap().head_spec();
+    for device in &mut spec.devices {
+        if device.name == "a" {
+            device.groups.push("phones".to_owned());
+        }
+    }
+    spec.folders.push(FolderEntry {
+        id: "photos".to_owned(),
+        devices: vec!["b".to_owned()],
+        groups: vec!["phones".to_owned()],
+        receive_only: Vec::new(),
+        send_only: Vec::new(),
+    });
+    node.apply_spec(spec).await.unwrap();
+    assert_eq!(overview(&node).await.offered, ["notes", "photos"]);
+
+    node.add_folder(FolderConfig::new("photos", a.dir.path().join("photos")))
+        .await
+        .unwrap();
+    assert_eq!(overview(&node).await.offered, ["notes"]);
     stop(node).await;
 }

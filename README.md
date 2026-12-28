@@ -8,7 +8,7 @@ Status: fourth milestone, not released. The wire and storage formats may still c
 
 - Declarative: each device has a `syncroh.toml`; the cluster is a `cluster.toml` plus `*.cedar`
   files you can keep in git.
-- One binary, CLI first; pairing with an invite link, QR code or 12 words; the device key in
+- CLI first, with a web UI; pairing with an invite link, QR code or 12 words; the device key in
   the OS keychain where one is available.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
@@ -93,6 +93,7 @@ syncroh service uninstall   # your folders, config, keys and state stay
   (`loginctl enable-linger`).
 - macOS: a launchd agent in `~/Library/LaunchAgents`; logs are in `logs/` in the state directory, one
   file a day, kept for 7 days (`syncroh run --log-dir`).
+- Windows: a logon task in the Task Scheduler; logs are in files as on macOS.
 - The service does not see your shell's environment variables. Give `--config`, `--state-dir` or
   `--socket` to `install` when you use other paths, and to the other commands as well.
 - `install` and `uninstall` never touch a service that something else set up. Run `install` again
@@ -163,9 +164,17 @@ Keyboard: `/` or Ctrl+K opens the command palette, `?` lists the keys.
 ### Platforms
 
 Linux is supported. macOS builds and passes the test suite in CI; its socket path may be at
-most 103 bytes. Windows compiles, and CI runs the tests there that need no Unix feature, but it is
-not usable yet: the daemon, `init`, folders, key files and hidden word prompts refuse to run. The
-`cross` dev shell checks both from Linux (see Development).
+most 103 bytes. The `cross` dev shell checks macOS and Windows from Linux (see Development).
+
+Windows works but is new and not yet tried on real computers beyond CI:
+
+- Files live in `%LOCALAPPDATA%\syncroh` (`config\syncroh.toml` and `data`), the device key in the
+  Windows Credential Manager, and the local API is a named pipe only you can open.
+- Folders must be on an NTFS or ReFS drive in the computer, not on FAT, exFAT or a network drive.
+- Symbolic links and names Windows cannot hold are listed by `syncroh status`, not created. Exec bits
+  stay as the other devices set them.
+- Files that are only in the cloud (OneDrive "online-only") are neither downloaded nor synced.
+- `syncroh service install` makes a logon task. There is no `--system` service.
 
 ## Headless setup on NixOS
 

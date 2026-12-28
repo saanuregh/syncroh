@@ -35,13 +35,17 @@ use syncroh_core::spec::parse_fingerprint;
 
 use crate::transport::Relays;
 
+mod base;
 mod edit;
+mod embedded;
 mod ui;
 
+pub use base::ConfigFile;
 pub use edit::{
     PreparedEdit, prepare_add_folder, prepare_cluster_root, prepare_joined_cluster,
     prepare_new_config, prepare_rotated_root, remove_folder,
 };
+pub use embedded::{EmbeddedConfig, write_embedded_config};
 pub use ui::{DEFAULT_UI_ADDRESS, UiSettings};
 
 pub const DEFAULT_TRASH_DAYS: u32 = 30;
@@ -170,13 +174,10 @@ impl FolderConfig {
 }
 
 impl Config {
-    /// Reads and validates the file at `path`.
+    /// Reads and validates the file at `path`, whose folder paths must be absolute
+    /// ([`ConfigFile::load`] allows a base for relative ones).
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        Config::parse(&text, path)
+        ConfigFile::new(path, None).load()
     }
 
     /// The cluster ID before this device holds a log: `cluster.id`, or else `cluster.root`.
@@ -186,11 +187,7 @@ impl Config {
 
     /// Parses `text`; `path` only names the file in errors.
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source: Box::new(source),
-        })?;
-        raw.validate(path)
+        ConfigFile::new(path, None).parse(text)
     }
 
     pub fn folder(&self, id: &str) -> Option<&FolderConfig> {
