@@ -193,9 +193,14 @@ fn globals(out: &mut String, shell: &Shell, page: &Page) {
             },
         )
         .hidden();
-        let _ = write!(out, "<div class=\"global\">{sync}{invite}</div>");
+        let _ = write!(
+            out,
+            "<div class=\"global\" data-block=\"global\">{sync}{invite}</div>"
+        );
+    } else {
+        out.push_str("<div class=\"global\" data-block=\"global\"></div>");
     }
-    out.push_str("<template id=\"palette-go\">");
+    out.push_str("<template id=\"palette-go\" data-block=\"palette-go\">");
     if shell.in_cluster {
         for (_, name, href, key) in NAV {
             let _ = write!(

@@ -131,7 +131,7 @@ td[data-tip]::after, .foot [data-tip]::after { left: auto; right: 0; }
   border-left: 3px solid var(--edge); border-radius: 4px; background: var(--panel); }
 .callout.warn { border-left-color: var(--warn); } .callout.bad { border-left-color: var(--bad); } .callout.ok { border-left-color: var(--ok); }
 .callout.wait { border-left-style: dashed; }
-.callout .msg { flex: 1 1 280px; min-width: 0; }
+.callout .msg { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
 .callout b i { font-style: normal; margin-right: 4px; }
 .callout.warn b i { color: var(--warn); } .callout.bad b i { color: var(--bad); } .callout.ok b i { color: var(--ok); }
 .banner { margin: 0 0 12px; }
@@ -172,7 +172,8 @@ dialog.dlg::backdrop { background: var(--scrim); }
 .pg { padding: 8px 16px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text3); }
 .pi { display: flex; justify-content: space-between; gap: 12px; padding: 5px 16px; color: var(--text); text-decoration: none; cursor: pointer; }
 .pi.sel { background: var(--sel); box-shadow: inset 2px 0 var(--accent); }
-.pi > span:first-child { flex: none; white-space: nowrap; }
+.pi > span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi > kbd { flex: none; }
 .pi.off { color: var(--text3); } .pi .why { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); font-size: 12px; }
 .pi mark { background: none; color: var(--accent); font-weight: 700; text-decoration: underline; }
 

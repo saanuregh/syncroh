@@ -472,7 +472,10 @@ pub(super) async fn confirm(
     };
     match ask(&node, Command::DeviceJoinConfirm { root: pending.root }).await {
         Ok(reply) => joined(&app, session, reply),
-        Err(error) => done(&app, session, false, error.message, "/join"),
+        Err(error) => {
+            app.ui.with_session(session, |session| session.join = None);
+            done(&app, session, false, error.message, "/join")
+        }
     }
 }
 

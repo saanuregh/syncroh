@@ -73,8 +73,15 @@ pub(super) fn device_folders(snapshot: &Snapshot, device: &DeviceRow) -> Vec<Str
         .collect()
 }
 
-/// A "Needs you" row: what waits, where to review it, and its actions on keys.
-pub(super) fn need_row(name: &str, href: &str, text: &str, controls: Vec<Control>) -> String {
+/// A "Needs you" row: what waits, where to review it, and its actions on keys. `id` is unique
+/// among the rows on the page so live refresh preserves selection.
+pub(super) fn need_row(
+    id: &str,
+    name: &str,
+    href: &str,
+    text: &str,
+    controls: Vec<Control>,
+) -> String {
     let open = if href == "/conflicts" {
         "Open"
     } else {
@@ -84,7 +91,7 @@ pub(super) fn need_row(name: &str, href: &str, text: &str, controls: Vec<Control
         "<tr data-row tabindex=\"-1\" data-id=\"need-{}\" data-href=\"{}\" data-keys=\"{}\"><td \
          class=\"c-name\"><a class=\"name\" href=\"{}\">{}</a></td><td class=\"grow\">{}</td><td \
          class=\"r\"><a class=\"btn\" href=\"{}\" tabindex=\"-1\">{open}</a>{}</td></tr>",
-        esc(name),
+        esc(id),
         esc(href),
         esc(&keys(&format!("↵ {open}"), &controls)),
         esc(href),

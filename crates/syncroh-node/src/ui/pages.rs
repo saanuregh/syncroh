@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use syncroh_core::spec::ClusterSpec;
 
 use super::auth::SessionId;
-use super::html::{count, esc, span, url_part};
+use super::html::{count, esc, short_fingerprint, span, url_part};
 use super::layout::{Page, Shell, layout};
 use super::rows::{self, Cx};
 use super::{AppState, node, states};
@@ -269,6 +269,70 @@ pub(super) async fn overview(
     finish(&app, session, &snapshot, page)
 }
 
+/// A cluster-wide warning shown in Overview's "Needs you" and as a callout on `/cluster`.
+pub(super) struct ClusterWarning {
+    pub id: &'static str,
+    pub bad: bool,
+    pub title: &'static str,
+    /// Short action line for Overview's single-line "Needs you" row.
+    pub brief: String,
+    /// Full guidance for the `/cluster` callout.
+    pub detail: String,
+}
+
+/// Active cluster-wide warnings from `status`, worst first.
+pub(super) fn cluster_warnings(status: &StatusReply) -> Vec<ClusterWarning> {
+    let mut warnings = Vec::new();
+    if status.competing_root_rotations {
+        warnings.push(ClusterWarning {
+            id: "cluster-rotations",
+            bad: true,
+            title: "Competing root rotations; cluster changes are frozen.",
+            brief: "Two root rotations compete until one side's root signs a merge.".to_owned(),
+            detail: "Two root rotations compete on different branches until one side's root signs \
+                     a merge."
+                .to_owned(),
+        });
+    }
+    if status.cluster_changes_conflict {
+        warnings.push(ClusterWarning {
+            id: "cluster-fork",
+            bad: true,
+            title: "Cluster changes conflict; cluster changes are frozen.",
+            brief: "Resolve with syncroh cluster export and syncroh cluster apply.".to_owned(),
+            detail: "Resolve with syncroh cluster export, then syncroh cluster apply to merge the \
+                     conflicting head."
+                .to_owned(),
+        });
+    }
+    if status.pruned_history_conflict {
+        warnings.push(ClusterWarning {
+            id: "cluster-pruned",
+            bad: true,
+            title: "An entry arrived for pruned history; cluster changes are frozen.",
+            brief: "Resolve with syncroh cluster export and syncroh cluster apply.".to_owned(),
+            detail: "Resolve with syncroh cluster export, then syncroh cluster apply to merge."
+                .to_owned(),
+        });
+    }
+    if let Some(root) = &status.root_rotated_to {
+        warnings.push(ClusterWarning {
+            id: "cluster-root-rotated",
+            bad: false,
+            title: "The cluster root rotated.",
+            brief: format!(
+                "Update [cluster] root to sha384:{} in syncroh.toml and restart.",
+                short_fingerprint(root)
+            ),
+            detail: format!(
+                "Update [cluster] root to {root} in syncroh.toml and restart the daemon; until \
+                 then a leaked old root could still disrupt this device."
+            ),
+        });
+    }
+    warnings
+}
+
 fn overview_main(context: &mut Cx<'_>) -> String {
     let snapshot = context.snapshot;
     let needs = needs_rows(context);
@@ -300,6 +364,7 @@ fn overview_main(context: &mut Cx<'_>) -> String {
         overall.focusable(),
         esc(&summary.join(" · "))
     );
+    out.push_str("<div data-block=\"enrollment\">");
     if !snapshot.status.enrolled {
         out.push_str(
             "<div class=\"callout wait\"><div class=\"msg\"><b><i aria-hidden=\"true\">…</i>\
@@ -308,6 +373,7 @@ fn overview_main(context: &mut Cx<'_>) -> String {
              approval needed, another admin approves on its Proposals page first.</div></div>",
         );
     }
+    out.push_str("</div>");
     let _ = write!(
         out,
         "<div data-block=\"needs\"><div class=\"sec\"><h2>Needs you</h2>"
@@ -331,13 +397,24 @@ fn overview_main(context: &mut Cx<'_>) -> String {
     out
 }
 
-/// The "Needs you" rows, worst first: stopped folders, held deletes, out-of-sync paths,
-/// conflicts, proposals.
+/// The "Needs you" rows, worst first: cluster warnings, stopped folders, held deletes,
+/// out-of-sync paths, conflicts, proposals.
 fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
     let snapshot = context.snapshot;
     let mut rows = Vec::new();
+    for warning in cluster_warnings(&snapshot.status) {
+        let text = format!("{} {}", warning.title, warning.brief);
+        rows.push(rows::need_row(
+            warning.id,
+            "Cluster",
+            "/cluster",
+            &text,
+            Vec::new(),
+        ));
+    }
     for folder in snapshot.status.folders.iter().filter(|f| states::broken(f)) {
         rows.push(rows::need_row(
+            &format!("folder-broken-{}", folder.id),
             &folder.id,
             &format!("/folders/{}", url_part(&folder.id)),
             states::reason(folder),
@@ -373,6 +450,7 @@ fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
             .filter(|control| control.enabled() && control.key != Some('w'))
             .collect();
         rows.push(rows::need_row(
+            &format!("folder-{}", folder.id),
             &folder.id,
             &format!("/folders/{}", url_part(&folder.id)),
             &text,
@@ -397,7 +475,13 @@ fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
             },
             by_folder.join(", ")
         );
-        rows.push(rows::need_row("Conflicts", "/conflicts", &text, Vec::new()));
+        rows.push(rows::need_row(
+            "conflicts",
+            "Conflicts",
+            "/conflicts",
+            &text,
+            Vec::new(),
+        ));
     }
     for proposal in snapshot.awaiting_me() {
         let text = format!(
@@ -410,6 +494,7 @@ fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
         );
         let approve = super::controls::approve_control(context, proposal).hidden();
         rows.push(rows::need_row(
+            &format!("proposal-{}", proposal.id),
             "Proposal",
             "/proposals",
             &text,

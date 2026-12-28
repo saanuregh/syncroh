@@ -396,7 +396,7 @@
     }
     const header = $('main > .top');
     const nextHeader = nextApp.querySelector('main > .top');
-    if (header && nextHeader) header.replaceWith(document.adoptNode(nextHeader));
+    if (header && nextHeader && $('[data-block]', page())) header.replaceWith(document.adoptNode(nextHeader));
     dataAt = Number(nextApp.dataset.at) * 1000 || Date.now();
     const row = (keep && rows().find(r => r.dataset.id === keep)) || rows()[0];
     select(row, false);

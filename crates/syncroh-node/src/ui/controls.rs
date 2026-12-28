@@ -9,7 +9,9 @@
 
 use std::fmt::Write as _;
 
-use super::html::{Act, Confirm, Control, count, esc, span, token_field, url_part};
+use super::html::{
+    Act, Confirm, Control, count, esc, short_fingerprint, span, token_field, url_part,
+};
 use super::rows::{Cx, device_folders, names_or};
 use super::states::{self, Held};
 use crate::api::{DeviceRow, FolderRow, ProposalRow};
@@ -292,7 +294,9 @@ fn share_control(context: &mut Cx<'_>, folder: &FolderRow) -> Control {
 /// Approving a proposal (`a`), after a dialog that shows the whole change.
 pub(super) fn approve_control(context: &mut Cx<'_>, row: &ProposalRow) -> Control {
     let id = row.id.to_string();
-    let label = format!("Approve {}'s proposal…", row.proposer);
+    let short = short_fingerprint(&id);
+    let summary = context.snapshot.proposal_summary(row);
+    let label = format!("Approve {}'s proposal: {summary} ({short})…", row.proposer);
     let me = context.snapshot.me().map(|me| me.name.clone());
     if let Err(why) = context.snapshot.admin_only("approve") {
         return Control::new("Approve…", 'a', label, Act::Disabled(why));

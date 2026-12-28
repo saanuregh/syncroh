@@ -232,8 +232,33 @@ async fn every_page_renders_and_escapes_names() {
     let (a, b) = (Device::new("a", 69), Device::new("b", 70));
     let (cluster, served, _) = admin_with_ui(&a, &b).await;
     let (node_b, b_photos) = peer(&a, &served.node, &b, &cluster).await;
-    std::fs::write(b_photos.join("keep.txt"), b"x").unwrap();
-    trash_on_a(&served.node, &node_b, &b_photos, HOSTILE_FILE).await;
+    // Keep enough files in photos that 5 deletes stay below the 50% delete guard.
+    let kept = [
+        "keep.txt", "k1.txt", "k2.txt", "k3.txt", "k4.txt", "k5.txt", "k6.txt", "k7.txt", "k8.txt",
+        "k9.txt",
+    ];
+    let trashed = [HOSTILE_FILE, "t1.txt", "t2.txt", "t3.txt", "t4.txt"];
+    for name in kept.into_iter().chain(trashed) {
+        std::fs::write(b_photos.join(name), b"x").unwrap();
+    }
+    let photos = served.node.status().await.unwrap().folders[0].path.clone();
+    eventually("all files arrive on a", async || {
+        sync(&node_b).await;
+        sync(&served.node).await;
+        kept.into_iter()
+            .chain(trashed)
+            .all(|name| photos.join(name).exists())
+    })
+    .await;
+    for name in trashed {
+        std::fs::remove_file(b_photos.join(name)).unwrap();
+        eventually(name, async || {
+            sync(&node_b).await;
+            sync(&served.node).await;
+            !photos.join(name).exists()
+        })
+        .await;
+    }
     let client = served.client().await;
 
     for path in [
@@ -266,6 +291,29 @@ async fn every_page_renders_and_escapes_names() {
         trash.body.contains("&quot;&lt;img src=x&gt;.txt"),
         "{}",
         trash.body
+    );
+    // Folder page paginates all trash, shows exact count (5) and the 3 newest in reverse order.
+    let folder = client.get("/folders/photos").await;
+    assert!(folder.body.contains("Trash <b>5</b>"), "{}", folder.body);
+    assert!(
+        folder
+            .body
+            .contains("<h2>Trash</h2><span class=\"n\">5</span>"),
+        "{}",
+        folder.body
+    );
+    assert!(
+        !folder.body.contains("t1.txt"),
+        "oldest should drop: {}",
+        folder.body
+    );
+    let pos_t4 = folder.body.find("t4.txt").expect("t4 shown");
+    let pos_t3 = folder.body.find("t3.txt").expect("t3 shown");
+    let pos_t2 = folder.body.find("t2.txt").expect("t2 shown");
+    assert!(
+        pos_t4 < pos_t3 && pos_t3 < pos_t2,
+        "newest first: {}",
+        folder.body
     );
     assert_eq!(client.get("/folders/nope").await.status, 404);
     node_b.stop().await.unwrap();
@@ -481,6 +529,62 @@ async fn join_page_shows_only_without_a_cluster_and_joins_by_link() {
     assert_eq!(page.status, 200);
     assert!(page.body.contains("Join a cluster") && page.body.contains("name=\"link\""));
 
+    // Words join -> Step 2 (confirm); if confirmation then fails (e.g. expired/cleared on the
+    // node), the session drops the stale PendingJoin and returns to Step 1 with the error.
+    let stale_invite = inviter
+        .node
+        .create_invite("stale-words", &["docs".to_owned()])
+        .await
+        .unwrap();
+    let stale_addr = syncroh_node::pairing::InviteLink::parse(&stale_invite.link)
+        .unwrap()
+        .addr;
+    b.lookup.add_endpoint_info(stale_addr);
+    let word_fields: Vec<(&str, &str)> = stale_invite
+        .words
+        .iter()
+        .map(|word| ("word", *word))
+        .collect();
+    let paired = newcomer.act("/join", "/join", &word_fields).await;
+    assert_eq!(
+        (paired.status, paired.header("location")),
+        (303, Some("/join"))
+    );
+    let step2 = newcomer.get("/join").await;
+    assert!(
+        step2.body.contains("action=\"/join/confirm\""),
+        "expected step 2: {}",
+        step2.body
+    );
+    // Clear the node's pending confirmation as expiry would, then submit Step 2.
+    let wrong_secret = syncroh_node::syncroh_core::invite::InviteSecret::from_bytes(&[1; 16]);
+    let _ = joiner
+        .node
+        .join(wrong_secret, None, Some(inviter.node.endpoint().addr()))
+        .await;
+    let failed_confirm = newcomer.act("/join", "/join/confirm", &[]).await;
+    assert_eq!(
+        (failed_confirm.status, failed_confirm.header("location")),
+        (303, Some("/join"))
+    );
+    let recovered = newcomer.get("/join").await;
+    assert!(
+        recovered.body.contains("callout bad flash"),
+        "expected error flash: {}",
+        recovered.body
+    );
+    assert!(
+        recovered.body.contains("name=\"link\"")
+            && !recovered.body.contains("action=\"/join/confirm\""),
+        "must return to step 1 instead of looping on step 2: {}",
+        recovered.body
+    );
+    // Remove the unconfirmed device entry on the inviter so the link join below starts clean.
+    let removed = member
+        .act("/devices", "/devices/remove", &[("name", "stale-words")])
+        .await;
+    assert_eq!(removed.status, 303);
+
     let invite = inviter
         .node
         .create_invite("b", &["docs".to_owned()])
@@ -571,4 +675,266 @@ async fn a_non_loopback_ui_address_is_refused_at_start() {
     let error = a.start(&cluster).await.err().expect("refused");
     let text = format!("{error:?}");
     assert!(text.contains("not a loopback address"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overview_and_cluster_page_show_rotation_and_fork_warnings() {
+    let (a, b) = (Device::new("a", 80), Device::new("b", 81));
+    let cluster = Cluster::with_admins(
+        1,
+        &[a.member(), b.member()],
+        &[("photos", &["a", "b"])],
+        &[("a", &a), ("b", &b)],
+    );
+    let photos_a = folder_dir(&a, "photos");
+    let photos_b = folder_dir(&b, "photos");
+    std::fs::write(
+        a.config_path(),
+        config(
+            "a",
+            Some(&cluster.root_fp()),
+            &[("photos", &photos_a)],
+            UI_ON,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        b.config_path(),
+        config(
+            "b",
+            Some(&cluster.root_fp()),
+            &[("photos", &photos_b)],
+            UI_ON,
+        ),
+    )
+    .unwrap();
+    let served_a = serve(&a, a.start(&cluster).await.unwrap()).await;
+    let node_b = b.start(&cluster).await.unwrap();
+    introduce(&a, &served_a.node, &b, &node_b);
+    sync(&served_a.node).await;
+    sync(&node_b).await;
+
+    // Root rotation without restart: Overview warns in Needs you, /cluster shows the new root
+    // and warns to update [cluster] root.
+    let plan = served_a.node.rotation_plan().await.unwrap();
+    let new_root = SigningKey::from_seed(&Seed::from_bytes(&[92; 32]), "root").unwrap();
+    let new_root_fp = new_root.public().fingerprint();
+    let mut rotation = Entry::new(
+        plan.head,
+        EntryBody::RootRotate {
+            new_root: new_root.public(),
+        },
+    );
+    rotation.sign(&cluster.root).unwrap();
+    rotation.sign(&new_root).unwrap();
+    served_a.node.apply_rotation(rotation).await.unwrap();
+
+    let client = served_a.client().await;
+    let overview = client.get("/").await;
+    assert_eq!(overview.status, 200);
+    assert!(!overview.body.contains("all synced"), "{}", overview.body);
+    assert!(overview.body.contains("1 need you"), "{}", overview.body);
+    assert!(
+        overview.body.contains("need-cluster-root-rotated"),
+        "{}",
+        overview.body
+    );
+    assert!(
+        overview.body.contains("href=\"/cluster\""),
+        "{}",
+        overview.body
+    );
+
+    let cluster_page = client.get("/cluster").await;
+    assert_eq!(cluster_page.status, 200);
+    assert!(
+        cluster_page
+            .body
+            .contains(&format!("aria-label=\"Fingerprint sha384:{new_root_fp}\"")),
+        "{}",
+        cluster_page.body
+    );
+    assert!(
+        cluster_page.body.contains("callout warn"),
+        "{}",
+        cluster_page.body
+    );
+
+    // Fork the membership log while disconnected: a and b each apply a different folder on the
+    // same head, then reconnect.
+    node_b.stop().await.unwrap();
+    let mut spec_a = served_a.node.log().await.unwrap().head_spec();
+    spec_a
+        .folders
+        .push(syncroh_node::syncroh_core::spec::FolderEntry {
+            id: "fork-a".to_owned(),
+            devices: vec!["a".to_owned()],
+            groups: Vec::new(),
+            receive_only: Vec::new(),
+            send_only: Vec::new(),
+        });
+    let fork_base = served_a.node.log().await.unwrap().head();
+    let mut spec_b = served_a.node.log().await.unwrap().head_spec();
+    spec_b
+        .folders
+        .push(syncroh_node::syncroh_core::spec::FolderEntry {
+            id: "fork-b".to_owned(),
+            devices: vec!["b".to_owned()],
+            groups: Vec::new(),
+            receive_only: Vec::new(),
+            send_only: Vec::new(),
+        });
+    let mut entry_b = Entry::new(fork_base, EntryBody::SpecUpdate { spec: spec_b });
+    entry_b.sign(&b.keys().signing_key().unwrap()).unwrap();
+    let b_head = entry_b.hash().unwrap().to_string();
+    let store_b = Store::open(b.state_dir().join("index.redb")).unwrap();
+    store_b.put_log_entries(&[entry_b]).unwrap();
+    drop(store_b);
+
+    served_a.node.apply_spec(spec_a).await.unwrap();
+    let node_b = b.launch().await.unwrap();
+    introduce(&a, &served_a.node, &b, &node_b);
+    eventually("a sees the forked head", async || {
+        served_a.node.log().await.unwrap().fork().is_some()
+    })
+    .await;
+
+    let overview = client.get("/").await;
+    assert!(
+        overview.body.contains("need-cluster-fork"),
+        "{}",
+        overview.body
+    );
+    let cluster_page = client.get("/cluster").await;
+    assert!(
+        cluster_page.body.contains("callout bad"),
+        "{}",
+        cluster_page.body
+    );
+    assert!(
+        cluster_page.body.contains(&b_head),
+        "conflicting head missing: {}",
+        cluster_page.body
+    );
+
+    node_b.stop().await.unwrap();
+    served_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_block_and_palette_are_swappable_and_proposals_are_distinct() {
+    // 1. Unenrolled device wraps the waiting banner, global controls, and palette-go in
+    //    [data-block] so SSE swaps clear the banner and refresh palette items on enrollment.
+    let (a, b) = (Device::new("a", 82), Device::new("b", 83));
+    let mut cluster = Cluster::with_admins(
+        1,
+        &[a.member(), b.member()],
+        &[("photos", &["a", "b"])],
+        &[("a", &a), ("b", &b)],
+    );
+    let mut two = cluster.log.head_spec();
+    two.approvals = 2;
+    cluster.log.apply(two, &cluster.root).unwrap();
+    let photos_a = folder_dir(&a, "photos");
+    let photos_b = folder_dir(&b, "photos");
+    std::fs::write(
+        a.config_path(),
+        config(
+            "a",
+            Some(&cluster.root_fp()),
+            &[("photos", &photos_a)],
+            UI_ON,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        b.config_path(),
+        config(
+            "b",
+            Some(&cluster.root_fp()),
+            &[("photos", &photos_b)],
+            UI_ON,
+        ),
+    )
+    .unwrap();
+    let served_b = serve(&b, b.launch().await.unwrap()).await;
+    let client_b = served_b.client().await;
+    let waiting = client_b.get("/").await;
+    assert!(
+        waiting.body.contains("data-block=\"enrollment\"")
+            && waiting.body.contains("Waiting to be added."),
+        "{}",
+        waiting.body
+    );
+    assert!(
+        waiting.body.contains("data-block=\"global\"")
+            && waiting.body.contains("data-block=\"palette-go\""),
+        "{}",
+        waiting.body
+    );
+
+    let served_a = serve(&a, a.start(&cluster).await.unwrap()).await;
+    introduce(&a, &served_a.node, &b, &served_b.node);
+    eventually("b enrolls", async || {
+        served_b.node.status().await.unwrap().enrolled
+    })
+    .await;
+    let enrolled = client_b.get("/").await;
+    assert!(
+        enrolled.body.contains("data-block=\"enrollment\"")
+            && !enrolled.body.contains("Waiting to be added."),
+        "{}",
+        enrolled.body
+    );
+    assert!(enrolled.body.contains("Device a"), "{}", enrolled.body);
+
+    // 2. Two open proposals from the same proposer get unique data-id and data-label values.
+    for id in ["docs", "music"] {
+        let mut spec = served_a.node.log().await.unwrap().head_spec();
+        spec.folders
+            .push(syncroh_node::syncroh_core::spec::FolderEntry {
+                id: id.to_owned(),
+                devices: vec!["a".to_owned(), "b".to_owned()],
+                groups: Vec::new(),
+                receive_only: Vec::new(),
+                send_only: Vec::new(),
+            });
+        served_a.node.apply_or_propose(spec).await.unwrap();
+    }
+    eventually("b holds two open proposals", async || {
+        served_b.node.proposals().await.unwrap().len() == 2
+    })
+    .await;
+
+    let overview = client_b.get("/").await;
+    assert!(
+        !overview.body.contains("data-id=\"need-Proposal\""),
+        "{}",
+        overview.body
+    );
+    let ids: Vec<&str> = overview
+        .body
+        .match_indices("data-id=\"need-proposal-")
+        .map(|(at, _)| {
+            let rest = &overview.body[at + 9..];
+            &rest[..rest.find('"').unwrap()]
+        })
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_ne!(ids[0], ids[1], "{ids:?}");
+
+    let props = client_b.get("/proposals").await;
+    let labels: Vec<&str> = props
+        .body
+        .match_indices("data-label=\"Approve ")
+        .map(|(at, _)| {
+            let rest = &props.body[at + 12..];
+            &rest[..rest.find('"').unwrap()]
+        })
+        .collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert_ne!(labels[0], labels[1], "{labels:?}");
+
+    served_a.stop().await;
+    served_b.stop().await;
 }

@@ -293,19 +293,45 @@ pub(super) async fn cluster(
         Err(_) if !snapshot.status.enrolled => None,
         Err(error) => return error_page(error),
     };
-    let root = fingerprint_text(&node.pinned_root());
+    let root = fingerprint_text(&node.head_root());
     let mut main = header(
         "Cluster spec",
         "read-only here; change it with syncroh cluster export, diff and apply",
     );
-    main.push_str("<div data-block=\"cluster\"><dl class=\"facts wide\">");
+    main.push_str("<div data-block=\"cluster\">");
+    for warning in super::pages::cluster_warnings(&snapshot.status) {
+        let (class, glyph) = if warning.bad {
+            ("bad", "✕")
+        } else {
+            ("warn", "!")
+        };
+        let _ = write!(
+            main,
+            "<div class=\"callout {class}\"><div class=\"msg\"><b><i aria-hidden=\"true\">\
+             {glyph}</i>{}</b> {}</div></div>",
+            esc(warning.title),
+            esc(&warning.detail)
+        );
+    }
+    main.push_str("<dl class=\"facts wide\">");
     if let Some(status) = &status {
         let _ = write!(
             main,
-            "<dt>Cluster</dt><dd>{}</dd><dt>Head</dt><dd class=\"mono\">{}</dd><dt>Log</dt><dd>{} \
-             entries</dd><dt>Admins</dt><dd>{}</dd><dt>Approvals</dt><dd>{}</dd>",
+            "<dt>Cluster</dt><dd>{}</dd><dt>Head</dt><dd class=\"mono\">{}</dd>",
             esc(&status.cluster_name),
             esc(&status.head),
+        );
+        if !status.other_heads.is_empty() {
+            let _ = write!(
+                main,
+                "<dt>Conflicting</dt><dd class=\"mono\">{}</dd>",
+                esc(&status.other_heads.join(", "))
+            );
+        }
+        let _ = write!(
+            main,
+            "<dt>Log</dt><dd>{} entries</dd><dt>Admins</dt><dd>{}</dd><dt>Approvals</dt><dd>{}\
+             </dd>",
             status.entries,
             esc(&status.admins.join(", ")),
             snapshot.approvals()

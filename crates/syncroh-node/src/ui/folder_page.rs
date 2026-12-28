@@ -39,27 +39,39 @@ pub(super) async fn folder(
         )
             .into_response();
     };
-    let conflicts = match ask(&node, Command::ConflictList { start: 0 }).await {
-        Ok(Reply::Conflicts { rows, .. }) => rows,
-        Ok(other) => return error_page(unexpected(other)),
-        Err(error) => return error_page(error),
-    };
-    let (trash, more_trash) = match ask(
-        &node,
-        Command::TrashList {
-            folder: id.clone(),
-            start: 0,
-        },
-    )
+    let conflicts = match collect_pages(|start| {
+        let node = node.clone();
+        async move {
+            match ask(&node, Command::ConflictList { start }).await {
+                Ok(Reply::Conflicts { rows, next }) => Ok((rows, next)),
+                Ok(other) => Err(error_page(unexpected(other))),
+                Err(error) => Err(error_page(error)),
+            }
+        }
+    })
     .await
     {
-        Ok(Reply::Trash { rows, next }) => (rows, next.is_some()),
-        Ok(other) => return error_page(unexpected(other)),
-        Err(error) => return error_page(error),
+        Ok(rows) => rows,
+        Err(response) => return response,
+    };
+    let trash = match collect_pages(|start| {
+        let (node, folder) = (node.clone(), id.clone());
+        async move {
+            match ask(&node, Command::TrashList { folder, start }).await {
+                Ok(Reply::Trash { rows, next }) => Ok((rows, next)),
+                Ok(other) => Err(error_page(unexpected(other))),
+                Err(error) => Err(error_page(error)),
+            }
+        }
+    })
+    .await
+    {
+        Ok(rows) => rows,
+        Err(response) => return response,
     };
     let token = app.ui.form_token(session);
     let mut context = Cx::new(&snapshot, &token);
-    let main = folder_main(&mut context, folder, &conflicts, trash, more_trash);
+    let main = folder_main(&mut context, folder, &conflicts, trash);
     let page = Page {
         nav: "folders",
         title: folder.id.clone(),
@@ -76,7 +88,6 @@ fn folder_main(
     folder: &FolderRow,
     conflicts: &[ConflictRow],
     mut trash: Vec<TrashRow>,
-    more_trash: bool,
 ) -> String {
     let controls = super::controls::folder_controls(context, folder);
     let find = |key: char| controls.iter().find(|control| control.key == Some(key));
@@ -103,11 +114,7 @@ fn folder_main(
         .filter(|row| row.folder == folder.id)
         .map(|row| row.path.clone())
         .collect();
-    let trash_count = if more_trash {
-        format!("{}+", trash.len())
-    } else {
-        trash.len().to_string()
-    };
+    let trash_count = trash.len();
     let trash_href = format!("/trash/{}", url_part(&folder.id));
     let chip = |name: &str, n: usize, anchor: &str, zero_tip: &str| {
         if n > 0 {
@@ -205,6 +212,9 @@ fn folder_main(
             paths_list(&folder_conflicts, 0)
         );
     }
+    // `TrashList` arrives oldest first; reversing before sorting keeps newer same-second
+    // entries ahead of older ones.
+    trash.reverse();
     trash.sort_by_key(|row| std::cmp::Reverse(row.trashed_at_s));
     let newest: Vec<TrashRow> = trash.into_iter().take(3).collect();
     let _ = write!(
@@ -282,4 +292,39 @@ fn folder_callout(
     }
     out.push_str("</div></div>");
     out
+}
+
+/// Walks every page of a paged API list (`ConflictList`, `TrashList`) from `start = 0`.
+async fn collect_pages<T, E, F, Fut>(mut fetch: F) -> Result<Vec<T>, E>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<T>, Option<usize>), E>>,
+{
+    let mut all = Vec::new();
+    let mut start = Some(0);
+    while let Some(from) = start {
+        let (rows, next) = fetch(from).await?;
+        all.extend(rows);
+        start = next;
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_pages;
+
+    #[tokio::test]
+    async fn collects_every_page_in_order() {
+        let pages: [&[i32]; 3] = [&[1, 2], &[3, 4], &[5]];
+        let all: Vec<i32> = collect_pages(|start| async move {
+            let index = start / 2;
+            let rows = pages[index].to_vec();
+            let next = (index + 1 < pages.len()).then_some(start + rows.len());
+            Ok::<_, ()>((rows, next))
+        })
+        .await
+        .unwrap();
+        assert_eq!(all, vec![1, 2, 3, 4, 5]);
+    }
 }
