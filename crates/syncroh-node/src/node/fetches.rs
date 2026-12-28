@@ -4,29 +4,31 @@
 
 //! Fetching content for the event loop, and the fetched content's life in `.syncroh/tmp`.
 //!
-//! A new fetch first looks for the content on this device and copies it (`reuse.rs`); only
-//! when no copy there holds it does it go to a connected peer that shares the folder. Either
-//! way the content is verified and the temp file finished before `BlocksReady`. Each attempt
-//! takes pieces from as many connected members as the file has pieces, at most
+//! A new fetch first looks for the content on this device and copies it (`reuse.rs`); only when
+//! no copy there holds it does it go to a connected peer that shares the folder. Either way the
+//! content is verified and the temp file finished before `BlocksReady`. Each attempt takes
+//! pieces from as many connected members as the file has pieces, at most
 //! [`MAX_PEERS_PER_FETCH`](crate::transfer::MAX_PEERS_PER_FETCH) (`transfer/pieces.rs`), among
 //! those that have not answered that they do not hold the content: members never asked first,
-//! then those asked longest ago, taking turns among equals so that new fetches spread across
-//! the members. Every candidate is handed to the attempt; those past the limit wait there and
-//! take the place of a member that leaves, as does a member that connects while it runs.
-//! An attempt fails once every member in it left; one that answered "not found" stays out of
-//! later attempts. A failed fetch is retried after a pause that doubles from [`FETCH_RETRY`]
-//! up to [`MAX_FETCH_RETRY`]. Once every connected
-//! member answered "not found", it waits for a new batch for its path or a member that has not
-//! answered so. A member's first session starts the pause and the failure count over, unless
-//! it answered "not found". After [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer
-//! holds the folder busy. Once every other member of the folder answered "not found", the
-//! fetch is given up and the planner gets `ApplyFailed` for its paths
-//! ([`Engine::fail_unfetchable`]).
+//! then those asked longest ago, taking turns among equals so that new fetches spread across the
+//! members. Fetches start in an order of this device's own, so that devices missing the same
+//! files begin with different ones and then get the rest from each other. Every candidate is
+//! handed to the attempt; those past the limit wait there and take the place of a member that
+//! leaves, as does a member that connects while it runs. An attempt fails once every member in
+//! it left; one that answered "not found" stays out of later attempts until it says that it
+//! holds a part. A failed fetch is retried after a pause that doubles from [`FETCH_RETRY`] up to
+//! [`MAX_FETCH_RETRY`]. Once every connected member answered "not found", it waits for a new
+//! batch for its path or a member that has not answered so. A member's first session starts the
+//! pause and the failure count over, unless it answered "not found". After
+//! [`MAX_FETCH_ATTEMPTS`] failures in a row the fetch no longer holds the folder busy. Once
+//! every other member of the folder answered "not found", the fetch is given up and the planner
+//! gets `ApplyFailed` for its paths ([`Engine::fail_unfetchable`]).
 //!
 //! One fetched content serves every replace step that puts it at some path: each step copies
 //! it (`storage/steps.rs`). The content file is removed once the last step using it finished
 //! and no fetch of it runs; a step that needs it again later fetches it again.
 
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,33 +56,26 @@ pub(super) struct FetchFailure {
 }
 
 impl Engine {
-    pub(super) fn fetch(&mut self, folder: &str, request: BlockRequest) {
-        let Some(runtime) = self.folders.get_mut(folder).filter(|r| r.takes_work()) else {
-            return;
-        };
+    /// `Command::RequestBlocks`. Returns the content if its fetch is new: the caller starts
+    /// it with [`Engine::start_fetches`] once it handed over every request it has.
+    pub(super) fn fetch(&mut self, folder: &str, request: BlockRequest) -> Option<[u8; 32]> {
+        let runtime = self.folders.get_mut(folder).filter(|r| r.takes_work())?;
         self.locator.mark_fetching(folder, request.content);
         if let Some(fetch) = runtime.fetches.get_mut(&request.content) {
             if !fetch.paths.contains(&request.path) {
                 fetch.paths.push(request.path);
             }
-            self.pump_fetches(folder);
-            return;
+            return None;
         }
         self.last_fetch += 1;
-        let id = self.last_fetch;
-        // Looking on this device first holds the fetch as running, so it neither goes to the
-        // network nor fails for want of a member meanwhile.
-        let local = self.stopping.is_none() && self.fill_locally(folder, &request, id);
-        let Some(runtime) = self.folders.get_mut(folder) else {
-            return;
-        };
+        let content = request.content;
         runtime.fetches.insert(
-            request.content,
+            content,
             Fetch {
-                id,
+                id: self.last_fetch,
                 paths: vec![request.path.clone()],
                 request,
-                running: local,
+                running: false,
                 task: None,
                 joining: None,
                 working: Default::default(),
@@ -89,11 +84,37 @@ impl Engine {
                 asked: Default::default(),
                 retry_at: None,
                 not_found: Default::default(),
+                heard: Default::default(),
             },
         );
-        if !local {
-            self.pump_fetches(folder);
+        Some(content)
+    }
+
+    /// Starts the fetches of `contents`, just handed over by [`Engine::fetch`]: each first
+    /// looks for its content on this device, which holds it as running, so it neither goes to
+    /// the network nor fails for want of a member meanwhile.
+    pub(super) fn start_fetches(&mut self, folder: &str, mut contents: Vec<[u8; 32]>) {
+        contents.sort_by_cached_key(|content| self.fetch_order.hash_one(content));
+        for content in contents {
+            let Some((request, id)) = self
+                .folders
+                .get(folder)
+                .and_then(|runtime| runtime.fetches.get(&content))
+                .filter(|fetch| !fetch.running)
+                .map(|fetch| (fetch.request.clone(), fetch.id))
+            else {
+                continue;
+            };
+            let local = self.stopping.is_none() && self.fill_locally(folder, &request, id);
+            if let Some(fetch) = self
+                .folders
+                .get_mut(folder)
+                .and_then(|runtime| runtime.fetches.get_mut(&content))
+            {
+                fetch.running = local;
+            }
         }
+        self.pump_fetches(folder);
     }
 
     /// No copy of the content is on this device: the fetch goes to the network.
@@ -193,11 +214,19 @@ impl Engine {
         let generation = runtime.generation;
         let now = tokio::time::Instant::now();
         let mut next_retry: Option<tokio::time::Instant> = None;
+        let mut waiting = Vec::new();
         for (content, fetch) in &mut runtime.fetches {
             if fetch.running {
                 fetch.add_peers(&sessions, self.fetch_turn);
-                continue;
+            } else {
+                waiting.push((self.fetch_order.hash_one(content), *content));
             }
+        }
+        waiting.sort_unstable();
+        for (_, content) in waiting {
+            let Some(fetch) = runtime.fetches.get_mut(&content) else {
+                continue;
+            };
             if !fetch.has_candidate(&members) {
                 continue;
             }
@@ -215,6 +244,7 @@ impl Engine {
             fetch.attempts += 1;
             fetch.joining = Some(joining);
             fetch.working.clear();
+            fetch.heard.clear();
             for (peer, session) in &chosen {
                 fetch.hand(*peer, session);
             }
@@ -222,7 +252,7 @@ impl Engine {
                 fetch.request.clone(),
                 self.internal.clone(),
                 folder.to_owned(),
-                *content,
+                content,
                 fetch.id,
             );
             let task = tokio::spawn(async move {
@@ -296,7 +326,11 @@ impl Engine {
         fetch.joining = None;
         fetch.working.clear();
         fetch.failures = fetch.failures.saturating_add(1);
-        fetch.not_found.extend(not_found);
+        // One that began to fetch the content after it answered is asked again.
+        let lacking = not_found
+            .into_iter()
+            .filter(|peer| !fetch.heard.contains(peer));
+        fetch.not_found.extend(lacking);
         let pause = FETCH_RETRY
             .saturating_mul(1 << (fetch.failures - 1).min(16))
             .min(MAX_FETCH_RETRY);
@@ -339,6 +373,22 @@ impl Engine {
         }
         if renewed {
             self.pump_fetches(&batch.folder);
+        }
+    }
+
+    /// `peer` says it holds a part of content fetched here, though it may have answered before
+    /// that it does not know it: the fetch may ask it again, after its pause if it is in one.
+    pub(super) fn peer_holds(&mut self, peer: Fingerprint, folder: &str, content: &[u8; 32]) {
+        let Some(fetch) = self
+            .folders
+            .get_mut(folder)
+            .and_then(|runtime| runtime.fetches.get_mut(content))
+        else {
+            return;
+        };
+        fetch.heard.insert(peer);
+        if fetch.not_found.remove(&peer) {
+            self.pump_fetches(folder);
         }
     }
 
@@ -392,6 +442,7 @@ impl Engine {
         if runtime.fetches.contains_key(&content) || runtime.content_steps.contains_key(&content) {
             return;
         }
+        self.transport.release_fetched(folder, content);
         let Some(handle) = runtime.handle.clone() else {
             return;
         };

@@ -13,7 +13,7 @@ mod protocol_support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use iroh::endpoint::{RecvStream, SendStream};
+use iroh::endpoint::SendStream;
 use protocol_support::*;
 
 const GROUP: usize = 64 * 1024;
@@ -189,19 +189,19 @@ impl Setup {
         let x_endpoint = endpoint(&x.secret).await;
         let a_addr = self.node_a.transport.endpoint().addr();
         let (upstream, accepted) = tokio::join!(
-            dial_raw(&x_endpoint, x, a, a_addr, &self.cluster),
+            dial_raw(&x_endpoint, x, a, a_addr, &self.cluster, Version::CURRENT),
             self.node_a.accept_one()
         );
         let _a_side = accepted.unwrap();
         let (x_addr, x_fp) = (x_endpoint.addr(), x.fp());
         let (session, downstream) = tokio::join!(
             self.node_b.transport.connect_addr(&x_fp, x_addr),
-            accept_raw(&x_endpoint, x, b, &self.cluster)
+            accept_raw(&x_endpoint, x, b, &self.cluster, Version::CURRENT)
         );
         let session = session.unwrap();
         let relay = Relay {
-            downstream,
-            upstream,
+            downstream: downstream.conn.clone(),
+            upstream: upstream.conn.clone(),
             outboard,
             damage: damage.then(|| self.node_b.folder.root().join(".syncroh/tmp")),
         };
@@ -213,104 +213,6 @@ impl Setup {
         session.close();
         (fetched, serving.await.unwrap())
     }
-}
-
-/// x dials `to` and runs a member's setup by hand: hello, then log heads and an empty request.
-async fn dial_raw(
-    endpoint: &Endpoint,
-    me: &Device,
-    to: &Device,
-    addr: iroh::EndpointAddr,
-    cluster: &Cluster,
-) -> Connection {
-    let conn = endpoint.connect(addr, ALPN).await.unwrap();
-    let transcript = transcript(&conn, me, to, cluster);
-    let hello = sign_hello(&me.key, &transcript, Role::Dialer, Version::CURRENT).unwrap();
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_frame(&mut send, &Message::Hello(hello))
-        .await
-        .unwrap();
-    let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
-        panic!("expected a hello");
-    };
-    verify_hello(&theirs, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
-    exchange_logs(send, recv, cluster).await;
-    conn
-}
-
-/// x accepts `from`'s connection and runs a member's setup by hand.
-async fn accept_raw(
-    endpoint: &Endpoint,
-    me: &Device,
-    from: &Device,
-    cluster: &Cluster,
-) -> Connection {
-    let conn = endpoint
-        .accept()
-        .await
-        .unwrap()
-        .accept()
-        .unwrap()
-        .await
-        .unwrap();
-    assert_eq!(conn.alpn(), ALPN);
-    let transcript = transcript(&conn, from, me, cluster);
-    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-    let Some(Message::Hello(theirs)) = read_frame(&mut recv).await.unwrap() else {
-        panic!("expected a hello");
-    };
-    verify_hello(&theirs, &transcript, Role::Dialer, Version::CURRENT).unwrap();
-    let hello = sign_hello(&me.key, &transcript, Role::Acceptor, Version::CURRENT).unwrap();
-    write_frame(&mut send, &Message::Hello(hello))
-        .await
-        .unwrap();
-    exchange_logs(send, recv, cluster).await;
-    conn
-}
-
-fn transcript(
-    conn: &Connection,
-    dialer: &Device,
-    acceptor: &Device,
-    cluster: &Cluster,
-) -> Transcript {
-    let mut exporter = [0u8; 32];
-    conn.export_keying_material(&mut exporter, ALPN, b"")
-        .unwrap();
-    let party = |device: &Device| Party {
-        endpoint_id: device.endpoint_id(),
-        device: device.fp(),
-    };
-    Transcript {
-        exporter,
-        dialer: party(dialer),
-        acceptor: party(acceptor),
-        cluster_id: cluster.root_fp(),
-    }
-}
-
-/// Both sides hold the same log: heads, an empty request each, then the control stream is only
-/// drained.
-async fn exchange_logs(mut send: SendStream, mut recv: RecvStream, cluster: &Cluster) {
-    let heads = cluster.log.heads();
-    write_frame(&mut send, &Message::LogHeads { heads })
-        .await
-        .unwrap();
-    write_frame(&mut send, &Message::LogRequest { have: None })
-        .await
-        .unwrap();
-    assert!(matches!(
-        read_frame(&mut recv).await.unwrap(),
-        Some(Message::LogHeads { .. })
-    ));
-    assert!(matches!(
-        read_frame(&mut recv).await.unwrap(),
-        Some(Message::LogRequest { have: None })
-    ));
-    tokio::spawn(async move {
-        let _send = send;
-        while let Ok(Some(_)) = read_frame(&mut recv).await {}
-    });
 }
 
 /// x's side of b's connection.

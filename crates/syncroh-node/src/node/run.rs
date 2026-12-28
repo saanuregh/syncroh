@@ -86,6 +86,8 @@ pub(super) struct Engine {
     pub(super) last_fetch: u64,
     /// Network attempts started, which take turns among the peers (`fetches.rs`).
     pub(super) fetch_turn: usize,
+    /// Orders the fetches that wait to start, differently on every device.
+    pub(super) fetch_order: std::hash::RandomState,
     /// Limits the local copies running at once (`reuse.rs`).
     pub(super) local_fills: Arc<tokio::sync::Semaphore>,
     /// While unenrolled: the task dialing `[network.addresses]` to be enrolled.
@@ -127,6 +129,7 @@ impl Engine {
             fetch_retry_at: None,
             last_fetch: 0,
             fetch_turn: 0,
+            fetch_order: std::hash::RandomState::new(),
             local_fills: Arc::new(tokio::sync::Semaphore::new(super::reuse::MAX_LOCAL_FILLS)),
             enroll_dials: None,
             events: Events::new(parts.events),

@@ -37,6 +37,7 @@ use syncroh_core::planner::{BatchRequest, BlockRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::held::{Announcements, Announcer, announcements};
 use super::log_sync;
 use super::{SessionError, SessionEvent, Shared, close_code};
 use crate::protocol::{
@@ -72,6 +73,8 @@ pub(crate) struct Link {
     pub(crate) version: Version,
     control: mpsc::Sender<Message>,
     relay: mpsc::Sender<Message>,
+    /// What this device holds of files it is still fetching (`held.rs`).
+    pub(super) held: Announcer,
     pub(crate) bulk: mpsc::Sender<Outgoing>,
     /// This side sent a batch request and awaits its `BatchesDone`.
     pub(crate) batches_requested: AtomicBool,
@@ -199,7 +202,7 @@ impl Session {
 
     /// Fetches content into the `.syncroh/tmp` of the folder registered as `folder_id`
     /// (`Command::RequestBlocks`), resuming from ranges an earlier attempt verified and, from a
-    /// `syncroh/3` peer, keeping what the file at the request's path already holds
+    /// `syncroh/3` or later peer, keeping what the file at the request's path already holds
     /// (`transfer::delta`). On success the content is verified and complete there.
     pub async fn request_blocks(
         &self,
@@ -405,7 +408,8 @@ pub(super) fn start_link(
     version: Version,
     send: SendStream,
 ) -> Arc<Link> {
-    let (control, relay, bulk) = spawn_writer(conn.clone(), send);
+    let (held, announcements) = announcements();
+    let (control, relay, bulk) = spawn_writer(conn.clone(), send, announcements);
     Arc::new(Link {
         id: shared.next_link_id(),
         conn: conn.clone(),
@@ -415,6 +419,7 @@ pub(super) fn start_link(
         version,
         control,
         relay,
+        held,
         bulk,
         batches_requested: AtomicBool::new(false),
         serving_batches: AtomicBool::new(false),
@@ -466,10 +471,12 @@ pub(super) fn close_with(conn: &Connection, error: &SessionError) {
 }
 
 /// Writes queued messages to the control stream: the caller's control queue first, then
-/// relays, then answers. Each queue keeps its own order.
+/// relays, then what this device holds of unfinished fetches, then answers. Each queue keeps
+/// its own order.
 fn spawn_writer(
     conn: Connection,
     mut send: SendStream,
+    mut held: Announcements,
 ) -> (
     mpsc::Sender<Message>,
     mpsc::Sender<Message>,
@@ -484,6 +491,14 @@ fn spawn_writer(
                 biased;
                 Some(message) = control_queue.recv() => Outgoing::Message(Box::new(message)),
                 Some(message) = relay_queue.recv() => Outgoing::Message(Box::new(message)),
+                Some(messages) = held.next() => {
+                    for message in messages {
+                        if write_frame(&mut send, &message).await.is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 Some(item) = bulk_queue.recv() => item,
                 else => break,
             };

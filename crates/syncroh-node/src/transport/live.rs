@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Step 5 of a session (see `session.rs`): reading the control stream once the session is
-//! live (log heads and entries, batch requests and batches, proposals, acknowledgements),
+//! live (log heads and entries, batch requests and batches, proposals, acknowledgements, and
+//! what peers hold of files they are still fetching),
 //! answering batch requests from the store, and serving block and outboard requests on their
 //! own streams.
 
@@ -148,6 +149,31 @@ async fn handle(
         }
         Message::Proposal(proposal) => shared.receive_proposal(link.peer, *proposal).await,
         Message::Ack(ack) => shared.receive_ack(link.peer, *ack).await,
+        Message::Held {
+            folder,
+            content,
+            ranges,
+        } if link.version.shares_unfinished() => {
+            let ranges = transfer::ranges_from_wire(&ranges)
+                .ok_or(SessionError::Unexpected("malformed held ranges"))?;
+            let peer = link.peer;
+            if shared.may_read(&peer, &folder)
+                && shared
+                    .transfers
+                    .note_held(peer, folder.clone(), content, ranges)
+            {
+                let event = SessionEvent::PeerHolds {
+                    peer,
+                    folder,
+                    content,
+                };
+                shared.emit(event).await;
+            }
+            Ok(())
+        }
+        Message::Held { .. } => Err(SessionError::Unexpected(
+            "held ranges in a version without them",
+        )),
         Message::Hello(_) | Message::GetBlocks { .. } | Message::GetOutboard { .. } => Err(
             SessionError::Unexpected("hello or block request on the control stream after setup"),
         ),

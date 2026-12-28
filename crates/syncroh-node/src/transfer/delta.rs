@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! In-place delta (M4 decision 4): before a fetch asks a `syncroh/3` peer for blocks, it keeps
+//! In-place delta (M4 decision 4): before a fetch asks a peer for blocks, it keeps
 //! the 64 KiB groups that the file now at the request's path (an older version) already holds.
 //!
 //! The fetcher asks the peer for the content's outboard ([`Message::GetOutboard`]) and keeps it
@@ -13,7 +13,8 @@
 //! hashed, so a file that changes meanwhile only makes groups fail, and those are fetched; and
 //! `finish_temp` hashes the whole result, as for every fetch. A peer that refuses, an outboard
 //! that does not verify or a failure while reading leaves the rest of the fetch to the network.
-//! The fetched outboard is not stored: the scan that follows the replace writes one.
+//! The fetched outboard is not stored, since the scan that follows the replace writes one, but
+//! its hash pairs let other devices take the reused pieces from this one meanwhile.
 
 use std::cell::RefCell;
 use std::io;
@@ -26,6 +27,7 @@ use syncroh_core::planner::BlockRequest;
 use tracing::debug;
 
 use super::crew::Source;
+use super::pieces::Job;
 use super::{TransferError, open_request, read_answer};
 use crate::protocol::{MAX_OUTBOARD_FILE, Message};
 use crate::storage::{FolderHandle, TempFile};
@@ -41,13 +43,13 @@ const READ_WINDOW: u64 = 1 << 20;
 /// the delta as empty. The temp file moves through blocking work and comes back either way.
 pub(super) async fn reuse_previous(
     source: &Source,
-    folder_id: &str,
+    job: &Job,
     folder: &FolderHandle,
     request: &BlockRequest,
-    tree: BaoTree,
     missing: ChunkRanges,
     temp: TempFile,
 ) -> (TempFile, Option<ChunkRanges>) {
+    let tree = job.tree;
     // One group (or none) has no outboard and nothing worth a round trip.
     if tree.outboard_size() == 0 || request.size > MAX_OUTBOARD_FILE || missing.is_empty() {
         return (temp, None);
@@ -62,7 +64,7 @@ pub(super) async fn reuse_previous(
             return (temp, None);
         }
     }
-    let bytes = match request_outboard(source, folder_id, request, tree).await {
+    let bytes = match request_outboard(source, &job.folder_id, request, tree).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return (temp, None),
         Err(error) => {
@@ -72,6 +74,7 @@ pub(super) async fn reuse_previous(
         }
     };
     let (folder, path, content) = (folder.clone(), request.path.clone(), request.content);
+    let holding = job.holding.clone();
     blocking(move || {
         let mut temp = temp;
         let outboard = PostOrderMemOutboard {
@@ -84,6 +87,9 @@ pub(super) async fn reuse_previous(
             return (temp, Some(ChunkRanges::empty()));
         }
         let reused = copy_matching(&folder, &path, &outboard, &missing, &mut temp);
+        if let Some(holding) = holding {
+            holding.set_pairs(outboard.data);
+        }
         (temp, Some(reused))
     })
     .await

@@ -40,9 +40,9 @@ reached.
 - Peers prove their identity with an ML-DSA-87 signature over the TLS exporter, both
   EndpointIds, both fingerprints and the cluster ID (the first root fingerprint). A signature
   from one connection or role cannot be replayed on another.
-- Devices offer and accept `syncroh/3` and `syncroh/2` and run the newest both speak. The
+- Devices offer and accept `syncroh/4` and `syncroh/3` and run the newest both speak. The
   hello's exporter label is the negotiated ALPN and the hello announces that version, so a
-  `syncroh/2` connection is byte for byte as before and never carries outboard messages.
+  `syncroh/3` connection is byte for byte as before and never carries `Held` messages.
 - Not protected: connections to relays and discovery servers use classical TLS (X25519). A
   future quantum attacker could recover their metadata, never file data (decision 8).
 
@@ -177,7 +177,7 @@ hash could have this device fill a shared folder from a private one and then fet
 
 ### In-place delta
 
-On `syncroh/3` a fetcher may keep 64 KiB groups of the older file at the same path. It keeps a
+From `syncroh/3` on a fetcher may keep 64 KiB groups of the older file at the same path. It keeps a
 peer's outboard (the file's BLAKE3 hash tree) only if every hash pair chains to the content's
 root, writes a group only from the bytes it just hashed against that outboard, and hashes the
 whole result again before use; a mismatch means the content is fetched whole, so a file changing
@@ -193,6 +193,16 @@ whose data does not verify leaves the fetch and is not asked again during it; it
 back to the queue. When two copies of a piece are in flight, the first that verifies is
 written and the other is checked and dropped, never written over it. A dishonest peer can cost
 only bandwidth and time.
+
+### Sharing a file while fetching it
+
+A device serves the pieces it verified of a file it is still fetching, under the same read check
+as any block request. Each group is checked against the content's root again as it is served, so a
+part file damaged on disk is refused, not passed on. On `syncroh/4` the device names those pieces
+(`Held`) to devices that may read the folder; the index already told them the file exists, so
+they learn only how far this device got. What a peer says it holds only decides whom to ask: a
+piece it claimed and then refused is not asked of it again during that fetch, and every block is
+verified as usual. False claims can cost time, never content.
 
 ### The local web UI
 

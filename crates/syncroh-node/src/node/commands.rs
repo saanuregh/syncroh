@@ -102,9 +102,13 @@ impl Engine {
         } else if raised {
             self.save_folder(folder).await;
         }
+        let (mut requested, mut new_fetches) = (false, Vec::new());
         for command in commands {
             match command {
-                Command::RequestBlocks(request) => self.fetch(folder, request),
+                Command::RequestBlocks(request) => {
+                    requested = true;
+                    new_fetches.extend(self.fetch(folder, request));
+                }
                 Command::CancelFetch { content } => self.cancel_fetch(folder, content),
                 Command::Replace(plan) => self.step(folder, Step::Replace(plan)),
                 Command::MoveToTrash(plan) => self.step(folder, Step::Trash(plan)),
@@ -129,6 +133,9 @@ impl Engine {
                 }
                 Command::Report(event) => self.report(folder, event),
             }
+        }
+        if requested {
+            self.start_fetches(folder, new_fetches);
         }
     }
 
@@ -275,17 +282,18 @@ impl Engine {
             return;
         }
         runtime.steps.remove(&path);
-        if let Some((hash, _)) = &content {
-            self.content_step_finished(folder, *hash);
+        if let Some((hash, place)) = content {
+            // Before the fetched copy goes, so peers find the content here all along.
+            if outcome.is_ok() {
+                self.locator.insert(folder, hash, place);
+            }
+            self.content_step_finished(folder, hash);
         }
         let Some(runtime) = self.folders.get_mut(folder) else {
             return;
         };
         match outcome {
             Ok(outcome) => {
-                if let Some((content, place)) = content {
-                    self.locator.insert(folder, content, place);
-                }
                 if let Some(copy) = outcome.conflict_copy {
                     info!(folder, %path, %copy, "kept the losing version as a conflict copy");
                     runtime.conflicts.push(copy.clone());

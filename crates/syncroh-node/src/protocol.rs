@@ -8,6 +8,8 @@
 //! previous one ([`Version`]), and a connection runs the newest both speak. `syncroh/3` adds
 //! the outboard messages ([`Message::GetOutboard`] and its answers, M4 decision 4); a
 //! `syncroh/2` session never carries them, and is otherwise byte for byte what it was.
+//! `syncroh/4` adds [`Message::Held`], with which a device still fetching a file names the
+//! pieces others can take from it already; older sessions never carry it.
 //!
 //! A frame is a u32 big-endian length, then a postcard-encoded [`Message`]. Each message kind
 //! has its own size limit ([`frame_limit`]): [`SMALL_FRAME`] for control messages and block
@@ -39,10 +41,12 @@ pub use hello::{
     verify_hello,
 };
 
-/// The ALPN of the current protocol version, [`Version::V3`].
-pub const ALPN: &[u8] = b"syncroh/3";
-/// The ALPN of the previous version, [`Version::V2`], still offered and accepted.
-pub const PREVIOUS_ALPN: &[u8] = b"syncroh/2";
+/// The ALPN of the current protocol version, [`Version::V4`].
+pub const ALPN: &[u8] = b"syncroh/4";
+/// The ALPN of the previous version, [`Version::V3`], still offered and accepted.
+pub const PREVIOUS_ALPN: &[u8] = b"syncroh/3";
+/// The ALPN of [`Version::V2`], which only a device limited to [`Version::V3`] still offers.
+const V2_ALPN: &[u8] = b"syncroh/2";
 /// The ALPN of pairing (`crate::pairing`), which only an inviter's temporary endpoint accepts.
 pub const PAIR_ALPN: &[u8] = b"syncroh/pair/1";
 /// The version a hello carries on a connection that negotiated the current version; each
@@ -70,29 +74,33 @@ pub enum Version {
     V2,
     /// `syncroh/3`: `syncroh/2` and the outboard messages.
     V3,
+    /// `syncroh/4`: `syncroh/3` and [`Message::Held`].
+    V4,
 }
 
 impl Version {
-    pub const CURRENT: Version = Version::V3;
+    pub const CURRENT: Version = Version::V4;
 
     /// The number hellos carry.
     pub const fn number(self) -> u16 {
         match self {
             Version::V2 => 2,
             Version::V3 => 3,
+            Version::V4 => 4,
         }
     }
 
     /// Its ALPN, which is also the exporter label of its hello transcript.
     pub fn alpn(self) -> &'static [u8] {
         match self {
-            Version::V2 => PREVIOUS_ALPN,
-            Version::V3 => ALPN,
+            Version::V2 => V2_ALPN,
+            Version::V3 => PREVIOUS_ALPN,
+            Version::V4 => ALPN,
         }
     }
 
     pub fn from_alpn(alpn: &[u8]) -> Option<Version> {
-        [Version::V3, Version::V2]
+        [Version::V4, Version::V3, Version::V2]
             .into_iter()
             .find(|version| version.alpn() == alpn)
     }
@@ -101,14 +109,20 @@ impl Version {
     /// `self` and the version before it (decision 43).
     pub fn alpns(self) -> Vec<Vec<u8>> {
         match self {
-            Version::V2 => vec![PREVIOUS_ALPN.to_vec()],
-            Version::V3 => vec![ALPN.to_vec(), PREVIOUS_ALPN.to_vec()],
+            Version::V2 => vec![V2_ALPN.to_vec()],
+            Version::V3 => vec![PREVIOUS_ALPN.to_vec(), V2_ALPN.to_vec()],
+            Version::V4 => vec![ALPN.to_vec(), PREVIOUS_ALPN.to_vec()],
         }
     }
 
     /// Whether a session of this version carries [`Message::GetOutboard`].
     pub fn has_outboards(self) -> bool {
         self >= Version::V3
+    }
+
+    /// Whether a session of this version carries [`Message::Held`].
+    pub fn shares_unfinished(self) -> bool {
+        self >= Version::V4
     }
 }
 
@@ -176,7 +190,7 @@ pub enum Message {
     BaseBatch(Box<BaseChunk>),
     /// [`Message::PushedBatch`] for the first batch of a base.
     PushedBaseBatch(Box<BaseChunk>),
-    /// `syncroh/3` only. The only message on an outboard stream from the requester, which
+    /// `syncroh/3` and later. The only message on an outboard stream from the requester, which
     /// holds an older version of the file and wants to know which of its 64 KiB groups it can
     /// keep (M4 decision 4). Checked like [`Message::GetBlocks`].
     GetOutboard {
@@ -193,6 +207,16 @@ pub enum Message {
     /// The refusal of a [`Message::GetOutboard`], for the same reasons as a block request's.
     OutboardRefused {
         reason: BlocksRefusal,
+    },
+    /// `syncroh/4` and later. Chunk ranges, as in [`Message::GetBlocks`], of content the sender
+    /// is still fetching that it verified and serves. On the control stream, unasked: ranges it
+    /// just gained. On a block stream, before [`BlocksRefusal::Fetching`]: all it holds, in as
+    /// many messages as it takes, none when it holds nothing yet. A hint about speed only:
+    /// whoever acts on it still checks every block.
+    Held {
+        folder: String,
+        content: [u8; 32],
+        ranges: Vec<(u64, u64)>,
     },
 }
 
@@ -236,7 +260,7 @@ pub enum BlocksRefusal {
     Unavailable,
     #[error("the request was malformed")]
     BadRequest,
-    /// The peer is fetching this content itself; ask again later.
+    /// The peer is fetching this content itself and does not hold all that was asked for yet.
     #[error("the peer is still fetching this content")]
     Fetching,
 }
@@ -456,6 +480,14 @@ mod tests {
                 },
                 SMALL_FRAME,
             ),
+            (
+                Message::Held {
+                    folder: String::new(),
+                    content: [0; 32],
+                    ranges: vec![],
+                },
+                SMALL_FRAME,
+            ),
         ];
         for (message, limit) in kinds {
             let body = postcard::to_allocvec(&message).unwrap();
@@ -470,19 +502,33 @@ mod tests {
         assert_eq!(frame_limit(14), MEDIUM_FRAME);
     }
 
-    /// `syncroh/2` keeps its ALPN, which is also its exporter label, and its hello version, so
-    /// devices from before `syncroh/3` still connect; current devices offer both.
+    /// Older versions keep their ALPN, which is also their exporter label, and their hello
+    /// version, so devices from before `syncroh/4` still connect; each version offers itself
+    /// and the one before (decision 43).
     #[test]
-    fn the_previous_version_keeps_its_names() {
-        assert_eq!(Version::V2.alpn(), b"syncroh/2");
-        assert_eq!(Version::V2.number(), 2);
-        assert_eq!(Version::from_alpn(b"syncroh/2"), Some(Version::V2));
+    fn older_versions_keep_their_names() {
+        let named = [
+            (Version::V2, b"syncroh/2", 2),
+            (Version::V3, b"syncroh/3", 3),
+            (Version::V4, b"syncroh/4", 4),
+        ];
+        for (version, alpn, number) in named {
+            assert_eq!(version.alpn(), alpn);
+            assert_eq!(version.number(), number);
+            assert_eq!(Version::from_alpn(alpn), Some(version));
+        }
         assert_eq!(Version::from_alpn(b"syncroh/1"), None);
+        assert_eq!(Version::from_alpn(b"syncroh/5"), None);
+        assert_eq!(Version::V2.alpns(), vec![b"syncroh/2".to_vec()]);
         assert_eq!(
-            Version::CURRENT.alpns(),
+            Version::V3.alpns(),
             vec![b"syncroh/3".to_vec(), b"syncroh/2".to_vec()]
         );
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(
+            Version::CURRENT.alpns(),
+            vec![b"syncroh/4".to_vec(), b"syncroh/3".to_vec()]
+        );
+        assert_eq!(PROTOCOL_VERSION, 4);
     }
 
     /// The first batch of a base travels as `BaseBatch` (tag 15) or `PushedBaseBatch` (tag 16),

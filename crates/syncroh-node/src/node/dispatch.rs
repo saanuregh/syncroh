@@ -133,6 +133,11 @@ impl Engine {
                 denied,
             } => self.on_batches_done(peer, &folder, denied),
             SessionEvent::AcksChanged { folder } => self.acks_changed(&folder),
+            SessionEvent::PeerHolds {
+                peer,
+                folder,
+                content,
+            } => self.peer_holds(peer, &folder, &content),
         }
     }
 
