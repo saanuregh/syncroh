@@ -45,6 +45,10 @@ impl Events {
         self.send(Event::Peers);
     }
 
+    pub(super) fn paused(&self) {
+        self.send(Event::Paused);
+    }
+
     /// Sends [`Event::Folder`] now, or once [`FOLDER_EVENT_GAP`] after the last one.
     pub(super) fn folder(&mut self, id: &str) {
         let now = Instant::now();

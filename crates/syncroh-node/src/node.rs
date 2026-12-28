@@ -26,6 +26,7 @@ mod fetches;
 mod folder;
 mod locator;
 mod open;
+mod pause;
 mod peers;
 mod proposals;
 mod reuse;
@@ -235,6 +236,10 @@ impl Node {
         if newest_protocol != Version::CURRENT {
             transport.set_newest_protocol(newest_protocol);
         }
+        let paused = {
+            let store = store.clone();
+            blocking(move || store.paused()).await?
+        };
         let (control, control_rx) = mpsc::unbounded_channel();
         let (events_sender, _) = broadcast::channel(EVENT_CAPACITY);
         let engine = Engine::new(run::EngineParts {
@@ -246,6 +251,7 @@ impl Node {
             watch,
             locator,
             events: events_sender.clone(),
+            paused,
         })
         .await;
         let task = tokio::spawn(engine.run(control_rx, events));
@@ -332,7 +338,7 @@ impl Node {
     /// hold it up, nor does content waiting for a peer that is not connected
     /// ([`FolderStatus::pending_fetches`] shows it).
     pub async fn sync_once(&self) -> Result<SyncReport, NodeError> {
-        self.call(Control::SyncOnce).await
+        self.call(Control::SyncOnce).await?
     }
 
     pub async fn status(&self) -> Result<NodeStatus, NodeError> {

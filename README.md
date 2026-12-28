@@ -67,6 +67,11 @@ inviter's address to its `syncroh.toml` and enrolls itself; with `approvals` abo
 opens a proposal and the device enrolls once enough admins approve. Check progress with
 `syncroh status` (`--watch` follows changes) and `syncroh sync`.
 
+`syncroh pause` stops syncing on this device until `syncroh unpause`, across restarts too: nothing
+is scanned, sent, fetched or served, while changes to the cluster still arrive. The web UI has the
+same action (`u`). It is separate from `folder resume`, which confirms deletes the delete guard
+holds.
+
 With relays off (`[network] relays = "none"`), the inviting machine must accept inbound UDP on
 the invite's random port as well as on the sync port.
 

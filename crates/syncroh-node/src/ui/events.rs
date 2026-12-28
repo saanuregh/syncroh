@@ -27,6 +27,7 @@ fn data(event: &Event) -> String {
         Event::Folder(id) => format!("folder:{id}"),
         Event::Cluster => "cluster".to_owned(),
         Event::Peers => "peers".to_owned(),
+        Event::Paused => "paused".to_owned(),
         Event::Lagged => "lagged".to_owned(),
     }
 }

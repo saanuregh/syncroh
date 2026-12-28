@@ -14,6 +14,7 @@ use super::html::{
 use super::pages::Snapshot;
 use super::states;
 use crate::api::{DeviceRow, FolderRow, TrashRow};
+pub(super) use crate::text::names_or;
 
 /// What a page's rows need: the snapshot, the form token and the dialogs they open.
 pub(super) struct Cx<'a> {
@@ -29,15 +30,6 @@ impl<'a> Cx<'a> {
             token,
             templates: Templates::default(),
         }
-    }
-}
-
-/// `a`, `a and b`, `a, b and c`, or `fallback` for none.
-pub(super) fn names_or(names: &[String], fallback: &str) -> String {
-    match names {
-        [] => fallback.to_owned(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

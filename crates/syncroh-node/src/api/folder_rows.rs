@@ -134,6 +134,9 @@ pub(crate) const HELD_INCOMING: &str = "paused: the delete guard holds incoming 
 /// [`FolderRow::state`] while the folder's `.syncroh` marker is missing.
 pub(crate) const MARKER_MISSING: &str = "paused: the .syncroh marker is missing";
 
+/// [`FolderRow::state`] while the user paused the whole device.
+pub(crate) const DEVICE_PAUSED: &str = "paused: syncing is paused on this device";
+
 fn folder_state(state: &FolderState) -> String {
     match state {
         FolderState::Running => RUNNING.to_owned(),
@@ -145,6 +148,7 @@ fn folder_state(state: &FolderState) -> String {
         FolderState::Paused(PauseReason::ClonedIdentity) => {
             "stopped: another device signs with this device's identity".to_owned()
         }
+        FolderState::DevicePaused => DEVICE_PAUSED.to_owned(),
         FolderState::IdentityMismatch => {
             "stopped: .syncroh/identity does not name this folder of this device; check that \
              the path is right and its disk is mounted, then `syncroh folder rebind` if this \

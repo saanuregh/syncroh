@@ -48,6 +48,8 @@ pub enum NodeError {
     Log(#[from] LogError),
     #[error("folder {0:?} is not running")]
     NoFolder(String),
+    #[error("syncing is paused on this device; continue with `syncroh unpause`")]
+    Paused,
     #[error("this device is not send-only for folder {0:?}; only a send-only device overrides")]
     NotSendOnly(String),
     #[error("folder storage")]

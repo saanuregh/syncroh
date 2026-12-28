@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use super::auth::FORM_TOKEN_FIELD;
+pub(super) use crate::text::{count, short_fingerprint, span};
 
 /// Text made safe for HTML content and quoted attribute values.
 pub(super) struct Esc<'a>(&'a str);
@@ -335,34 +336,6 @@ pub(super) fn fingerprint_groups(fingerprint: &str, class: &str) -> String {
     }
     out.push_str("</div>");
     out
-}
-
-/// `sha384:1f0a…9b3c`-style short form: the first and last four hex digits.
-pub(super) fn short_fingerprint(fingerprint: &str) -> String {
-    let hex = fingerprint.strip_prefix("sha384:").unwrap_or(fingerprint);
-    if hex.len() <= 8 {
-        return hex.to_owned();
-    }
-    format!("{}…{}", &hex[..4], &hex[hex.len() - 4..])
-}
-
-/// A duration in its largest whole unit: `12 s`, `4 min`, `3 h`, `3 d`.
-pub(super) fn span(seconds: u64) -> String {
-    match seconds {
-        0..60 => format!("{seconds} s"),
-        60..3600 => format!("{} min", seconds / 60),
-        3600..86_400 => format!("{} h", seconds / 3600),
-        _ => format!("{} d", seconds / 86_400),
-    }
-}
-
-/// `n thing` or `n things`.
-pub(super) fn count(n: usize, thing: &str) -> String {
-    if n == 1 {
-        format!("1 {thing}")
-    } else {
-        format!("{n} {thing}s")
-    }
 }
 
 /// A byte count in B, kB, MB or GB.

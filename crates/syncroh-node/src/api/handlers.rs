@@ -29,16 +29,25 @@ use crate::node::{Node, NodeError, NodeStatus, ReloadOutcome};
 use crate::storage::{TrashId, TrashReason};
 use crate::text::hex;
 
-pub(crate) type Answer = Result<Reply, ApiError>;
+pub(super) type Answer = Result<Reply, ApiError>;
 
 pub(super) fn failed(error: impl std::error::Error + 'static) -> ApiError {
     ApiError::from_error(&error)
 }
 
-/// Answers one command; the web UI calls this in-process too.
-pub(crate) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
+/// Answers one command, for the socket's connections and for whatever embeds the node: the web
+/// UI and the phone apps. [`Command::Subscribe`] and [`Command::Shutdown`] belong to the
+/// daemon's connections and are refused here; embedders use [`Node::subscribe`] and
+/// [`Node::stop`].
+pub async fn handle(node: &Arc<Node>, command: Command) -> Result<Reply, ApiError> {
     match command {
         Command::Status => status(node).await,
+        // Boxed: it asks this function for the parts.
+        Command::Overview => Box::pin(super::overview::answer(node)).await,
+        Command::SetPaused { paused } => {
+            node.set_paused(paused).await.map_err(failed)?;
+            Ok(Reply::Done)
+        }
         Command::DeviceKey => Ok(Reply::DeviceKey(device_key(node))),
         Command::KeyStoreInKeychain => key_store_in_keychain(node).await,
         Command::DeviceList => device_list(node).await,
@@ -155,6 +164,7 @@ pub(crate) async fn handle(node: &Arc<Node>, command: Command) -> Answer {
         }),
         // The connection loop answers it, since it takes over the connection.
         Command::Subscribe => Err(ApiError::new("subscribe is not a one-answer command")),
+        Command::Shutdown => Err(ApiError::new("only the daemon's API socket can stop it")),
         Command::DeviceInvite { name, folders } => {
             super::pairing::invite(node, &name, &folders).await
         }
@@ -214,6 +224,7 @@ async fn status(node: &Node) -> Answer {
     Ok(Reply::Status(StatusReply {
         device,
         enrolled: status.enrolled,
+        paused: status.paused,
         key_backend: status.key_backend.to_string(),
         peers: status.peers.iter().map(|peer| peer.name.clone()).collect(),
         folders,

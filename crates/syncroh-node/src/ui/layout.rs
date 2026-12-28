@@ -18,6 +18,8 @@ pub(super) struct Shell {
     pub device: String,
     pub fingerprint: String,
     pub in_cluster: bool,
+    /// The user paused syncing on this device.
+    pub paused: bool,
     pub folders: usize,
     pub devices: usize,
     /// Proposals this device may still approve.
@@ -166,6 +168,16 @@ fn sidebar(out: &mut String, shell: &Shell, current: &str) {
     );
 }
 
+/// Pauses or continues syncing on this device, through the form every page carries.
+pub(super) fn pause_control(paused: bool) -> Control {
+    let (text, label) = if paused {
+        ("Continue syncing", "Continue syncing on this device")
+    } else {
+        ("Pause syncing", "Pause syncing on this device")
+    };
+    Control::new(text, 'u', label, Act::Submit("pause-form".to_owned()))
+}
+
 /// The forms, controls and dialogs every page shares.
 fn globals(out: &mut String, shell: &Shell, page: &Page) {
     if shell.in_cluster {
@@ -183,6 +195,15 @@ fn globals(out: &mut String, shell: &Shell, page: &Page) {
             Act::Submit("sync-form".to_owned()),
         )
         .hidden();
+        let _ = write!(
+            out,
+            "<form id=\"pause-form\" method=\"post\" action=\"/{}\" hidden>{}<input \
+             type=\"hidden\" name=\"back\" value=\"{}\"></form>",
+            if shell.paused { "unpause" } else { "pause" },
+            token_field(&shell.token),
+            esc(&page.path)
+        );
+        let pause = pause_control(shell.paused).hidden();
         let invite = Control::new(
             "Invite a device",
             'i',
@@ -195,7 +216,7 @@ fn globals(out: &mut String, shell: &Shell, page: &Page) {
         .hidden();
         let _ = write!(
             out,
-            "<div class=\"global\" data-block=\"global\">{sync}{invite}</div>"
+            "<div class=\"global\" data-block=\"global\">{sync}{pause}{invite}</div>"
         );
     } else {
         out.push_str("<div class=\"global\" data-block=\"global\"></div>");

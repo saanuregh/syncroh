@@ -57,6 +57,7 @@ pub(super) struct EngineParts {
     pub(super) watch: WatchSettings,
     pub(super) locator: Locator,
     pub(super) events: tokio::sync::broadcast::Sender<crate::api::Event>,
+    pub(super) paused: bool,
 }
 
 pub(super) struct Engine {
@@ -79,6 +80,8 @@ pub(super) struct Engine {
     pub(super) sync_waiters: Vec<SyncWaiter>,
     /// False until the device holds a membership log; no folder runs before.
     pub(super) enrolled: bool,
+    /// The user paused syncing on this device (`pause.rs`).
+    pub(super) paused: bool,
     pub(super) stopping: Option<oneshot::Sender<()>>,
     /// When the next `RetryFetches` is due, if one is scheduled.
     pub(super) fetch_retry_at: Option<tokio::time::Instant>,
@@ -125,6 +128,7 @@ impl Engine {
             next_generation: 0,
             sync_waiters: Vec::new(),
             enrolled: false,
+            paused: parts.paused,
             stopping: None,
             fetch_retry_at: None,
             last_fetch: 0,

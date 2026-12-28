@@ -53,7 +53,7 @@ use syncroh_core::planner::PlannerState;
 
 use crate::proposals::Proposal;
 
-use meta::{DEVICE_RECORD_KEY, META, STORE_ID_KEY};
+use meta::{DEVICE_RECORD_KEY, META, PAUSED_KEY, STORE_ID_KEY};
 
 pub type StoreId = [u8; 16];
 
@@ -259,6 +259,19 @@ impl Store {
     pub fn set_device_record<T: Serialize>(&self, record: &T) -> Result<(), StoreError> {
         self.write(Durability::Immediate, |txn| {
             meta::write(txn, DEVICE_RECORD_KEY, record)
+        })
+    }
+
+    /// Whether the user paused syncing on this device.
+    pub fn paused(&self) -> Result<bool, StoreError> {
+        let paused = meta::read_optional(&self.db.begin_read()?.open_table(META)?, PAUSED_KEY)?;
+        Ok(paused.unwrap_or(false))
+    }
+
+    /// Durable when it returns.
+    pub fn set_paused(&self, paused: bool) -> Result<(), StoreError> {
+        self.write(Durability::Immediate, |txn| {
+            meta::write(txn, PAUSED_KEY, &paused)
         })
     }
 

@@ -22,6 +22,8 @@ pub struct NodeStatus {
     /// False while the device waits for a member to bring it the membership log (headless
     /// enrollment); no folder runs until then.
     pub enrolled: bool,
+    /// The user paused syncing on this device ([`super::Node::set_paused`]).
+    pub paused: bool,
     pub endpoint_id: EndpointId,
     pub key_backend: KeyBackend,
     pub peers: Vec<PeerStatus>,
@@ -96,6 +98,9 @@ impl Detail {
 pub enum FolderState {
     Running,
     Paused(PauseReason),
+    /// The folder is not opened while the whole device is paused
+    /// ([`super::Node::set_paused`]).
+    DevicePaused,
     /// The folder has saved state, but `.syncroh/identity` in its directory is missing or
     /// names another folder or device, as when the path points at another folder's directory
     /// or at an unmounted disk's mount point; it stays stopped until the directory is right.

@@ -19,7 +19,9 @@ use std::os::unix::net::UnixListener;
 use std::process::{Command as Command_, Stdio};
 
 use cli_support::*;
-use syncroh_node::api::{ApiError, Command, Reply, Request, Response, read_frame, write_frame};
+use syncroh_node::api::{
+    ApiError, Command, Reply, Request, Response, call, read_frame, write_frame,
+};
 use syncroh_node::syncroh_core::crypto::{Seed, SigningKey};
 use syncroh_node::syncroh_core::log::{EntryBody, LogHash};
 use syncroh_node::syncroh_core::spec::{SpecFile, SpecFiles, parse_spec_dir};
@@ -130,6 +132,27 @@ fn new_cluster_id_and_store_vacuum() {
     assert!(config.contains(&format!("id = {root:?}")), "{config}");
     let daemon = a.start();
     assert_eq!(a.ok(&["store", "vacuum"]).trim(), "removed 0 archived rows");
+    daemon.stop();
+}
+
+/// `pause` outlives the daemon, `sync` says why it cannot sync, and a client can stop the daemon.
+#[test]
+fn pause_survives_a_restart_and_a_client_can_stop_the_daemon() {
+    let a = Device::new("a");
+    a.write_config(None, &[], None);
+    a.init(7);
+    let daemon = a.start();
+    a.ok(&["pause"]);
+    assert!(a.fails(&["sync"]).contains("syncroh unpause"));
+    let reply = call(&a.socket(), Command::Shutdown).unwrap();
+    assert!(matches!(reply, Reply::Done), "{reply:?}");
+    wait_until("the daemon has stopped", || !a.socket().exists());
+    drop(daemon);
+
+    let daemon = a.start();
+    assert!(a.ok(&["status"]).contains("syncing is paused"));
+    a.ok(&["unpause"]);
+    assert!(!a.ok(&["status"]).contains("syncing is paused"));
     daemon.stop();
 }
 

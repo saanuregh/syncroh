@@ -18,6 +18,8 @@ use super::layout::Page;
 use super::pages::{ask, error_page, finish, load, needs_cluster, unexpected};
 use super::rows::{self, Cx};
 use super::{AppState, states};
+use crate::api::folder_rows::RUNNING;
+use crate::api::overview;
 use crate::api::{Command, ConflictRow, FolderRow, Reply, TrashRow};
 
 pub(super) async fn folder(
@@ -55,11 +57,14 @@ pub(super) async fn folder(
         Err(response) => return response,
     };
     let trash = match collect_pages(|start| {
-        let (node, folder) = (node.clone(), id.clone());
+        let (node, folder, folder_state) = (node.clone(), id.clone(), folder.state.clone());
         async move {
             match ask(&node, Command::TrashList { folder, start }).await {
                 Ok(Reply::Trash { rows, next }) => Ok((rows, next)),
                 Ok(other) => Err(error_page(unexpected(other))),
+                // A paused or stopped folder is not open, so its trash cannot be read; its page
+                // still says why.
+                Err(_) if folder_state != RUNNING => Ok((Vec::new(), None)),
                 Err(error) => Err(error_page(error)),
             }
         }
@@ -244,8 +249,8 @@ fn folder_callout(
     reject: Option<&Control>,
 ) -> String {
     let n = folder.held_deletes.count;
-    let (class, glyph, title, text) = match states::held(folder) {
-        Some(states::Held::Local) => (
+    let (class, glyph, title, text) = match overview::held(folder) {
+        Some(overview::Held::Local) => (
             "warn",
             "!",
             "The delete guard paused this folder.",
@@ -259,7 +264,7 @@ fn folder_callout(
                 rows::names_or(&folder.shared_with, "any other device")
             ),
         ),
-        Some(states::Held::Incoming) => (
+        Some(overview::Held::Incoming) => (
             "warn",
             "!",
             "The delete guard paused this folder.",
@@ -268,17 +273,17 @@ fn folder_callout(
                 count(n, "file")
             ),
         ),
-        None if states::broken(folder) => (
+        None if overview::broken(folder) => (
             "bad",
             "■",
             "This folder does not sync.",
-            states::reason(folder).to_owned(),
+            overview::reason(folder).to_owned(),
         ),
         None if folder.state.starts_with("paused:") => (
             "warn",
             "‖",
             "This folder is paused.",
-            states::reason(folder).to_owned(),
+            overview::reason(folder).to_owned(),
         ),
         None => return String::new(),
     };

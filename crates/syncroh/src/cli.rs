@@ -67,6 +67,11 @@ pub enum Command {
     },
     /// Scan every folder, pull from every connected peer, and wait until that work is done
     Sync,
+    /// Pause syncing on this device, across restarts too: nothing is sent, fetched or served
+    /// until `unpause`; changes to the cluster still arrive
+    Pause,
+    /// Continue syncing on this device after `pause`; for held deletes see `folder resume`
+    Unpause,
     /// Open the daemon's web UI in a browser with a one-time login link (one use, 2 minutes)
     Ui {
         /// Only print the link, for a browser elsewhere, such as through an ssh tunnel to the

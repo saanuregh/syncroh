@@ -28,16 +28,16 @@ use syncroh_core::planner::ScanScope;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::SyncReport;
 use super::folder::FolderRuntime;
 use super::run::{Engine, Internal};
 use super::scans::ScanOrigin;
+use super::{NodeError, SyncReport};
 
 /// How long a call waits for dials in flight before it arms anyway.
 const DIAL_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct SyncWaiter {
-    reply: oneshot::Sender<SyncReport>,
+    reply: oneshot::Sender<Result<SyncReport, NodeError>>,
     /// When the call came, for [`DIAL_WAIT`].
     since: Instant,
     /// Empty until armed.
@@ -68,7 +68,10 @@ enum Retry {
 }
 
 impl Engine {
-    pub(super) fn add_sync_waiter(&mut self, reply: oneshot::Sender<SyncReport>) {
+    pub(super) fn add_sync_waiter(
+        &mut self,
+        reply: oneshot::Sender<Result<SyncReport, NodeError>>,
+    ) {
         if self.stopping.is_some() {
             return;
         }
@@ -126,9 +129,9 @@ impl Engine {
         self.feed_acks(true).await;
         for index in answered.into_iter().rev() {
             let waiter = self.sync_waiters.remove(index);
-            let _ = waiter.reply.send(SyncReport {
+            let _ = waiter.reply.send(Ok(SyncReport {
                 still_changing: waiter.still_changing,
-            });
+            }));
         }
     }
 

@@ -100,6 +100,20 @@ pub fn sync(paths: &Paths) -> Result<()> {
     bail!("{}\nsee `syncroh status -v`", stalled.join("\n"))
 }
 
+/// `syncroh pause` and `syncroh unpause`.
+pub fn set_paused(paths: &Paths, paused: bool) -> Result<()> {
+    let reply = request(paths, Command::SetPaused { paused })?;
+    let Reply::Done = reply else {
+        return Err(unexpected(reply));
+    };
+    if paused {
+        out!("syncing is paused on this device; continue with `syncroh unpause`");
+    } else {
+        out!("syncing continues");
+    }
+    Ok(())
+}
+
 /// `syncroh ui`: asks the daemon for a one-time login link and opens it with the desktop's
 /// opener (`xdg-open`, or `open` on macOS); with `print`, only prints it. The opener gets a
 /// private file that redirects to the link ([`login_redirect_file`]), so the token is in no

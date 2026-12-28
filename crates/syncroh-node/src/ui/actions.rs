@@ -117,6 +117,38 @@ pub(super) async fn sync(
     }
 }
 
+pub(super) async fn pause(
+    State(app): State<AppState>,
+    Extension(session): Extension<SessionId>,
+    Extension(fields): Extension<FormFields>,
+) -> Response {
+    set_paused(app, session, &fields, true).await
+}
+
+pub(super) async fn unpause(
+    State(app): State<AppState>,
+    Extension(session): Extension<SessionId>,
+    Extension(fields): Extension<FormFields>,
+) -> Response {
+    set_paused(app, session, &fields, false).await
+}
+
+async fn set_paused(
+    app: AppState,
+    session: SessionId,
+    fields: &FormFields,
+    paused: bool,
+) -> Response {
+    let result = asked!(app, Command::SetPaused { paused });
+    let text = if paused {
+        "Syncing is paused on this device."
+    } else {
+        "Syncing continues."
+    };
+    let back = local_path(fields.get("back"));
+    outcome(&app, session, result, |_| text.to_owned(), back)
+}
+
 pub(super) async fn resume(
     State(app): State<AppState>,
     Extension(session): Extension<SessionId>,

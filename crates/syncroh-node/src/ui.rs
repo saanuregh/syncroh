@@ -151,7 +151,7 @@ impl UiServer {
 
 fn router(app: AppState) -> Router {
     Router::new()
-        .route("/", get(pages::overview))
+        .route("/", get(pages::overview_page))
         .route("/folders", get(pages::folders))
         .route("/folders/{id}", get(folder_page::folder))
         .route("/devices", get(lists::devices))
@@ -166,6 +166,8 @@ fn router(app: AppState) -> Router {
         .route("/join/stop", post(setup::stop))
         .route("/events", get(events::events))
         .route("/sync", post(actions::sync))
+        .route("/pause", post(actions::pause))
+        .route("/unpause", post(actions::unpause))
         .route("/folders/{id}/resume", post(actions::resume))
         .route("/folders/{id}/reject", post(actions::reject))
         .route("/folders/{id}/override", post(actions::override_folder))

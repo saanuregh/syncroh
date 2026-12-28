@@ -333,6 +333,20 @@ async fn each_action_calls_the_node_and_redirects() {
     assert_eq!((answer.status, answer.header("location")), (303, Some("/")));
     assert!(client.get("/").await.body.contains("Synced."));
 
+    // pause and continue, from any page; a paused folder's page still renders
+    let answer = client.act("/", "/pause", &[("back", "/")]).await;
+    assert_eq!((answer.status, answer.header("location")), (303, Some("/")));
+    let page = client.get("/").await;
+    assert!(
+        page.body.contains("Syncing is paused on this device."),
+        "{}",
+        page.body
+    );
+    assert_eq!(client.get("/folders/photos").await.status, 200);
+    let answer = client.act("/", "/unpause", &[("back", "/")]).await;
+    assert_eq!((answer.status, answer.header("location")), (303, Some("/")));
+    assert_eq!(folder_state(&node, "photos").await, FolderState::Running);
+
     // restore from trash
     std::fs::write(b_photos.join("stays.txt"), b"stays").unwrap();
     trash_on_a(&node, &node_b, &b_photos, "gone.txt").await;

@@ -15,9 +15,9 @@ use std::sync::Arc;
 use rustix::fs::{FlockOperation, flock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     API_VERSION, ApiError, Command, Event, LOCK_FILE_NAME, MAX_API_FRAME, Reply, Request, Response,
@@ -190,18 +190,24 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), ServeError> {
     Ok(())
 }
 
-/// Answers API requests until `shutdown` completes, then drops every open connection.
+/// Answers API requests until `shutdown` completes or a client asks for [`Command::Shutdown`],
+/// then drops every open connection.
 pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Future<Output = ()>) {
     let mut connections = JoinSet::new();
+    let asked_to_stop = Arc::new(Notify::new());
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             () = &mut shutdown => break,
+            () = asked_to_stop.notified() => {
+                info!("a client asked the daemon to stop");
+                break;
+            }
             accepted = listener.listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    let node = node.clone();
+                    let (node, asked_to_stop) = (node.clone(), asked_to_stop.clone());
                     connections.spawn(async move {
-                        if let Err(error) = connection(stream, &node).await {
+                        if let Err(error) = connection(stream, &node, &asked_to_stop).await {
                             debug!(%error, "API connection ended");
                         }
                     });
@@ -214,7 +220,11 @@ pub async fn serve(listener: &ApiListener, node: Arc<Node>, shutdown: impl Futur
     connections.shutdown().await;
 }
 
-async fn connection(mut stream: UnixStream, node: &Arc<Node>) -> io::Result<()> {
+async fn connection(
+    mut stream: UnixStream,
+    node: &Arc<Node>,
+    asked_to_stop: &Notify,
+) -> io::Result<()> {
     let uid = stream.peer_cred()?.uid();
     let own = effective_uid();
     if uid != own {
@@ -236,6 +246,11 @@ async fn connection(mut stream: UnixStream, node: &Arc<Node>) -> io::Result<()> 
         let response = if request.api == API_VERSION {
             if matches!(request.command, Command::Subscribe) {
                 return stream_events(stream, node.subscribe()).await;
+            }
+            if matches!(request.command, Command::Shutdown) {
+                let answered = write_frame_async(&mut stream, &Response::Ok(Reply::Done)).await;
+                asked_to_stop.notify_one();
+                return answered;
             }
             handlers::handle(node, request.command).await
         } else {

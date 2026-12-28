@@ -299,7 +299,7 @@ pub(super) async fn cluster(
         "read-only here; change it with syncroh cluster export, diff and apply",
     );
     main.push_str("<div data-block=\"cluster\">");
-    for warning in super::pages::cluster_warnings(&snapshot.status) {
+    for warning in crate::api::overview::cluster_warnings(&snapshot.status) {
         let (class, glyph) = if warning.bad {
             ("bad", "✕")
         } else {

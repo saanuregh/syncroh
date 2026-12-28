@@ -25,7 +25,7 @@ use crate::transport::{ClusterIdentity, blocking};
 
 /// Calls from the [`super::Node`] handle.
 pub(super) enum Control {
-    SyncOnce(oneshot::Sender<SyncReport>),
+    SyncOnce(oneshot::Sender<Result<SyncReport, NodeError>>),
     Status(oneshot::Sender<NodeStatus>),
     Entry(String, NfcPath, oneshot::Sender<Option<IndexEntry>>),
     Reload(Box<Config>, oneshot::Sender<ReloadOutcome>),
@@ -42,12 +42,16 @@ pub(super) enum Control {
     /// A join pinned this cluster, in the config and the transport; dial the inviter to be
     /// enrolled.
     Joined(ClusterIdentity, Box<EndpointAddr>),
+    SetPaused(bool, oneshot::Sender<Result<(), NodeError>>),
     Stop(oneshot::Sender<()>),
 }
 
 impl Engine {
     pub(super) async fn on_control(&mut self, message: Control, accept: &JoinHandle<()>) {
         match message {
+            Control::SyncOnce(reply) if self.paused => {
+                let _ = reply.send(Err(NodeError::Paused));
+            }
             Control::SyncOnce(reply) => self.add_sync_waiter(reply),
             Control::Status(reply) => {
                 let _ = reply.send(self.status());
@@ -72,7 +76,7 @@ impl Engine {
                         self.pending.push_back((folder, decision));
                         Ok(())
                     }
-                    _ => Err(NodeError::NoFolder(folder)),
+                    _ => Err(self.not_running(folder)),
                 };
                 let _ = reply.send(result);
             }
@@ -90,7 +94,7 @@ impl Engine {
                     Some(runtime) if runtime.planner.is_some() => {
                         Err(NodeError::NotSendOnly(folder))
                     }
-                    _ => Err(NodeError::NoFolder(folder)),
+                    _ => Err(self.not_running(folder)),
                 };
                 let _ = reply.send(result);
             }
@@ -102,7 +106,7 @@ impl Engine {
                     });
                 }
                 None => {
-                    let _ = reply.send(Err(NodeError::NoFolder(folder)));
+                    let _ = reply.send(Err(self.not_running(folder)));
                 }
             },
             Control::RestoreTrash(folder, id, reply) => self.restore_trash(folder, id, reply),
@@ -127,6 +131,9 @@ impl Engine {
                 let _ = reply.send(self.rebind_folder(&folder).await);
             }
             Control::Joined(cluster, inviter) => self.joined(cluster, *inviter),
+            Control::SetPaused(paused, reply) => {
+                let _ = reply.send(self.set_paused(paused).await);
+            }
             Control::Stop(reply) => self.begin_stop(Some(reply), accept),
         }
     }
@@ -165,7 +172,7 @@ impl Engine {
             self.handle_of(&folder),
             self.folders.get(&folder).map(|runtime| runtime.generation),
         ) else {
-            let _ = reply.send(Err(NodeError::NoFolder(folder)));
+            let _ = reply.send(Err(self.not_running(folder)));
             return;
         };
         let internal = self.internal.clone();
@@ -208,6 +215,7 @@ impl Engine {
         NodeStatus {
             device: self.me,
             enrolled: self.enrolled,
+            paused: self.paused,
             endpoint_id: self.transport.endpoint().id(),
             key_backend: self.backend,
             peers,

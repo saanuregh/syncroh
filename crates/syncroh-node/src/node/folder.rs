@@ -143,6 +143,8 @@ pub(super) struct FolderRuntime {
     pub(super) round: Option<PullRound>,
     pub(super) dirty: bool,
     pub(super) pause: Option<PauseReason>,
+    /// Not opened, because the whole device is paused (`pause.rs`).
+    device_paused: bool,
     pub(super) identity_mismatch: bool,
     pub(super) error: Option<String>,
     pub(super) conflicts: Vec<NfcPath>,
@@ -186,6 +188,7 @@ impl FolderRuntime {
             round: None,
             dirty: false,
             pause: None,
+            device_paused: false,
             identity_mismatch: false,
             error: None,
             conflicts: Vec::new(),
@@ -198,6 +201,9 @@ impl FolderRuntime {
     }
 
     pub(super) fn state(&self) -> FolderState {
+        if self.device_paused {
+            return FolderState::DevicePaused;
+        }
         if let Some(error) = &self.error {
             return FolderState::Failed(error.clone());
         }
@@ -342,11 +348,18 @@ impl Engine {
     }
 
     /// Opens the folder, restores its planner and starts its watcher. A folder that cannot
-    /// start is kept with its error or pause in the status.
+    /// start is kept with its error or pause in the status, and so is every folder while the
+    /// device is paused.
     pub(super) async fn start_folder(&mut self, config: FolderConfig) {
         let id = config.id.clone();
         let generation = self.next_generation();
         let mut runtime = FolderRuntime::new(config.clone(), generation);
+        if self.paused {
+            runtime.device_paused = true;
+            self.folders.insert(id.clone(), runtime);
+            self.events.folder(&id);
+            return;
+        }
         let commands = match self.open_folder(&config, &mut runtime).await {
             Ok(commands) => commands,
             Err(Opened::Paused(reason)) => {

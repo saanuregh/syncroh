@@ -35,9 +35,13 @@ pub(crate) mod folder_rows;
 #[cfg(unix)]
 pub(crate) mod handlers;
 #[cfg(unix)]
+pub(crate) mod overview;
+#[cfg(unix)]
 mod pairing;
 #[cfg(unix)]
 mod proposals;
+#[cfg(unix)]
+pub(crate) mod snapshot;
 
 mod client;
 mod frames;
@@ -55,10 +59,14 @@ pub use frames::{read_frame, write_frame};
 #[cfg(unix)]
 pub(crate) use frames::{read_frame_async, write_frame_async};
 #[cfg(unix)]
+pub use handlers::handle;
+#[cfg(unix)]
+pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, State};
+#[cfg(unix)]
 pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 16;
+pub const API_VERSION: u32 = 17;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -83,6 +91,15 @@ pub struct Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
     Status,
+    /// The device's state in words and what waits for the user ([`Reply::Overview`]).
+    Overview,
+    /// Pauses or continues syncing on this device, across restarts too (`syncroh pause`).
+    /// Not `folder resume`, which confirms held deletes.
+    SetPaused {
+        paused: bool,
+    },
+    /// Stops the daemon, as SIGTERM does, once this is answered.
+    Shutdown,
     /// This device's fingerprint and EndpointId.
     DeviceKey,
     /// Moves the device key from the state directory into the OS keychain (decision 16).
@@ -219,6 +236,8 @@ pub enum Event {
     Cluster,
     /// A peer connected or went away.
     Peers,
+    /// The user paused or continued syncing on this device.
+    Paused,
     /// The subscriber fell behind and missed events; it should refetch everything.
     Lagged,
 }
@@ -257,6 +276,7 @@ impl ApiError {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Status(StatusReply),
+    Overview(Overview),
     DeviceKey(DeviceKey),
     /// For [`Command::KeyStoreInKeychain`]: the keychain entry that now holds the key.
     KeyStoredInKeychain {
@@ -378,6 +398,8 @@ pub struct DeviceKey {
 pub struct StatusReply {
     pub device: DeviceKey,
     pub enrolled: bool,
+    /// Whether the user paused syncing on this device.
+    pub paused: bool,
     pub key_backend: String,
     /// Connected peers by spec name.
     pub peers: Vec<String>,

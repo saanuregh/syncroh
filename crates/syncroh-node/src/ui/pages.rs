@@ -2,177 +2,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What every page loads ([`Snapshot`]), the shell around a page, and the overview and folder
+//! What every page loads ([`Snapshot`], from the API), the shell around a page, and the overview and folder
 //! pages.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use syncroh_core::spec::ClusterSpec;
 
 use super::auth::SessionId;
-use super::html::{count, esc, short_fingerprint, span, url_part};
+use super::html::{esc, url_part};
 use super::layout::{Page, Shell, layout};
 use super::rows::{self, Cx};
 use super::{AppState, node, states};
-use crate::api::handlers::handle;
-use crate::api::{ApiError, Command, DeviceRow, FolderRow, ProposalRow, Reply, StatusReply};
+use crate::api::ApiError;
+use crate::api::overview::{self, Need, NeedKind};
+pub(super) use crate::api::snapshot::{Snapshot, ask, unexpected};
 use crate::node::Node;
-use crate::spec_text::{SpecChange, proposal_change_list};
-
-/// Everything the shell and most pages show, read through the API handlers.
-pub(super) struct Snapshot {
-    pub status: StatusReply,
-    /// Empty before enrollment.
-    pub devices: Vec<DeviceRow>,
-    pub proposals: Vec<ProposalRow>,
-    /// The head's spec, once enrolled.
-    pub spec: Option<ClusterSpec>,
-    pub now_s: u64,
-}
-
-pub(super) fn now_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-pub(super) fn unexpected(reply: Reply) -> ApiError {
-    ApiError::new(format!("the node sent an unexpected answer: {reply:?}"))
-}
-
-/// Asks the node, as the CLI would over the socket.
-pub(super) async fn ask(node: &Arc<Node>, command: Command) -> Result<Reply, ApiError> {
-    handle(node, command).await
-}
-
-impl Snapshot {
-    pub(super) async fn load(node: &Arc<Node>) -> Result<Snapshot, ApiError> {
-        let status = match ask(node, Command::Status).await? {
-            Reply::Status(status) => status,
-            other => return Err(unexpected(other)),
-        };
-        let (mut devices, mut proposals, mut spec) = (Vec::new(), Vec::new(), None);
-        if status.enrolled {
-            match ask(node, Command::DeviceList).await? {
-                Reply::Devices(rows) => devices = rows,
-                other => return Err(unexpected(other)),
-            }
-            match ask(node, Command::ProposalList).await? {
-                Reply::Proposals(rows) => proposals = rows,
-                other => return Err(unexpected(other)),
-            }
-            match ask(node, Command::ClusterExport { at: None }).await? {
-                Reply::Spec(head) => spec = Some(head),
-                other => return Err(unexpected(other)),
-            }
-        }
-        Ok(Snapshot {
-            status,
-            devices,
-            proposals,
-            spec,
-            now_s: now_s(),
-        })
-    }
-
-    /// This device's row in the spec.
-    pub(super) fn me(&self) -> Option<&DeviceRow> {
-        self.devices.iter().find(|device| device.this_device)
-    }
-
-    pub(super) fn admin(&self) -> bool {
-        self.me().is_some_and(|me| me.admin)
-    }
-
-    /// Approvals a spec change needs.
-    pub(super) fn approvals(&self) -> usize {
-        self.spec.as_ref().map_or(1, |spec| {
-            usize::try_from(spec.approvals).unwrap_or(usize::MAX)
-        })
-    }
-
-    /// The admins besides this device, as "a or b".
-    pub(super) fn other_admins(&self) -> String {
-        let names: Vec<&str> = self
-            .devices
-            .iter()
-            .filter(|device| device.admin && !device.this_device)
-            .map(|device| device.name.as_str())
-            .collect();
-        match names.as_slice() {
-            [] => "another admin".to_owned(),
-            [one] => (*one).to_owned(),
-            [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
-        }
-    }
-
-    /// Why this device may not change the spec, if it may not.
-    pub(super) fn admin_only(&self, what: &str) -> Result<(), String> {
-        if self.admin() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Only an admin can {what}. Ask {}.",
-                self.other_admins()
-            ))
-        }
-    }
-
-    pub(super) fn conflicts(&self) -> usize {
-        self.status
-            .folders
-            .iter()
-            .map(|folder| folder.conflicts)
-            .sum()
-    }
-
-    /// Open proposals this device has not signed yet and may approve.
-    pub(super) fn awaiting_me(&self) -> Vec<&ProposalRow> {
-        let Some(me) = self.me().filter(|me| me.admin) else {
-            return Vec::new();
-        };
-        self.proposals
-            .iter()
-            .filter(|row| !row.signers.contains(&me.name))
-            .collect()
-    }
-
-    pub(super) fn folder(&self, id: &str) -> Option<&FolderRow> {
-        self.status.folders.iter().find(|folder| folder.id == id)
-    }
-
-    /// The other devices in the spec that are connected, and how many others there are.
-    fn online(&self) -> (usize, usize) {
-        let others = self.devices.iter().filter(|device| !device.this_device);
-        let total = others.clone().count();
-        (others.filter(|device| device.connected).count(), total)
-    }
-
-    /// One line describing a proposal's change.
-    pub(super) fn proposal_summary(&self, row: &ProposalRow) -> String {
-        let lines: Vec<String> = self
-            .spec
-            .as_ref()
-            .map(|head| {
-                proposal_change_list(head, &row.body)
-                    .iter()
-                    .map(SpecChange::sentence)
-                    .collect()
-            })
-            .unwrap_or_default();
-        match lines.as_slice() {
-            [] => "no changes".to_owned(),
-            [one] => one.clone(),
-            [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
-        }
-    }
-}
 
 /// Loads the node and the snapshot, or the error page.
 pub(super) async fn load(app: &AppState) -> Result<(Arc<Node>, Snapshot), Response> {
@@ -226,6 +75,7 @@ pub(super) fn finish(
         device: snapshot.status.device.name.clone(),
         fingerprint: snapshot.status.device.fingerprint.clone(),
         in_cluster: snapshot.status.in_cluster,
+        paused: snapshot.status.paused,
         folders: snapshot.status.folders.len(),
         devices: snapshot.devices.len(),
         proposals: snapshot.awaiting_me().len(),
@@ -244,7 +94,7 @@ pub(super) const PALETTE_BUTTON: &str = "<button type=\"button\" class=\"cmd\" d
     aria-label=\"Search or run a command\"><span class=\"lo\">Search or run a command</span>\
     <kbd>/</kbd></button>";
 
-pub(super) async fn overview(
+pub(super) async fn overview_page(
     State(app): State<AppState>,
     Extension(session): Extension<SessionId>,
 ) -> Response {
@@ -269,81 +119,12 @@ pub(super) async fn overview(
     finish(&app, session, &snapshot, page)
 }
 
-/// A cluster-wide warning shown in Overview's "Needs you" and as a callout on `/cluster`.
-pub(super) struct ClusterWarning {
-    pub id: &'static str,
-    pub bad: bool,
-    pub title: &'static str,
-    /// Short action line for Overview's single-line "Needs you" row.
-    pub brief: String,
-    /// Full guidance for the `/cluster` callout.
-    pub detail: String,
-}
-
-/// Active cluster-wide warnings from `status`, worst first.
-pub(super) fn cluster_warnings(status: &StatusReply) -> Vec<ClusterWarning> {
-    let mut warnings = Vec::new();
-    if status.competing_root_rotations {
-        warnings.push(ClusterWarning {
-            id: "cluster-rotations",
-            bad: true,
-            title: "Competing root rotations; cluster changes are frozen.",
-            brief: "Two root rotations compete until one side's root signs a merge.".to_owned(),
-            detail: "Two root rotations compete on different branches until one side's root signs \
-                     a merge."
-                .to_owned(),
-        });
-    }
-    if status.cluster_changes_conflict {
-        warnings.push(ClusterWarning {
-            id: "cluster-fork",
-            bad: true,
-            title: "Cluster changes conflict; cluster changes are frozen.",
-            brief: "Resolve with syncroh cluster export and syncroh cluster apply.".to_owned(),
-            detail: "Resolve with syncroh cluster export, then syncroh cluster apply to merge the \
-                     conflicting head."
-                .to_owned(),
-        });
-    }
-    if status.pruned_history_conflict {
-        warnings.push(ClusterWarning {
-            id: "cluster-pruned",
-            bad: true,
-            title: "An entry arrived for pruned history; cluster changes are frozen.",
-            brief: "Resolve with syncroh cluster export and syncroh cluster apply.".to_owned(),
-            detail: "Resolve with syncroh cluster export, then syncroh cluster apply to merge."
-                .to_owned(),
-        });
-    }
-    if let Some(root) = &status.root_rotated_to {
-        warnings.push(ClusterWarning {
-            id: "cluster-root-rotated",
-            bad: false,
-            title: "The cluster root rotated.",
-            brief: format!(
-                "Update [cluster] root to sha384:{} in syncroh.toml and restart.",
-                short_fingerprint(root)
-            ),
-            detail: format!(
-                "Update [cluster] root to {root} in syncroh.toml and restart the daemon; until \
-                 then a leaked old root could still disrupt this device."
-            ),
-        });
-    }
-    warnings
-}
-
 fn overview_main(context: &mut Cx<'_>) -> String {
     let snapshot = context.snapshot;
-    let needs = needs_rows(context);
+    let waiting = overview::needs(snapshot);
+    let overall = states::overall(overview::device_state(snapshot, waiting.len()));
+    let needs = needs_rows(context, &waiting);
     let (online, others) = snapshot.online();
-    let overall = states::overall(&states::Overall {
-        folders: &snapshot.status.folders,
-        enrolled: snapshot.status.enrolled,
-        needs: needs.len(),
-        connected: online,
-        others,
-    });
     let mut summary: Vec<String> = snapshot
         .status
         .folders
@@ -373,6 +154,15 @@ fn overview_main(context: &mut Cx<'_>) -> String {
              approval needed, another admin approves on its Proposals page first.</div></div>",
         );
     }
+    if snapshot.status.paused {
+        let _ = write!(
+            out,
+            "<div class=\"callout warn\"><div class=\"msg\"><b><i aria-hidden=\"true\">‖</i>Syncing \
+             is paused on this device.</b> Nothing is sent or fetched. Changes made meanwhile sync \
+             once you continue.</div><div class=\"acts\">{}</div></div>",
+            super::layout::pause_control(true)
+        );
+    }
     out.push_str("</div>");
     let _ = write!(
         out,
@@ -397,111 +187,40 @@ fn overview_main(context: &mut Cx<'_>) -> String {
     out
 }
 
-/// The "Needs you" rows, worst first: cluster warnings, stopped folders, held deletes,
-/// out-of-sync paths, conflicts, proposals.
-fn needs_rows(context: &mut Cx<'_>) -> Vec<String> {
+/// The "Needs you" rows, worst first ([`overview::needs`]), each with its page and actions.
+fn needs_rows(context: &mut Cx<'_>, needs: &[Need]) -> Vec<String> {
     let snapshot = context.snapshot;
-    let mut rows = Vec::new();
-    for warning in cluster_warnings(&snapshot.status) {
-        let text = format!("{} {}", warning.title, warning.brief);
-        rows.push(rows::need_row(
-            warning.id,
-            "Cluster",
-            "/cluster",
-            &text,
-            Vec::new(),
-        ));
-    }
-    for folder in snapshot.status.folders.iter().filter(|f| states::broken(f)) {
-        rows.push(rows::need_row(
-            &format!("folder-broken-{}", folder.id),
-            &folder.id,
-            &format!("/folders/{}", url_part(&folder.id)),
-            states::reason(folder),
-            Vec::new(),
-        ));
-    }
-    for folder in &snapshot.status.folders {
-        let text = if let Some(held) = states::held(folder) {
-            let n = folder.held_deletes.count;
-            match held {
-                states::Held::Local => format!(
-                    "The delete guard holds {} on this device. Nothing was sent to {}.",
-                    count(n, "delete"),
-                    rows::names_or(&folder.shared_with, "any other device")
-                ),
-                states::Held::Incoming => format!(
-                    "The delete guard holds {} from other devices.",
-                    count(n, "delete")
-                ),
-            }
-        } else if folder.out_of_sync.count > 0 {
-            format!(
-                "{} differ from the cluster on this send-only device.",
-                count(folder.out_of_sync.count, "path")
-            )
-        } else if folder.state.starts_with("paused:") {
-            format!("Paused: {}.", states::reason(folder))
-        } else {
-            continue;
-        };
-        let controls = super::controls::folder_controls(context, folder)
-            .into_iter()
-            .filter(|control| control.enabled() && control.key != Some('w'))
-            .collect();
-        rows.push(rows::need_row(
-            &format!("folder-{}", folder.id),
-            &folder.id,
-            &format!("/folders/{}", url_part(&folder.id)),
-            &text,
-            controls,
-        ));
-    }
-    let conflicts = snapshot.conflicts();
-    if conflicts > 0 {
-        let by_folder: Vec<String> = snapshot
-            .status
-            .folders
-            .iter()
-            .filter(|folder| folder.conflicts > 0)
-            .map(|folder| format!("{} {}", folder.id, folder.conflicts))
-            .collect();
-        let text = format!(
-            "{}: {}.",
-            if conflicts == 1 {
-                "1 conflict copy".to_owned()
-            } else {
-                format!("{conflicts} conflict copies")
-            },
-            by_folder.join(", ")
-        );
-        rows.push(rows::need_row(
-            "conflicts",
-            "Conflicts",
-            "/conflicts",
-            &text,
-            Vec::new(),
-        ));
-    }
-    for proposal in snapshot.awaiting_me() {
-        let text = format!(
-            "{} proposes: {}. {} of {} approvals, expires in {}.",
-            proposal.proposer,
-            snapshot.proposal_summary(proposal),
-            proposal.approvals,
-            proposal.required,
-            span(proposal.expires_s.saturating_sub(snapshot.now_s))
-        );
-        let approve = super::controls::approve_control(context, proposal).hidden();
-        rows.push(rows::need_row(
-            &format!("proposal-{}", proposal.id),
-            "Proposal",
-            "/proposals",
-            &text,
-            vec![approve],
-        ));
-    }
-    rows
+    needs
+        .iter()
+        .map(|need| {
+            let (href, controls) = match need.kind {
+                NeedKind::Cluster => ("/cluster".to_owned(), Vec::new()),
+                NeedKind::Conflicts => ("/conflicts".to_owned(), Vec::new()),
+                NeedKind::BrokenFolder => {
+                    (format!("/folders/{}", url_part(&need.subject)), Vec::new())
+                }
+                NeedKind::Folder => {
+                    let controls = snapshot
+                        .folder(&need.subject)
+                        .map(|folder| super::controls::folder_controls(context, folder))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|control| control.enabled() && control.key != Some('w'))
+                        .collect();
+                    (format!("/folders/{}", url_part(&need.subject)), controls)
+                }
+                NeedKind::Proposal => {
+                    let approve = snapshot
+                        .awaiting_me()
+                        .into_iter()
+                        .find(|row| need.id == format!("proposal-{}", row.id))
+                        .map(|row| super::controls::approve_control(context, row).hidden());
+                    ("/proposals".to_owned(), approve.into_iter().collect())
+                }
+            };
+            rows::need_row(&need.id, &need.subject, &href, &need.text, controls)
+        })
+        .collect()
 }
 
 fn folders_block(context: &mut Cx<'_>) -> String {

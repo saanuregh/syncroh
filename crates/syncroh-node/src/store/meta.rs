@@ -21,6 +21,8 @@ const EPOCH_KEY: &str = "epoch";
 pub(super) const STORE_ID_KEY: &str = "store_id";
 /// What the node records at the device's first start (decision 37); its type is the caller's.
 pub(super) const DEVICE_RECORD_KEY: &str = "device_record";
+/// Whether the user paused syncing on this device; missing means no.
+pub(super) const PAUSED_KEY: &str = "paused";
 
 /// The version in an open meta table.
 pub(super) fn version_in(

@@ -56,6 +56,9 @@ fn print_status(paths: &Paths, verbose: bool) -> Result<()> {
     } else if !status.enrolled {
         out!("waiting for enrollment: an admin must add this device to the cluster spec");
     }
+    if status.paused {
+        out!("syncing is paused on this device; continue with `syncroh unpause`");
+    }
     match status.peers.as_slice() {
         [] => out!("peers: none connected"),
         peers => out!("peers: {}", peers.join(", ")),

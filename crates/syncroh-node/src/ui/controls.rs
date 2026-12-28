@@ -13,7 +13,8 @@ use super::html::{
     Act, Confirm, Control, count, esc, short_fingerprint, span, token_field, url_part,
 };
 use super::rows::{Cx, device_folders, names_or};
-use super::states::{self, Held};
+use super::states;
+use crate::api::overview::{self, Held};
 use crate::api::{DeviceRow, FolderRow, ProposalRow};
 use crate::spec_text::{SpecChange, proposal_change_list};
 
@@ -27,7 +28,7 @@ pub(super) fn folder_controls(context: &mut Cx<'_>, folder: &FolderRow) -> Vec<C
     let more = n.saturating_sub(sample.len());
     let path = folder.path.display().to_string();
     let token = context.token;
-    if let Some(held) = states::held(folder) {
+    if let Some(held) = overview::held(folder) {
         let shared = names_or(&folder.shared_with, "no other device");
         let (resume_text, resume_title, resume_verb, resume_facts) = match held {
             Held::Local => (
