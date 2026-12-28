@@ -203,7 +203,8 @@ pub fn submit(
             spec,
             root_signed: Vec::new(),
         };
-        return applied(request(paths, command)?);
+        applied(request(paths, command)?)?;
+        return Ok(());
     }
     let plan = request(paths, Command::PrepareAdminApply { spec: spec.clone() })?;
     let Reply::AdminPlan {
@@ -267,7 +268,8 @@ pub fn submit(
         root_signed.push(entry);
     }
     drop(key);
-    applied(request(paths, Command::ClusterApply { spec, root_signed })?)
+    applied(request(paths, Command::ClusterApply { spec, root_signed })?)?;
+    Ok(())
 }
 
 /// Checks a daemon's plan before the root signs anything: it builds on the spec's base, and

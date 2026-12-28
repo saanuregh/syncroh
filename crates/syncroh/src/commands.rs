@@ -62,11 +62,12 @@ pub fn device(paths: &Paths, command: DeviceCommand) -> Result<()> {
             crate::invite::join(paths, link.as_deref(), words, root.as_deref())
         }
         DeviceCommand::Remove { name } => {
-            applied(request(
+            if applied(request(
                 paths,
                 Command::DeviceRemove { name: name.clone() },
-            )?)?;
-            out!("removed device {name}");
+            )?)? {
+                out!("removed device {name}");
+            }
             Ok(())
         }
     }
@@ -346,13 +347,14 @@ pub(crate) fn reloaded(reply: Reply) -> Result<()> {
 }
 
 /// Prints an apply's result, or the proposal it became; used by every command that edits the
-/// cluster spec.
-pub fn applied(reply: Reply) -> Result<()> {
+/// cluster spec. Returns `true` when the change was applied and `false` when it became a
+/// proposal waiting for more admins' approvals.
+pub fn applied(reply: Reply) -> Result<bool> {
     let (entries, head) = match reply {
         Reply::Applied { entries, head } => (entries, head),
         Reply::Proposed(row) => {
             crate::proposals::proposed(&row);
-            return Ok(());
+            return Ok(false);
         }
         other => return Err(unexpected(other)),
     };
@@ -360,7 +362,7 @@ pub fn applied(reply: Reply) -> Result<()> {
         "applied {entries} log entr{}, head {head}",
         if entries == 1 { "y" } else { "ies" }
     );
-    Ok(())
+    Ok(true)
 }
 
 pub fn admin(paths: &Paths, command: AdminCommand) -> Result<()> {
@@ -380,8 +382,9 @@ pub fn admin(paths: &Paths, command: AdminCommand) -> Result<()> {
             Ok(())
         }
         AdminCommand::Demote { name } => {
-            applied(request(paths, Command::AdminDemote { name: name.clone() })?)?;
-            out!("{name} is no longer an admin");
+            if applied(request(paths, Command::AdminDemote { name: name.clone() })?)? {
+                out!("{name} is no longer an admin");
+            }
             Ok(())
         }
     }

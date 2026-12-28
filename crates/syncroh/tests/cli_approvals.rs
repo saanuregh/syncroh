@@ -122,6 +122,23 @@ fn second_admin_approves_a_proposed_change() {
     assert!(out.contains("in place of 2 admin approvals"), "{out}");
     assert!(out.contains("applied 1 log entry"), "{out}");
 
+    // Shorthand commands (`folder share`, `admin demote`, `device remove`) that become
+    // proposals print the proposal only, never claiming the change already applied.
+    let share = a.ok(&["folder", "share", "pics", "c"]);
+    assert!(share.contains("proposed "), "{share}");
+    assert!(!share.contains("shared folder pics"), "{share}");
+
+    a.ok(&["admin", "promote", "c", "--words-file", words_arg]);
+    wait_until("b sees three admins", || {
+        b.ok(&["cluster", "status"]).contains("admins=a,b,c")
+    });
+    let demote = a.ok(&["admin", "demote", "c"]);
+    assert!(demote.contains("proposed "), "{demote}");
+    assert!(!demote.contains("is no longer an admin"), "{demote}");
+    let remove = a.ok(&["device", "remove", "c"]);
+    assert!(remove.contains("proposed "), "{remove}");
+    assert!(!remove.contains("removed device c"), "{remove}");
+
     daemon_c.stop();
     daemon_b.stop();
     daemon_a.stop();

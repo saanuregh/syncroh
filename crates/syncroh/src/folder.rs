@@ -33,14 +33,15 @@ pub fn folder(paths: &Paths, command: FolderCommand) -> Result<()> {
         FolderCommand::Remove { id } => reloaded(request(paths, Command::FolderRemove { id })?),
         FolderCommand::Share { id, devices } => {
             let shared = devices.join(", ");
-            applied(request(
+            if applied(request(
                 paths,
                 Command::FolderShare {
                     id: id.clone(),
                     devices,
                 },
-            )?)?;
-            out!("shared folder {id} with {shared}");
+            )?)? {
+                out!("shared folder {id} with {shared}");
+            }
             Ok(())
         }
         FolderCommand::Resume { id } => {
