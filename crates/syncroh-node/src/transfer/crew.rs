@@ -63,7 +63,8 @@ pub(super) struct Crew {
     waiting: VecDeque<Source>,
     /// How many peers are active at once.
     limit: usize,
-    /// The peer that left last, and its error until [`Crew::last_error`] takes it.
+    /// The peer that left last, or the one the attempt ended to wait for; and the error of the
+    /// one that left, until [`Crew::last_error`] takes it.
     pub(super) last_peer: Option<Fingerprint>,
     last_error: Option<TransferError>,
     pub(super) joining: mpsc::UnboundedReceiver<Source>,
@@ -146,10 +147,12 @@ impl Crew {
         }
     }
 
-    /// The peers to ask for the content's outboard: those on `syncroh/3` or later.
+    /// The peers to ask for the content's outboard: those on `syncroh/3` or later. Those that
+    /// wait for a place come last, since all others may be fetching the content themselves.
     pub(super) fn outboard_sources(&self) -> Vec<Source> {
         self.active
             .values()
+            .chain(&self.waiting)
             .filter(|source| source.version.has_outboards())
             .cloned()
             .collect()

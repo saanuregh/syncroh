@@ -8,6 +8,8 @@
 
 #![allow(dead_code, unused_imports)]
 
+mod traffic;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ pub use syncroh_node::syncroh_core::spec::ClusterSpec;
 use syncroh_node::syncroh_core::spec::{SpecFile, SpecFiles, parse_spec_dir};
 use syncroh_node::transport::{BindEndpointError, crypto_provider, quic_transport_config};
 pub use tempfile::TempDir;
+pub use traffic::*;
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
@@ -179,7 +182,11 @@ pub fn introduce(a: &Device, node_a: &Node, b: &Device, node_b: &Node) {
 }
 
 pub async fn sync(node: &Node) {
-    tokio::time::timeout(WAIT, node.sync_once())
+    sync_within(node, WAIT).await;
+}
+
+pub async fn sync_within(node: &Node, limit: Duration) {
+    tokio::time::timeout(limit, node.sync_once())
         .await
         .expect("sync_once returned in time")
         .unwrap();

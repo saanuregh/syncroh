@@ -47,6 +47,8 @@ struct Partial {
     verified: ChunkRanges,
     /// The in-place delta ran against a verified outboard (`delta.rs`); later attempts skip it.
     delta_done: bool,
+    /// Attempts that ended to wait for an outboard.
+    outboard_waits: u32,
     running: bool,
     /// Cancelled while an attempt ran: the attempt drops its progress and part file when it
     /// ends, whatever its outcome.
@@ -55,13 +57,15 @@ struct Partial {
     news: Option<RangeSender<Fingerprint>>,
 }
 
-/// What an earlier attempt left: its part file, the ranges verified there, and whether the
-/// in-place delta ran; and where this one hears what peers announce.
+/// What an earlier attempt left: its part file, the ranges verified there, whether the in-place
+/// delta ran and how many attempts waited for its outboard; and where this one hears what peers
+/// announce.
 pub(super) struct Earlier {
     pub(super) news: RangeReceiver<Fingerprint>,
     pub(super) temp: Option<String>,
     pub(super) verified: ChunkRanges,
     pub(super) delta_done: bool,
+    pub(super) outboard_waits: u32,
 }
 
 impl Transfers {
@@ -77,6 +81,7 @@ impl Transfers {
             temp: None,
             verified: ChunkRanges::empty(),
             delta_done: false,
+            outboard_waits: 0,
             running: false,
             cancelled: false,
             news: None,
@@ -92,6 +97,7 @@ impl Transfers {
             temp: entry.temp.clone(),
             verified: entry.verified.clone(),
             delta_done: entry.delta_done,
+            outboard_waits: entry.outboard_waits,
         })
     }
 
@@ -205,6 +211,7 @@ pub(super) struct Attempt<'a> {
     pub(super) temp: Option<String>,
     pub(super) verified: ChunkRanges,
     pub(super) delta_done: bool,
+    pub(super) outboard_waits: u32,
     pub(super) finished: bool,
     pub(super) news: RangeReceiver<Fingerprint>,
 }
@@ -227,6 +234,7 @@ impl Drop for Attempt<'_> {
                     temp: self.temp.take(),
                     verified: std::mem::take(&mut self.verified),
                     delta_done: self.delta_done,
+                    outboard_waits: self.outboard_waits,
                     running: false,
                     cancelled: false,
                     news: None,

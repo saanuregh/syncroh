@@ -15,8 +15,9 @@
 //! files begin with different ones and then get the rest from each other. Every candidate is
 //! handed to the attempt; those past the limit wait there and take the place of a member that
 //! leaves, as does a member that connects while it runs. An attempt fails once every member in
-//! it left; one that answered "not found" stays out of later attempts until it says that it
-//! holds a part. A failed fetch is retried after a pause that doubles from [`FETCH_RETRY`] up to
+//! it left, or when it waits for a member to say what changed (`transfer.rs`). A member that
+//! answered "not found" stays out of later attempts until it says that it holds a part. A failed
+//! fetch is retried after a pause that doubles from [`FETCH_RETRY`] up to
 //! [`MAX_FETCH_RETRY`]. Once every connected member answered "not found", it waits for a new
 //! batch for its path or a member that has not answered so. A member's first session starts the
 //! pause and the failure count over, unless it answered "not found". After
@@ -48,7 +49,7 @@ const MAX_FETCH_RETRY: Duration = Duration::from_secs(60);
 /// Why a fetch attempt failed.
 pub(super) struct FetchFailure {
     pub(super) fetch: u64,
-    /// The member that left the attempt last, if any took part.
+    /// The member that left the attempt last or that it waits for, if any took part.
     pub(super) peer: Option<Fingerprint>,
     pub(super) error: String,
     /// The members that answered they do not hold the content.

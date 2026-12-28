@@ -13,8 +13,10 @@
 //! hashed, so a file that changes meanwhile only makes groups fail, and those are fetched; and
 //! `finish_temp` hashes the whole result, as for every fetch. A peer that refuses, an outboard
 //! that does not verify or a failure while reading leaves the rest of the fetch to the network.
+//! A peer that still fetches the content itself may have the outboard later, so the fetch can
+//! wait for it (`fetch_with` in `transfer.rs`).
 //! The fetched outboard is not stored, since the scan that follows the replace writes one, but
-//! its hash pairs let other devices take the reused pieces from this one meanwhile.
+//! meanwhile other devices that fetch the content get it, and the reused pieces, from this one.
 
 use std::cell::RefCell;
 use std::io;
@@ -29,7 +31,7 @@ use tracing::debug;
 use super::crew::Source;
 use super::pieces::Job;
 use super::{TransferError, open_request, read_answer};
-use crate::protocol::{MAX_OUTBOARD_FILE, Message};
+use crate::protocol::{BlocksRefusal, MAX_OUTBOARD_FILE, Message};
 use crate::storage::{FolderHandle, TempFile};
 use crate::text::error_chain;
 use crate::transport::blocking;
@@ -37,10 +39,20 @@ use crate::transport::blocking;
 /// How much of the old file is read at a time.
 const READ_WINDOW: u64 = 1 << 20;
 
-/// Writes into `temp` the groups of `missing` that the file at `request.path` holds, and
-/// returns them; `None` when the peer refused or the request failed on the way, so a later
-/// attempt may try again. A peer that answers with a wrong or unverifiable outboard settles
-/// the delta as empty. The temp file moves through blocking work and comes back either way.
+/// What asking one peer for the outboard came to.
+pub(super) enum Delta {
+    /// These groups came from the old file: none when the peer answered with a wrong or
+    /// unverifiable outboard.
+    Settled(ChunkRanges),
+    /// The peer still fetches the content itself and has no outboard yet.
+    StillFetching,
+    /// There is nothing to reuse, or the peer refused or the request failed on the way, so
+    /// another peer or a later attempt may try again.
+    Open,
+}
+
+/// Writes into `temp` the groups of `missing` that the file at `request.path` holds. The temp
+/// file moves through blocking work and comes back either way.
 pub(super) async fn reuse_previous(
     source: &Source,
     job: &Job,
@@ -48,29 +60,32 @@ pub(super) async fn reuse_previous(
     request: &BlockRequest,
     missing: ChunkRanges,
     temp: TempFile,
-) -> (TempFile, Option<ChunkRanges>) {
+) -> (TempFile, Delta) {
     let tree = job.tree;
     // One group (or none) has no outboard and nothing worth a round trip.
     if tree.outboard_size() == 0 || request.size > MAX_OUTBOARD_FILE || missing.is_empty() {
-        return (temp, None);
+        return (temp, Delta::Open);
     }
     let (looker, path) = (folder.clone(), request.path.clone());
     let previous = blocking(move || looker.file_disk_entry(&path)).await;
     match previous {
         Ok(Some((_, meta))) if meta.size > 0 => {}
-        Ok(_) => return (temp, None),
+        Ok(_) => return (temp, Delta::Open),
         Err(error) => {
             debug!(error = %error_chain(&error), "looking for the previous version failed");
-            return (temp, None);
+            return (temp, Delta::Open);
         }
     }
     let bytes = match request_outboard(source, &job.folder_id, request, tree).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return (temp, None),
+        Ok(bytes) => bytes,
         Err(error) => {
             debug!(error = %error_chain(&error), "asking for an outboard failed");
-            let wrong_answer = matches!(error, TransferError::Unexpected(_));
-            return (temp, wrong_answer.then(ChunkRanges::empty));
+            let delta = match error {
+                TransferError::Refused(BlocksRefusal::Fetching) => Delta::StillFetching,
+                TransferError::Unexpected(_) => Delta::Settled(ChunkRanges::empty()),
+                _ => Delta::Open,
+            };
+            return (temp, delta);
         }
     };
     let (folder, path, content) = (folder.clone(), request.path.clone(), request.content);
@@ -84,25 +99,26 @@ pub(super) async fn reuse_previous(
         };
         if !outboard_verifies(&outboard) {
             debug!(%path, "the peer's outboard does not verify against the content's root");
-            return (temp, Some(ChunkRanges::empty()));
+            return (temp, Delta::Settled(ChunkRanges::empty()));
+        }
+        // Before the old file is read, which can take long: peers may wait for the outboard.
+        if let Some(holding) = holding {
+            holding.set_pairs(outboard.data.clone());
         }
         let reused = copy_matching(&folder, &path, &outboard, &missing, &mut temp);
-        if let Some(holding) = holding {
-            holding.set_pairs(outboard.data);
-        }
-        (temp, Some(reused))
+        (temp, Delta::Settled(reused))
     })
     .await
 }
 
-/// The outboard the peer sends for the request; `None` when it refuses. The request takes one
-/// of the connection's block stream permits, as a piece request does.
+/// The outboard the peer sends for the request. The request takes one of the connection's block
+/// stream permits, as a piece request does.
 async fn request_outboard(
     source: &Source,
     folder_id: &str,
     request: &BlockRequest,
     tree: BaoTree,
-) -> Result<Option<Vec<u8>>, TransferError> {
+) -> Result<Vec<u8>, TransferError> {
     let get = Message::GetOutboard {
         folder: folder_id.to_owned(),
         content: request.content,
@@ -115,15 +131,12 @@ async fn request_outboard(
         Some(Message::Outboard { size, bytes })
             if size == request.size && bytes.len() as u64 == tree.outboard_size() =>
         {
-            Ok(Some(bytes))
+            Ok(bytes)
         }
         Some(Message::Outboard { .. }) => {
             Err(TransferError::Unexpected("an outboard for another size"))
         }
-        Some(Message::OutboardRefused { reason }) => {
-            debug!(%reason, "the peer refused an outboard");
-            Ok(None)
-        }
+        Some(Message::OutboardRefused { reason }) => Err(TransferError::Refused(reason)),
         Some(_) => Err(TransferError::Unexpected("expected an outboard")),
         None => Err(TransferError::Incomplete),
     }

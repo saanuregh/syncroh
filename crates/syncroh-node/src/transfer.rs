@@ -29,9 +29,10 @@
 //! take most of it from each other (`pieces.rs`).
 //!
 //! On a `syncroh/3` or later session the first attempt that finds a file at the request's path
-//! takes what that older version still holds before it asks for blocks (`delta.rs`). Should
-//! the finished file then not hash to the content, which per-group checks make unexpected, it
-//! is fetched again whole.
+//! takes what that older version still holds before it asks for blocks (`delta.rs`). When no peer
+//! says what that is and one is still fetching the content, a fetch that holds nothing yet waits
+//! for a later attempt, [`MAX_OUTBOARD_WAITS`] times at most. Should the finished file then not
+//! hash to the content, which per-group checks make unexpected, it is fetched again whole.
 
 mod crew;
 mod delta;
@@ -59,7 +60,7 @@ use crate::storage::{FolderHandle, StorageError, TempFile};
 use crate::transport::{Shared, blocking};
 use crew::Crew;
 pub(crate) use crew::{FetchFailed, Source};
-
+use delta::Delta;
 use pieces::{Job, PartFile, peers_for};
 pub use pieces::{MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
@@ -73,6 +74,10 @@ pub const PIECE_CHUNKS: u64 = 1024;
 pub const MAX_REQUEST_RANGES: usize = 1024;
 /// How long a fetch waits for the stream to open or the next frame.
 pub const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many attempts of one fetch end to wait for an outboard, about six minutes with the
+/// node's pauses between them. Peers that each hold only a part may never get the outboard, and
+/// then only blocks finish the file.
+const MAX_OUTBOARD_WAITS: u32 = 10;
 const CHUNK_BYTES: u64 = 1024;
 
 /// A completed fetch.
@@ -179,6 +184,7 @@ async fn fetch_with(
         temp: None,
         verified: earlier.verified,
         delta_done: earlier.delta_done,
+        outboard_waits: earlier.outboard_waits,
         finished: false,
         news: earlier.news,
     };
@@ -207,6 +213,7 @@ async fn fetch_with(
     let resumed_from = byte_count(&attempt.verified, request.size);
 
     let mut reused = ChunkRanges::empty();
+    let mut still_fetching = None;
     // The first peer asked may be fetching the content itself and refuse, so each has its turn.
     let sources = if attempt.delta_done {
         Vec::new()
@@ -215,15 +222,30 @@ async fn fetch_with(
     };
     for source in sources {
         let missing = &all - &attempt.verified;
-        let (returned, kept) =
+        let (returned, delta) =
             delta::reuse_previous(&source, &job, &folder, request, missing, temp).await;
         temp = returned;
-        if let Some(kept) = kept {
-            attempt.delta_done = true;
-            attempt.verified |= kept.clone();
-            reused = kept;
-            break;
+        match delta {
+            Delta::Settled(kept) => {
+                attempt.delta_done = true;
+                attempt.verified |= kept.clone();
+                reused = kept;
+                break;
+            }
+            Delta::StillFetching => still_fetching = Some(source.peer),
+            Delta::Open => {}
         }
+    }
+    // Blocks taken now would be the whole file, and a later attempt may get the outboard.
+    if let Some(peer) = still_fetching
+        && !attempt.delta_done
+        && attempt.verified.is_empty()
+        && attempt.outboard_waits < MAX_OUTBOARD_WAITS
+    {
+        attempt.outboard_waits += 1;
+        crew.last_peer = Some(peer);
+        let held = ChunkRanges::empty();
+        return Err(TransferError::StillFetching { held });
     }
     let temp = fetch_pieces(shared, &job, crew, &mut attempt, temp).await?;
     // A failed finish removes or invalidates the part file, so the next attempt starts over.
