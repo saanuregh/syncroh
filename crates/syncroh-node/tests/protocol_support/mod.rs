@@ -8,7 +8,10 @@
 
 #![allow(dead_code, unused_imports)]
 
-pub use std::collections::HashMap;
+mod raw;
+
+pub use raw::*;
+pub use std::collections::{HashMap, HashSet};
 pub use std::sync::{Arc, Mutex};
 pub use std::time::Duration;
 
@@ -159,6 +162,8 @@ pub struct Node {
     pub store: Arc<Store>,
     pub folder: FolderHandle,
     paths: Arc<Mutex<HashMap<[u8; 32], ContentPlace>>>,
+    /// Content the node says it is fetching.
+    fetching: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
 
 pub async fn endpoint(secret: &SecretKey) -> Endpoint {
@@ -191,11 +196,17 @@ pub async fn node_in(device: &Device, cluster: ClusterIdentity, entries: &[Entry
         .unwrap();
     let paths: Arc<Mutex<HashMap<[u8; 32], ContentPlace>>> = Arc::default();
     let lookup = paths.clone();
+    let fetching: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
+    let fetched = fetching.clone();
     let content: ContentLocator = Arc::new(move |folder_id, content| {
-        (folder_id == "photos")
-            .then(|| lookup.lock().unwrap().get(content).cloned())
-            .flatten()
+        if folder_id != "photos" {
+            return None;
+        }
+        let place = lookup.lock().unwrap().get(content).cloned();
+        let fetching = || fetched.lock().unwrap().contains(content);
+        place
             .map(Located::At)
+            .or_else(|| fetching().then_some(Located::Fetching))
     });
     let (transport, events) = Transport::new(
         endpoint(&device.secret).await,
@@ -213,10 +224,16 @@ pub async fn node_in(device: &Device, cluster: ClusterIdentity, entries: &[Entry
         store,
         folder,
         paths,
+        fetching,
     }
 }
 
 impl Node {
+    /// From now on the node answers for `content` as a device that is fetching it.
+    pub fn fetches(&self, content: [u8; 32]) {
+        self.fetching.lock().unwrap().insert(content);
+    }
+
     /// Writes and scans a file in `photos`, so it can be served; returns its block request.
     pub fn share(&self, name: &str, bytes: &[u8]) -> BlockRequest {
         std::fs::write(self.folder.root().join(name), bytes).unwrap();

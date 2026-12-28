@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Serving block and outboard requests, and the outboards blocks are encoded from.
+//! Serving block and outboard requests, and the outboards blocks are encoded from. Blocks of
+//! content this device is still fetching come from what the fetch holds (`holding.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -11,13 +12,16 @@ use std::sync::{Arc, Mutex, Weak};
 use bao_tree::io::outboard::PostOrderMemOutboard;
 use bao_tree::io::sync::{ReadAt, encode_ranges_validated};
 use bao_tree::io::{EncodeError, round_up_to_chunks_groups};
-use bao_tree::{ChunkNum, ChunkRanges};
+use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::paths::NfcPath;
 use tracing::debug;
 
-use super::{ContentKey, PIECE_CHUNKS, block_size, ranges_from_wire, ranges_to_wire};
+use super::holding::Holding;
+use super::{
+    ContentKey, PIECE_CHUNKS, block_size, held_messages, ranges_from_wire, ranges_to_wire,
+};
 use crate::protocol::{
     BlocksRefusal, FrameError, MAX_OUTBOARD_FILE, Message, Version, read_frame, write_frame,
 };
@@ -96,11 +100,19 @@ fn lock_failed(failed: &Mutex<FailedRebuilds>) -> std::sync::MutexGuard<'_, Fail
 
 enum ServeError {
     Refuse(BlocksRefusal),
+    /// This device fetches the content itself and holds only these pieces of it.
+    StillFetching(ChunkRanges),
     Stream(FrameError),
 }
 
-/// Answers one block stream, or on a `syncroh/3` session one outboard stream; any failure ends
-/// only this stream.
+impl From<BlocksRefusal> for ServeError {
+    fn from(refusal: BlocksRefusal) -> ServeError {
+        ServeError::Refuse(refusal)
+    }
+}
+
+/// Answers one block stream, or from `syncroh/3` on one outboard stream; any failure ends only
+/// this stream.
 pub(crate) async fn serve(
     shared: Arc<Shared>,
     peer: Fingerprint,
@@ -113,7 +125,14 @@ pub(crate) async fn serve(
             folder,
             content,
             ranges,
-        })) => stream_blocks(&shared, peer, &folder, content, &ranges, &mut send).await,
+        })) => match stream_blocks(&shared, peer, &folder, content, &ranges, &mut send).await {
+            Err(ServeError::StillFetching(held)) => {
+                say_held(version, &folder, content, &held, &mut send)
+                    .await
+                    .and(Err(BlocksRefusal::Fetching.into()))
+            }
+            outcome => outcome,
+        },
         Ok(Some(Message::GetOutboard { folder, content })) if version.has_outboards() => {
             let answer = match outboard_answer(&shared, peer, &folder, content).await {
                 Ok(answer) => answer,
@@ -136,6 +155,7 @@ pub(crate) async fn serve(
             debug!(%peer, %refusal, "refused a block request");
             Message::BlocksRefused(refusal)
         }
+        Err(ServeError::StillFetching(_)) => Message::BlocksRefused(BlocksRefusal::Fetching),
         Err(ServeError::Stream(error)) => {
             debug!(%peer, %error, "block stream failed");
             let _ = send.reset(VarInt::from_u32(0));
@@ -147,6 +167,24 @@ pub(crate) async fn serve(
     }
 }
 
+/// Tells a peer whose session takes it which pieces of `content` it can have.
+async fn say_held(
+    version: Version,
+    folder_id: &str,
+    content: [u8; 32],
+    held: &ChunkRanges,
+    send: &mut SendStream,
+) -> Result<(), ServeError> {
+    if version.shares_unfinished() {
+        for message in held_messages(folder_id, content, held) {
+            write_frame(send, &message)
+                .await
+                .map_err(ServeError::Stream)?;
+        }
+    }
+    Ok(())
+}
+
 async fn stream_blocks(
     shared: &Shared,
     peer: Fingerprint,
@@ -155,21 +193,17 @@ async fn stream_blocks(
     ranges: &[(u64, u64)],
     send: &mut SendStream,
 ) -> Result<(), ServeError> {
-    use ServeError::Refuse;
     if !shared.may_read(&peer, folder_id) {
-        return Err(Refuse(BlocksRefusal::Denied));
+        return Err(BlocksRefusal::Denied.into());
     }
-    let requested = ranges_from_wire(ranges).ok_or(Refuse(BlocksRefusal::BadRequest))?;
-    let (folder, place, outboard) = served_outboard(shared, folder_id, content)
-        .await
-        .map_err(Refuse)?;
-    let chunks = outboard.tree.chunks();
+    let requested = ranges_from_wire(ranges).ok_or(BlocksRefusal::BadRequest)?;
+    let mut served = Served::find(shared, folder_id, content).await?;
+    let chunks = served.tree().chunks();
     let wanted =
         round_up_to_chunks_groups(requested, block_size()) & ChunkRanges::from(ChunkNum(0)..chunks);
-    let file = Arc::new(FolderFile {
-        folder,
-        path: place.path,
-    });
+    if let Served::Unfinished(holding) = &served {
+        holding.cover(&wanted).map_err(ServeError::StillFetching)?;
+    }
     let mut start = 0;
     while start < chunks.0 {
         let end = start.saturating_add(PIECE_CHUNKS).min(chunks.0);
@@ -179,9 +213,16 @@ async fn stream_blocks(
             continue;
         }
         if !shared.may_read(&peer, folder_id) {
-            return Err(Refuse(BlocksRefusal::Denied));
+            return Err(BlocksRefusal::Denied.into());
         }
-        let encoded = encode_piece(file.clone(), outboard.clone(), part.clone()).await?;
+        let encoded = match served.encode(part.clone()).await {
+            Err(ServeError::StillFetching(_)) => {
+                // A step may just have put the file in place.
+                served = Served::find(shared, folder_id, content).await?;
+                served.encode(part.clone()).await?
+            }
+            encoded => encoded?,
+        };
         let frame = Message::Blocks {
             ranges: ranges_to_wire(&part),
             encoded,
@@ -244,20 +285,82 @@ async fn outboard_answer(
     })
 }
 
-async fn encode_piece(
-    file: Arc<FolderFile>,
-    outboard: Arc<PostOrderMemOutboard>,
-    part: ChunkRanges,
-) -> Result<Vec<u8>, ServeError> {
-    blocking(move || {
-        let mut encoded = Vec::new();
-        encode_ranges_validated(&*file, &*outboard, &part, &mut encoded).map(|()| encoded)
-    })
-    .await
-    .map_err(|error| {
-        debug!(%error, "serving a file against its outboard");
-        ServeError::Refuse(serve_refusal(&error))
-    })
+/// Where a block request is served from.
+enum Served {
+    File {
+        file: Arc<FolderFile>,
+        outboard: Arc<PostOrderMemOutboard>,
+    },
+    /// Content this device is still fetching.
+    Unfinished(Arc<Holding>),
+}
+
+impl Served {
+    async fn find(
+        shared: &Shared,
+        folder_id: &str,
+        content: [u8; 32],
+    ) -> Result<Served, ServeError> {
+        // Its holding is released once the file is in place, so where neither is found at
+        // first, the file may be there on a second look.
+        for _ in 0..2 {
+            if !matches!(
+                shared.locate(folder_id, &content),
+                Some((_, Located::Fetching))
+            ) {
+                break;
+            }
+            if let Some(holding) = shared.transfers.holding(folder_id, content) {
+                return Ok(Served::Unfinished(holding));
+            }
+        }
+        let (folder, place, outboard) =
+            served_outboard(shared, folder_id, content)
+                .await
+                .map_err(|refusal| match refusal {
+                    BlocksRefusal::Fetching => ServeError::StillFetching(ChunkRanges::empty()),
+                    refusal => refusal.into(),
+                })?;
+        let file = Arc::new(FolderFile {
+            folder,
+            path: place.path,
+        });
+        Ok(Served::File { file, outboard })
+    }
+
+    fn tree(&self) -> BaoTree {
+        match self {
+            Served::File { outboard, .. } => outboard.tree,
+            Served::Unfinished(holding) => holding.tree,
+        }
+    }
+
+    async fn encode(&self, part: ChunkRanges) -> Result<Vec<u8>, ServeError> {
+        match self {
+            Served::File { file, outboard } => {
+                let (file, outboard) = (file.clone(), outboard.clone());
+                blocking(move || {
+                    let mut encoded = Vec::new();
+                    encode_ranges_validated(&*file, &*outboard, &part, &mut encoded)
+                        .map(|()| encoded)
+                })
+                .await
+                .map_err(|error| {
+                    debug!(%error, "serving a file against its outboard");
+                    serve_refusal(&error).into()
+                })
+            }
+            Served::Unfinished(holding) => {
+                let holding = holding.clone();
+                blocking(move || holding.encode(&part))
+                    .await
+                    .map_err(|error| {
+                        debug!(%error, "serving an unfinished fetch");
+                        ServeError::StillFetching(ChunkRanges::empty())
+                    })
+            }
+        }
+    }
 }
 
 /// A file that no longer matches its outboard does not hold that content, so the fetcher stops

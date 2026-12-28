@@ -14,6 +14,7 @@ pub mod node;
 pub mod pairing;
 pub mod proposals;
 pub mod protocol;
+mod range_channel;
 pub mod scan;
 pub mod spec_rules;
 pub mod spec_text;

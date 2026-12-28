@@ -8,7 +8,7 @@ use std::fmt;
 
 use syncroh_core::paths::NfcPath;
 
-use super::backend::{self, FileWrite, FsError, Rename};
+use super::backend::{self, FileRead, FileWrite, FsError, Rename};
 use super::{
     CASE_PROBE, EntryKind, FolderHandle, OUTBOARD_DIR, StorageError, TMP_DIR, TrashId, display,
     hex, io_error, join, parse_hex32, steps, trash, unique_suffix,
@@ -217,6 +217,24 @@ impl FolderHandle {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Opens a fetch's bytes while its file is not in place: the part file `temp`, or once
+    /// that was finished the prepared content `content`.
+    pub(crate) fn open_fetched(
+        &self,
+        temp: &str,
+        content: &[u8; 32],
+    ) -> Result<Box<dyn FileRead>, StorageError> {
+        match self.backend.open_read(&join(TMP_DIR, temp.as_bytes())) {
+            Err(FsError::NotFound) => {
+                let raw = content_name(content);
+                self.backend
+                    .open_read(&raw)
+                    .map_err(|error| error.into_storage("open", &display(&raw)))
+            }
+            opened => opened.map_err(|error| error.into_storage("open temp file", temp)),
         }
     }
 

@@ -218,6 +218,7 @@ impl Shared {
 
     pub(crate) fn remove_folder(&self, id: &str) {
         lock(&self.folders).remove(id);
+        self.transfers.release_folder(id);
     }
 
     pub(crate) fn folder(&self, id: &str) -> Option<FolderHandle> {

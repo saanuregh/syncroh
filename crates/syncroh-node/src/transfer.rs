@@ -17,22 +17,28 @@
 //! group only after its hash checked, and only then is it written to the temp file, unless a
 //! copy from another peer was written there first, and its range recorded as verified. A frame
 //! must cover only ranges asked for on its stream and not received there yet, and its bytes
-//! must keep arriving: a stream silent for [`FRAME_IDLE_TIMEOUT`] fails. A transfer that stops, for any reason, keeps its
-//! temp file and verified ranges, and the next request for the content (from any peer, on any
-//! connection) asks only for the rest. Progress is kept in memory: after a restart the
-//! transfer starts over, and `clean_temp` (at open and daily) removes the old part file once
-//! it is a day old. A cancelled fetch ([`Transfers::cancel`]) drops its progress and part
-//! file at once, or as soon as its running attempt ends.
+//! must keep arriving: a stream silent for [`FRAME_IDLE_TIMEOUT`] fails. A transfer that stops,
+//! for any reason, keeps its temp file and verified ranges, and the next request for the
+//! content (from any peer, on any connection) asks only for the rest. Progress is kept in
+//! memory: after a restart the transfer starts over, and `clean_temp` (at open and daily)
+//! removes the old part file once it is a day old. A cancelled fetch ([`Transfers::cancel`])
+//! drops its progress and part file at once, or as soon as its running attempt ends.
 //!
-//! On a `syncroh/3` session the first attempt that finds a file at the request's path takes
-//! what that older version still holds before it asks for blocks (`delta.rs`). Should the
-//! finished file then not hash to the content, which per-group checks make unexpected, it is
-//! fetched again whole.
+//! A device serves what it verified of a file it is still fetching (`holding.rs`), and on
+//! `syncroh/4` says which pieces that is, so devices that fetch the same file at the same time
+//! take most of it from each other (`pieces.rs`).
+//!
+//! On a `syncroh/3` or later session the first attempt that finds a file at the request's path
+//! takes what that older version still holds before it asks for blocks (`delta.rs`). Should
+//! the finished file then not hash to the content, which per-group checks make unexpected, it
+//! is fetched again whole.
 
 mod crew;
 mod delta;
+mod holding;
 mod pieces;
 mod progress;
+mod queue;
 mod serve;
 
 use std::io;
@@ -55,9 +61,10 @@ use crew::Crew;
 pub(crate) use crew::{FetchFailed, Source};
 
 use pieces::{Job, PartFile, peers_for};
-pub use pieces::{MAX_COPIES, MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
+pub use pieces::{MAX_IN_FLIGHT_PER_PEER, MAX_PEERS_PER_FETCH, PIECE_BYTES};
 use progress::Attempt;
 pub(crate) use progress::{Transfers, discard_part_file};
+pub use queue::MAX_COPIES;
 pub(crate) use serve::{OutboardCache, serve};
 
 /// BLAKE3 chunks (1 KiB) per [`Message::Blocks`] frame: 1 MiB, 16 chunk groups.
@@ -84,6 +91,9 @@ pub enum TransferError {
     UnknownFolder(String),
     #[error("the peer refused: {0}")]
     Refused(BlocksRefusal),
+    /// The peer lacks part of what it was asked for; `held` is what it can serve already.
+    #[error("the peer is still fetching this content")]
+    StillFetching { held: ChunkRanges },
     #[error("a fetch of this content into this folder is already running")]
     Busy,
     #[error("the peer sent data that does not verify")]
@@ -129,7 +139,7 @@ pub(crate) async fn fetch(
 /// Fetches `request` into the folder's `.syncroh/tmp` from the sessions `joining` yields:
 /// those waiting there at the start, and any that arrive while it runs. Resumes from what an
 /// earlier attempt verified, keeps what the file at the request's path holds (from a
-/// `syncroh/3` peer, `delta.rs`), then takes the rest in pieces from every peer at once
+/// `syncroh/3` or later peer, `delta.rs`), then takes the rest in pieces from every peer at once
 /// (`pieces.rs`). On success the content is verified and complete there.
 pub(crate) async fn fetch_from(
     shared: &Shared,
@@ -159,23 +169,33 @@ async fn fetch_with(
         .folder(folder_id)
         .ok_or_else(|| TransferError::UnknownFolder(folder_id.to_owned()))?;
     let key = (folder_id.to_owned(), request.content);
-    let earlier = shared.transfers.begin(&key)?;
+    let tree = BaoTree::new(request.size, block_size());
+    let earlier = shared.transfers.begin(&key, tree.chunks())?;
     let mut attempt = Attempt {
         transfers: &shared.transfers,
         folder: folder.clone(),
         key,
+        chunks: tree.chunks(),
         temp: None,
         verified: earlier.verified,
         delta_done: earlier.delta_done,
         finished: false,
+        news: earlier.news,
     };
-    let tree = BaoTree::new(request.size, block_size());
     let all = ChunkRanges::from(ChunkNum(0)..tree.chunks());
     let job = Job {
         folder_id: folder_id.to_owned(),
         content: request.content,
         tree,
+        holding: shared
+            .transfers
+            .share(&attempt.key, &folder, tree, &attempt.verified),
     };
+
+    // Stopped since: its holdings were released, perhaps before this one was there.
+    if shared.folder(folder_id).is_none() {
+        shared.transfers.release(folder_id, request.content);
+    }
 
     let (opener, temp_name) = (folder.clone(), earlier.temp);
     let (mut temp, reopened) = blocking(move || open_or_create(&opener, temp_name)).await?;
@@ -187,24 +207,28 @@ async fn fetch_with(
     let resumed_from = byte_count(&attempt.verified, request.size);
 
     let mut reused = ChunkRanges::empty();
-    if !attempt.delta_done
-        && let Some(source) = crew.outboard_source()
-    {
+    // The first peer asked may be fetching the content itself and refuse, so each has its turn.
+    let sources = if attempt.delta_done {
+        Vec::new()
+    } else {
+        crew.outboard_sources()
+    };
+    for source in sources {
         let missing = &all - &attempt.verified;
-        let source = source.clone();
         let (returned, kept) =
-            delta::reuse_previous(&source, folder_id, &folder, request, tree, missing, temp).await;
+            delta::reuse_previous(&source, &job, &folder, request, missing, temp).await;
         temp = returned;
         if let Some(kept) = kept {
             attempt.delta_done = true;
             attempt.verified |= kept.clone();
             reused = kept;
+            break;
         }
     }
-    let temp = fetch_pieces(&job, crew, &mut attempt, temp).await?;
+    let temp = fetch_pieces(shared, &job, crew, &mut attempt, temp).await?;
     // A failed finish removes or invalidates the part file, so the next attempt starts over.
     attempt.finished = true;
-    match finish(&folder, temp, request.content).await {
+    let finished = match finish(&folder, temp, request.content).await {
         Err(TransferError::Storage(StorageError::ContentMismatch { .. })) if !reused.is_empty() => {
             debug!(
                 folder_id,
@@ -218,12 +242,18 @@ async fn fetch_with(
             let creator = folder.clone();
             let temp = blocking(move || creator.create_temp()).await?;
             attempt.temp = Some(temp.name().to_owned());
-            let temp = fetch_pieces(&job, crew, &mut attempt, temp).await?;
+            let temp = fetch_pieces(shared, &job, crew, &mut attempt, temp).await?;
             attempt.finished = true;
-            finish(&folder, temp, request.content).await?;
+            finish(&folder, temp, request.content).await
         }
-        finished => finished?,
+        finished => finished,
+    };
+    if finished.is_err()
+        && let Some(holding) = &job.holding
+    {
+        holding.clear();
     }
+    finished?;
     Ok(Fetched {
         resumed_from,
         reused: byte_count(&reused, request.size),
@@ -231,15 +261,21 @@ async fn fetch_with(
 }
 
 /// Fetches every range not verified in `attempt` into `temp` from the crew's peers, and hands
-/// the file back once nothing else writes into it.
+/// the file back once nothing else writes into it. Meanwhile peers may take from it what is
+/// verified.
 async fn fetch_pieces(
+    shared: &Shared,
     job: &Job,
     crew: &mut Crew,
     attempt: &mut Attempt<'_>,
     temp: TempFile,
 ) -> Result<TempFile, TransferError> {
+    if let Some(holding) = &job.holding {
+        holding.start(&attempt.folder, temp.name(), &attempt.verified);
+        shared.announce_held(&job.folder_id, job.content, &holding.held(), None);
+    }
     let part = Arc::new(PartFile::new(temp, attempt.verified.clone()));
-    pieces::run(job, crew, attempt, &part).await?;
+    pieces::run(shared, job, crew, attempt, &part).await?;
     blocking(move || part.take())
         .await
         .ok_or(TransferError::Unexpected("the part file was taken twice"))
@@ -317,8 +353,21 @@ fn ranges_to_wire(ranges: &ChunkRanges) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The messages that say `ranges` of `content` are held here: none for no ranges, else as many
+/// as [`MAX_REQUEST_RANGES`] takes.
+pub(crate) fn held_messages(folder: &str, content: [u8; 32], ranges: &ChunkRanges) -> Vec<Message> {
+    ranges_to_wire(ranges)
+        .chunks(MAX_REQUEST_RANGES)
+        .map(|ranges| Message::Held {
+            folder: folder.to_owned(),
+            content,
+            ranges: ranges.to_vec(),
+        })
+        .collect()
+}
+
 /// Sorted, disjoint, non-empty half-open ranges, at most [`MAX_REQUEST_RANGES`].
-fn ranges_from_wire(ranges: &[(u64, u64)]) -> Option<ChunkRanges> {
+pub(crate) fn ranges_from_wire(ranges: &[(u64, u64)]) -> Option<ChunkRanges> {
     if ranges.len() > MAX_REQUEST_RANGES {
         return None;
     }

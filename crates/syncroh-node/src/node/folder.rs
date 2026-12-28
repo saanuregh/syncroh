@@ -63,6 +63,9 @@ pub(super) struct Fetch {
     /// Peers that answered they do not hold the content. A fetch every connected member
     /// answered so waits for a new batch for its path or a peer not in this set.
     pub(super) not_found: BTreeSet<syncroh_core::crypto::Fingerprint>,
+    /// Peers that said they hold a part since the last attempt started, whatever they answered
+    /// it.
+    pub(super) heard: BTreeSet<syncroh_core::crypto::Fingerprint>,
 }
 
 impl Fetch {
@@ -548,6 +551,7 @@ mod tests {
             failures: 0,
             attempts: 1,
             asked: BTreeMap::new(),
+            heard: BTreeSet::new(),
             retry_at: None,
             not_found: BTreeSet::new(),
         }
