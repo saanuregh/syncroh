@@ -317,7 +317,30 @@ async fn watcher_ignores_symlinks_and_sees_marker_removal() {
         full_rescan_every: Duration::from_secs(3600),
     };
     let (_watcher, mut scopes) = FolderWatcher::start(root.path(), settings).unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait for a post-start probe file to come through the watcher so macOS FSEvents flushes
+    // pre-start creations (`.syncroh`, `link`) before we test the symlink below.
+    let mut step = 0u32;
+    let mut probe = path("ready-0.txt");
+    fs::write(root.path().join(probe.as_str()), b"ready").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let scope = tokio::time::timeout(left, scopes.recv())
+            .await
+            .expect("watcher settled on probe")
+            .unwrap();
+        match scope {
+            ScanScope::Paths(paths) if paths.contains(&probe) => break,
+            ScanScope::Paths(_) => continue,
+            ScanScope::Full => {
+                // A pre-start `.syncroh` event in the same debounce window turns the batch into
+                // `Full`; write a fresh probe name so an earlier probe cannot break early.
+                step += 1;
+                probe = path(&format!("ready-{step}.txt"));
+                fs::write(root.path().join(probe.as_str()), b"ready").unwrap();
+            }
+        }
+    }
     fs::write(outside.path().join("deep/f"), b"outside").unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     fs::write(root.path().join("inside.txt"), b"inside").unwrap();
