@@ -8,9 +8,11 @@
 //!
 //! - `sim`: the seeded scheduler, nodes, restarts, index resets and `drain`.
 //! - `net`: broadcast, per-author pulls, relaying, block fetches and network faults.
-//! - `fs`: the fake folder (case-insensitive, NFD, coarse mtimes, `expected` checks).
+//! - `fs`: the fake folder (case-insensitive, NFD, coarse mtimes, no exec bits or symlinks,
+//!   `expected` checks).
 //! - `ops`: the proptest operations and the four-device setup.
 //! - `check`: the invariants.
+//! - `exec_bits`: devices without exec bits never change one.
 //! - `bugs_disk`, `bugs_merge`: regression scenarios for the bugs the simulator found.
 //!
 //! The proptests start from a fixed seed, so a run is reproducible; set `PROPTEST_RNG_SEED`
@@ -24,6 +26,7 @@ mod bugs_merge;
 mod check;
 mod compaction;
 mod compaction_sweep;
+mod exec_bits;
 mod fs;
 mod guard_gather;
 mod guard_lift;

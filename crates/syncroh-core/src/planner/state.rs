@@ -6,13 +6,14 @@
 
 use std::sync::Arc;
 
+use super::limits::lacks_kind;
 use super::{
     AuthorProgress, AuthorState, ClonedAuthor, Command, Held, KnownBase, OwnRecord, PathSources,
     PauseReason, Phase, Planner, PlannerConfig, PlannerState, RecordSource, ScanScope,
 };
 use crate::crypto::SigningKey;
 use crate::guard::DeleteGuard;
-use crate::index::FileRecord;
+use crate::index::{FileRecord, LocalState};
 use crate::spec::EffectiveSpec;
 
 impl Planner {
@@ -39,7 +40,11 @@ impl Planner {
                 .or_default()
                 .insert(author.progress.epoch, author.progress.next_seq);
         }
-        for entry in state.entries {
+        for mut entry in state.entries {
+            // The folder moved to a filesystem with symlinks: its first scan pulls them.
+            if lacks_kind(entry.local) && !planner.config.target.no_symlinks {
+                entry.local = LocalState::NeedsScan;
+            }
             planner.index.insert(entry.record.path.clone(), entry);
         }
         for record in state.unsent {

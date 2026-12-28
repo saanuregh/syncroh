@@ -4,7 +4,7 @@
 
 //! Records held unmerged at a path this device does not hold yet (decision 68).
 //!
-//! A device whose path is a placeholder awaiting a scan, or a name it cannot create, holds
+//! A device whose path is a placeholder awaiting a scan, or an entry it cannot create, holds
 //! neither side of a conflict between two live versions. Merging the incoming record into its
 //! own would keep only the winner and fold the loser into its vectors, with no copy anywhere; the device's own later
 //! edit would then publish a resolution that covers the loser, and the loser's device would
@@ -20,7 +20,7 @@ use super::retry::newest;
 use crate::index::{FileRecord, IndexEntry, LocalState, VectorOrder};
 
 /// Whether `entry` stands for a file this device does not hold yet: a placeholder awaiting a
-/// scan, or a name it cannot create.
+/// scan, or an entry it cannot create.
 pub(super) fn awaits_holding(entry: &IndexEntry) -> bool {
     matches!(entry.local, LocalState::NeedsScan | LocalState::Invalid(_))
 }

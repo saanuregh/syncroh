@@ -23,7 +23,9 @@
 //!   it ([`FolderHandle::discard_content`]).
 //! - `tmp/stage-*`, `tmp/ob-*`: a directory or symlink about to be put in place, an outboard
 //!   being written.
-//! - `tmp/case-probe`: probes at open whether the filesystem folds case.
+//! - `tmp/case-probe`, `tmp/exec-probe-*`, `tmp/link-probe-*`: probe at open whether the
+//!   filesystem folds case, stores exec bits and holds symlinks (`probe.rs`). The last two are
+//!   removed at once.
 //! - `trash/<id>/meta` and `trash/<id>/data`: a replaced or deleted entry and what is known
 //!   about it (`trash.rs` has the format). The metadata is written before the entry moves, so
 //!   a crash never leaves the old entry anywhere but at its path or in the trash.
@@ -32,7 +34,8 @@
 //!
 //! Every step compares the disk with the planner's `expected` state first, and once more after
 //! the old entry has moved aside, then puts it back if it differs ([`StorageError::ConcurrentChange`]).
-//! Sizes, kinds, exec bits and symlink targets compare exactly. Mtimes compare within the folder's
+//! Sizes, kinds, exec bits and symlink targets compare exactly, except exec bits where the
+//! filesystem stores none. Mtimes compare within the folder's
 //! tolerance ([`FolderSettings::mtime_tolerance_ns`]), because the planner's expected mtime
 //! may come from a record that a coarse filesystem rounded when it was written. For a file
 //! with a known hash this cannot hide an edit, since the file is re-hashed after it moved
@@ -46,6 +49,7 @@ mod identity;
 mod local;
 mod memory;
 mod names;
+mod probe;
 mod steps;
 mod trash;
 
@@ -64,6 +68,7 @@ pub use content::TempFile;
 #[cfg(unix)]
 pub use local::LocalFs;
 pub use memory::MemFs;
+pub(crate) use probe::CASE_PROBE;
 pub(crate) use trash::TrashContents;
 pub use trash::{PurgeOutcome, TrashEntry, TrashId, TrashReason};
 
@@ -73,7 +78,6 @@ mod local_unsupported;
 pub use local_unsupported::LocalFs;
 
 pub(crate) const MARKER: &[u8] = b".syncroh";
-pub(crate) const CASE_PROBE: &[u8] = b"case-probe";
 pub(crate) const TMP_DIR: &[u8] = b".syncroh/tmp";
 pub(crate) const TRASH_DIR: &[u8] = b".syncroh/trash";
 pub(crate) const OUTBOARD_DIR: &[u8] = b".syncroh/outboard";
@@ -151,7 +155,7 @@ pub struct FolderHandle {
     backend: Arc<dyn Backend>,
     settings: FolderSettings,
     root_dev: u64,
-    case_insensitive: bool,
+    target: Target,
 }
 
 impl fmt::Debug for FolderHandle {
@@ -159,7 +163,7 @@ impl fmt::Debug for FolderHandle {
         f.debug_struct("FolderHandle")
             .field("root", &self.root)
             .field("settings", &self.settings)
-            .field("case_insensitive", &self.case_insensitive)
+            .field("target", &self.target)
             .finish_non_exhaustive()
     }
 }
@@ -298,8 +302,8 @@ pub(crate) fn display(raw: &[u8]) -> String {
 }
 
 impl FolderHandle {
-    /// Checks the marker, creates the metadata subdirectories and probes whether the folder's
-    /// filesystem folds case.
+    /// Checks the marker, creates the metadata subdirectories and probes what the folder's
+    /// filesystem can hold.
     pub(crate) fn open(
         root: &Path,
         backend: Arc<dyn Backend>,
@@ -316,13 +320,13 @@ impl FolderHandle {
             backend,
             settings,
             root_dev: root_meta.dev,
-            case_insensitive: false,
+            target: Target::default(),
         };
         folder.check_marker()?;
         for dir in [TMP_DIR, TRASH_DIR, OUTBOARD_DIR] {
             folder.make_dir(dir)?;
         }
-        folder.case_insensitive = folder.probe_case_insensitive()?;
+        folder.target = probe::probe(&folder)?;
         trash::recover(&folder)?;
         folder.clean_temp(now_unix_s())?;
         Ok(folder)
@@ -336,13 +340,10 @@ impl FolderHandle {
         self.settings
     }
 
-    /// What names this folder's filesystem can hold, for the planner's config. Windows name
-    /// rules apply only on Windows builds.
+    /// What this folder's filesystem can hold, for the planner's config; probed when the
+    /// folder opened.
     pub fn target(&self) -> Target {
-        Target {
-            case_insensitive: self.case_insensitive,
-            windows_names: cfg!(windows),
-        }
+        self.target
     }
 
     pub(crate) fn backend(&self) -> &dyn Backend {
@@ -354,7 +355,15 @@ impl FolderHandle {
     }
 
     pub(crate) fn case_insensitive(&self) -> bool {
-        self.case_insensitive
+        self.target.case_insensitive
+    }
+
+    /// Sets the exec bit of a file, or does nothing where the filesystem stores none.
+    pub(crate) fn set_exec(&self, raw: &[u8], exec: bool) -> Result<(), FsError> {
+        if self.target.no_exec_bit {
+            return Ok(());
+        }
+        self.backend.set_exec(raw, exec)
     }
 
     pub(crate) fn tolerance(&self) -> i64 {
@@ -377,20 +386,6 @@ impl FolderHandle {
             Ok(()) | Err(FsError::Exists) => Ok(()),
             Err(error) => Err(error.into_storage("create directory", &display(dir))),
         }
-    }
-
-    fn probe_case_insensitive(&self) -> Result<bool, StorageError> {
-        let lower = join(TMP_DIR, CASE_PROBE);
-        match self.backend.create_new(&lower) {
-            Ok(_) | Err(FsError::Exists) => {}
-            Err(error) => return Err(error.into_storage("create", &display(&lower))),
-        }
-        let upper = join(TMP_DIR, b"CASE-PROBE");
-        let found = self
-            .backend
-            .lstat(&upper)
-            .map_err(|error| error.into_storage("stat", &display(&upper)))?;
-        Ok(found.is_some())
     }
 
     /// The name on disk and the metadata of the regular file at `path`, if there is one

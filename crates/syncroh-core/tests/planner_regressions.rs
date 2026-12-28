@@ -344,6 +344,7 @@ fn unrepresentable_name_over_a_tombstone_is_skipped() {
         target: Target {
             case_insensitive: true,
             windows_names: true,
+            ..Target::default()
         },
         ..world.config()
     };
@@ -521,6 +522,7 @@ fn unignore_rescans_and_pulls_without_deleting() {
         target: Target {
             case_insensitive: false,
             windows_names: true,
+            ..Target::default()
         },
         is_ignored: IgnoreMatcher::new(|_, _| true),
         ..world.config()

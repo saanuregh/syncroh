@@ -454,6 +454,7 @@ fn override_leaves_names_this_device_cannot_hold() {
         target: Target {
             case_insensitive: true,
             windows_names: true,
+            ..Target::default()
         },
         ..world.config()
     };

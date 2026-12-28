@@ -266,6 +266,7 @@ fn case_clash_marks_an_existing_parent_invalid() {
         target: Target {
             case_insensitive: true,
             windows_names: false,
+            ..Target::default()
         },
         ..world.config()
     };

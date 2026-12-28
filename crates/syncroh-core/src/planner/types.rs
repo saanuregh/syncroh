@@ -369,7 +369,8 @@ pub enum StatusEvent {
         author: Fingerprint,
         reason: RejectReason,
     },
-    /// A name, or a conflict copy name, that cannot exist on this device (decision 18).
+    /// A name, a conflict copy name, or a symlink that cannot exist on this device (decision
+    /// 18).
     NameSkipped {
         path: NfcPath,
         reason: InvalidReason,

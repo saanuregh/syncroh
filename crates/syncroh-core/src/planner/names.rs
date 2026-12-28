@@ -2,39 +2,99 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The name check (decision 18): steps that would create a name this device cannot hold.
+//! The name check (decision 18): steps that would create a name, or a symlink, this device
+//! cannot hold.
 
 use std::collections::BTreeMap;
 
-use super::{Command, DiskState, Planner, StatusEvent, Step, Target};
-use crate::index::LocalState;
+use super::{Command, DiskState, Planner, StatusEvent, Step};
+use crate::index::{FileRecord, LocalState};
 use crate::paths::{InvalidReason, NfcPath, unrepresentable};
 
 impl Planner {
-    /// Drops steps that would create a name this device cannot hold (decision 18), counting
-    /// the names on disk (this device's refused local files and the paths steps expect to find
-    /// among them) and those steps in flight are creating that can exist next to them. A conflict copy name that cannot exist falls back to the trash for
-    /// a local loser; for a remote one it is skipped, and this device publishes no resolution,
-    /// so the content stays on its device. A dropped merge keeps this device's own record and
-    /// holds the incoming one unmerged (decision 68).
+    /// Drops steps that would create a name this device cannot hold (decision 18), or a symlink
+    /// where it can have none ([`super::limits`]). A conflict copy name that cannot exist falls
+    /// back to the trash for a local loser; for a remote one it is skipped, and this device
+    /// publishes no resolution, so the content stays on its device. A dropped merge keeps this
+    /// device's own record and holds the incoming one unmerged (decision 68). A symlink that
+    /// replaces an entry on disk is kept: its step takes that entry away.
     pub(super) fn check_names(&mut self, steps: Vec<Step>, out: &mut Vec<Command>) -> Vec<Step> {
-        if self.config.target == Target::default() {
+        if self.config.target.holds_every_entry() {
             return steps;
         }
         let creates_target = |planner: &Planner, step: &Step| {
             !step.target.deleted && planner.step_disk(step) == DiskState::Absent
         };
+        // An entry of a refused kind claims no name.
+        let holdable = |record: &FileRecord| self.refused_kind(record).is_none();
         let mut candidates = Vec::new();
         for step in &steps {
-            if creates_target(self, step) {
+            if creates_target(self, step) && holdable(&step.target) {
                 candidates.push(step.target.path.clone());
             }
             candidates.extend(step.keep_old_as.clone());
-            candidates.extend(step.remote_copy.as_ref().map(|copy| copy.path.clone()));
+            let copy = step.remote_copy.as_ref().filter(|copy| holdable(copy));
+            candidates.extend(copy.map(|copy| copy.path.clone()));
         }
-        if candidates.is_empty() {
-            return steps;
+        let invalid = if candidates.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.invalid_names(self.names_in_use(&steps), candidates)
+        };
+        let report = |path: &NfcPath, reason: Option<InvalidReason>, out: &mut Vec<Command>| {
+            reason.or(invalid.get(path).copied()).inspect(|&reason| {
+                out.push(Command::Report(StatusEvent::NameSkipped {
+                    path: path.clone(),
+                    reason,
+                }));
+            })
+        };
+        let mut kept = Vec::new();
+        for mut step in steps {
+            let publishes_merge = step.resolution;
+            if step
+                .keep_old_as
+                .as_ref()
+                .is_some_and(|copy| report(copy, None, out).is_some())
+            {
+                step.keep_old_as = None;
+            }
+            if step
+                .remote_copy
+                .as_ref()
+                .is_some_and(|copy| report(&copy.path, self.refused_kind(copy), out).is_some())
+            {
+                // This device cannot keep the loser, so it does not settle the conflict for
+                // everyone: the losing device replaces its file when it takes a resolution.
+                // Devices that can hold the copy publish one; this one keeps the merged
+                // record unsigned until theirs arrives.
+                step.remote_copy = None;
+                step.resolution = false;
+            }
+            if creates_target(self, &step)
+                && let Some(reason) =
+                    report(&step.target.path, self.refused_kind(&step.target), out)
+            {
+                // A merge this device cannot create would leave a winner only it knows and
+                // fold the other side into its vectors (decision 68): it keeps its own record
+                // and holds the incoming one until a record superseding it arrives.
+                match self.index.get(&step.target.path).cloned() {
+                    Some(own) if publishes_merge => {
+                        self.store(own.record, LocalState::Invalid(reason), own.disk_name);
+                        self.hold_unmerged(step.source);
+                    }
+                    _ => self.store(step.target, LocalState::Invalid(reason), None),
+                }
+                continue;
+            }
+            kept.push(step);
         }
+        kept
+    }
+
+    /// The names on disk, among them this device's refused local files and the paths steps
+    /// expect to find, and those steps in flight are creating that can exist next to them.
+    fn names_in_use(&self, steps: &[Step]) -> Vec<NfcPath> {
         let refused = self
             .unsent
             .iter()
@@ -70,56 +130,7 @@ impl Planner {
             .cloned()
             .collect();
         existing.extend(landing);
-        let invalid = self.invalid_names(existing, candidates);
-        let report = |path: &NfcPath, out: &mut Vec<Command>| {
-            invalid.get(path).map(|&reason| {
-                out.push(Command::Report(StatusEvent::NameSkipped {
-                    path: path.clone(),
-                    reason,
-                }));
-                reason
-            })
-        };
-        let mut kept = Vec::new();
-        for mut step in steps {
-            let publishes_merge = step.resolution;
-            if step
-                .keep_old_as
-                .as_ref()
-                .is_some_and(|copy| report(copy, out).is_some())
-            {
-                step.keep_old_as = None;
-            }
-            if step
-                .remote_copy
-                .as_ref()
-                .is_some_and(|copy| report(&copy.path, out).is_some())
-            {
-                // This device cannot keep the loser, so it does not settle the conflict for
-                // everyone: the losing device replaces its file when it takes a resolution.
-                // Devices that can hold the copy publish one; this one keeps the merged
-                // record unsigned until theirs arrives.
-                step.remote_copy = None;
-                step.resolution = false;
-            }
-            if creates_target(self, &step)
-                && let Some(reason) = report(&step.target.path, out)
-            {
-                // A merge this device cannot create would leave a winner only it knows and
-                // fold the other side into its vectors (decision 68): it keeps its own record
-                // and holds the incoming one until a record superseding it arrives.
-                match self.index.get(&step.target.path).cloned() {
-                    Some(own) if publishes_merge => {
-                        self.store(own.record, LocalState::Invalid(reason), own.disk_name);
-                        self.hold_unmerged(step.source);
-                    }
-                    _ => self.store(step.target, LocalState::Invalid(reason), None),
-                }
-                continue;
-            }
-            kept.push(step);
-        }
-        kept
+        existing
     }
 
     /// The candidate names that cannot exist next to the `existing` ones or each other. A

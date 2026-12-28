@@ -17,7 +17,7 @@ use super::{
 use crate::conflict::{Resolution, Side, conflict_copy_name};
 use crate::guard::DeleteSource;
 use crate::index::{FileRecord, IndexEntry, Kind, LocalState, MissingAction, VersionVector};
-use crate::paths::NfcPath;
+use crate::paths::{InvalidReason, NfcPath};
 
 /// What one scan decided, applied after the whole scan is read.
 #[derive(Default)]
@@ -38,6 +38,7 @@ impl Planner {
             Phase::Running => false,
         };
         self.phase = Phase::Running;
+        self.clear_unstored_exec(&mut scan);
         for path in &scan.unknown {
             out.push(Command::Report(StatusEvent::NotScanned {
                 path: path.clone(),
@@ -112,6 +113,7 @@ impl Planner {
         let mut deletes = Vec::new();
         let mut pulls = Vec::new();
         let mut confirmed_deleted = Vec::new();
+        let mut refused = Vec::new();
         for (path, entry) in &self.index {
             let skip = seen.contains(path)
                 || parked.contains(path)
@@ -122,6 +124,10 @@ impl Planner {
                 continue;
             }
             match entry.missing_on_disk() {
+                // The folder was on another filesystem before: no user deleted this symlink.
+                MissingAction::Tombstone if self.refused_kind(&entry.record).is_some() => {
+                    refused.push(path.clone());
+                }
                 MissingAction::Tombstone if self.on_disk(path) => deletes.push(path.clone()),
                 MissingAction::Pull => pulls.push(Step::take(entry.record.clone())),
                 MissingAction::Leave
@@ -140,6 +146,13 @@ impl Planner {
         for path in confirmed_deleted {
             if let Some(entry) = self.index.get_mut(&path) {
                 entry.local = LocalState::Present;
+            }
+        }
+        for path in refused {
+            if let Some(entry) = self.index.get_mut(&path) {
+                let reason = InvalidReason::NoSymlinks;
+                entry.local = LocalState::Invalid(reason);
+                out.push(Command::Report(StatusEvent::NameSkipped { path, reason }));
             }
         }
         if resync {
@@ -217,7 +230,7 @@ impl Planner {
             }
             None => self.push_new(now, file, None, &mut plan.changes, out),
             Some(record) if record.deleted => {
-                self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
+                self.push_new(now, file, Some(&record), &mut plan.changes, out);
             }
             Some(record) if self.unchanged(&record, &file) => {
                 // Back to the synced version after a refused change.
@@ -276,7 +289,7 @@ impl Planner {
             if let Some(entry) = self.index.get_mut(&file.path) {
                 entry.local = LocalState::Present;
             }
-            self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
+            self.push_new(now, file, Some(&record), &mut plan.changes, out);
         } else if scanned.holds_content_of(&record) {
             // A merge stored while this device did not hold the path was never published
             // (decision 64): now that it holds the winner, it publishes it, so devices that
@@ -342,7 +355,8 @@ impl Planner {
     ) {
         let record = &entry.record;
         let differs = record.kind != Kind::Dir
-            && (record.exec != file.exec || self.mtime_differs(record.mtime_ns, file.mtime_ns));
+            && (self.exec_differs(record, file.exec)
+                || self.mtime_differs(record.mtime_ns, file.mtime_ns));
         if !differs {
             self.commit_step(entry, resolution);
             return;
@@ -417,12 +431,12 @@ impl Planner {
         true
     }
 
-    /// Same content and exec bit, and an mtime within the tolerance (decision 53). Directory
-    /// mtimes are not compared: they change whenever an entry below is added or removed, and
-    /// the planner never sets them.
+    /// Same content and exec bit (where the filesystem has one), and an mtime within the
+    /// tolerance (decision 53). Directory mtimes are not compared: they change whenever an
+    /// entry below is added or removed, and the planner never sets them.
     fn unchanged(&self, record: &FileRecord, file: &ScannedFile) -> bool {
         DiskState::of_scan(file).holds_content_of(record)
-            && record.exec == file.exec
+            && !self.exec_differs(record, file.exec)
             && (record.kind == Kind::Dir || !self.mtime_differs(record.mtime_ns, file.mtime_ns))
     }
 
@@ -460,21 +474,25 @@ impl Planner {
         }
     }
 
-    /// A record for a file with no live record here, after `base` (a tombstone's vector) or
-    /// from nothing.
+    /// A record for a file with no live record here, after `base` (a tombstone) or from
+    /// nothing.
     fn push_new(
         &self,
         now: Duration,
         file: ScannedFile,
-        base: Option<&VersionVector>,
+        base: Option<&FileRecord>,
         changes: &mut Vec<Change>,
         out: &mut Vec<Command>,
     ) {
-        let empty = VersionVector::new();
-        let Some(version) = self.bumped(now, base.unwrap_or(&empty), &file.path, out) else {
+        let version = base.map(|base| base.version.clone()).unwrap_or_default();
+        let Some(version) = self.bumped(now, &version, &file.path, out) else {
             return;
         };
-        let record = self.scanned_record(&file, version);
+        let mut record = self.scanned_record(&file, version);
+        if let Some(base) = base.filter(|base| self.inherits_exec(base, &file)) {
+            record.exec = base.exec;
+            record.mode_version = base.mode_version.clone();
+        }
         changes.push((record, file.disk_name));
     }
 
@@ -491,13 +509,17 @@ impl Planner {
         // holds content and a mode no other device saw: its first publication changes both.
         let unpublished = record.version == VersionVector::new();
         let content_changed = unpublished || !DiskState::of_scan(file).holds_content_of(record);
-        let mode_changed = unpublished || record.exec != file.exec;
+        let inherits_exec = self.inherits_exec(record, file);
+        let mode_changed = unpublished || (record.exec != file.exec && !inherits_exec);
         let version = self.bumped(now, &record.version, &file.path, out)?;
         let mut changed = FileRecord {
             content_version: record.content_version.clone(),
             mode_version: record.mode_version.clone(),
             ..self.scanned_record(file, version.clone())
         };
+        if inherits_exec {
+            changed.exec = record.exec;
+        }
         if content_changed {
             changed.content_version = version.clone();
         }

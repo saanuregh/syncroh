@@ -9,7 +9,7 @@ use proptest::prelude::*;
 
 use crate::fs::FsMode;
 use crate::planner_support::*;
-use crate::sim::{Faults, NodeSetup, Sim, content_hash, content_size};
+use crate::sim::{Faults, NodeSetup, Rng, Sim, content_hash, content_size};
 use crate::spec::SpecChange;
 
 /// Names that collide by case (`b.txt`, `B.txt`; `d/x.txt`, `D/x.txt`) and normalization,
@@ -24,7 +24,14 @@ pub const NAMES: &[&str] = &[
     "D/x.txt",
     "aux.txt",
     "d",
+    "l.txt",
+    "d/l.txt",
 ];
+
+/// Where in [`NAMES`] the names start that users also link. Files there get no exec bit, by
+/// chmod or by a rename: a symlink that merges with a concurrent chmod takes the bit, and the
+/// planner then asks storage to set it on the link, which fails (on any filesystem).
+const LINKED: usize = 9;
 
 /// The index of `text` in [`NAMES`].
 pub fn name(text: &str) -> usize {
@@ -37,6 +44,12 @@ pub enum Op {
         node: usize,
         name: usize,
         content: u16,
+    },
+    /// The user links the name to another one, in place of a file there.
+    Link {
+        node: usize,
+        name: usize,
+        target: usize,
     },
     Delete {
         node: usize,
@@ -118,8 +131,8 @@ pub enum Op {
 }
 
 /// `local` plain Linux, `peer` macOS-like (case-insensitive, NFD, coarse mtimes), `desk`
-/// Windows-like (case-insensitive, Windows names, coarse mtimes), `nas` receive-only. Every
-/// scanner reports directory mtimes.
+/// Windows-like (case-insensitive, Windows names, coarse mtimes, neither exec bits nor
+/// symlinks), `nas` receive-only. Every scanner reports directory mtimes.
 pub fn setups() -> Vec<NodeSetup> {
     let plain = FsMode {
         dir_mtimes: true,
@@ -140,6 +153,8 @@ pub fn setups() -> Vec<NodeSetup> {
                 nfd: true,
                 coarse_mtime: true,
                 windows_names: false,
+                no_exec_bit: false,
+                no_symlinks: false,
                 dir_mtimes: true,
             },
         },
@@ -151,6 +166,8 @@ pub fn setups() -> Vec<NodeSetup> {
                 nfd: false,
                 coarse_mtime: true,
                 windows_names: true,
+                no_exec_bit: true,
+                no_symlinks: true,
                 dir_mtimes: true,
             },
         },
@@ -160,6 +177,18 @@ pub fn setups() -> Vec<NodeSetup> {
             mode: plain,
         },
     ]
+}
+
+/// [`setups`], with the devices other than `local` on filesystems that have or lack exec bits
+/// and symlinks as the seed says, so every mix of the two limits runs.
+fn setups_with_limits(seed: u64) -> Vec<NodeSetup> {
+    let mut setups = setups();
+    let mut rng = Rng::new(!seed);
+    for setup in &mut setups[1..] {
+        setup.mode.no_exec_bit = rng.chance(500);
+        setup.mode.no_symlinks = rng.chance(500);
+    }
+    setups
 }
 
 /// Which kinds of operation a run may contain.
@@ -175,6 +204,11 @@ fn writer() -> impl Strategy<Value = usize> {
     prop_oneof![6 => 0..3usize, 1 => Just(3usize)]
 }
 
+/// A device and a name whose file may get an exec bit.
+fn mode_edit() -> impl Strategy<Value = (usize, usize)> {
+    (writer(), 0..LINKED)
+}
+
 /// A device and a name to edit.
 fn user_edit() -> impl Strategy<Value = (usize, usize)> {
     (writer(), 0..NAMES.len())
@@ -186,10 +220,12 @@ pub fn op(mix: Mix) -> impl Strategy<Value = Op> {
         // Few enough contents that identical edits happen.
         10 => (user_edit(), 1..40u16)
             .prop_map(|((node, name), content)| Op::Write { node, name, content }),
+        3 => (writer(), LINKED..NAMES.len(), 0..NAMES.len())
+            .prop_map(|(node, name, target)| Op::Link { node, name, target }),
         3 => user_edit().prop_map(|(node, name)| Op::Delete { node, name }),
-        2 => (user_edit(), user_edit())
+        2 => (mode_edit(), mode_edit())
             .prop_map(|((node, from), (_, to))| Op::Rename { node, from, to }),
-        2 => user_edit().prop_map(|(node, name)| Op::Chmod { node, name }),
+        5 => mode_edit().prop_map(|(node, name)| Op::Chmod { node, name }),
         1 => nodes.clone().prop_map(|node| Op::Rescan { node }),
         2 => (nodes.clone(), nodes.clone()).prop_map(|(a, b)| Op::Cut { a, b }),
         1 => nodes.clone().prop_map(|node| Op::Isolate { node }),
@@ -250,12 +286,17 @@ pub fn small_guard() -> GuardSettings {
     }
 }
 
-/// Builds the four-node cluster, applies `ops` with random work between them, then drains,
+/// Builds the four-node cluster ([`setups_with_limits`]), applies `ops` with random work between them, then drains,
 /// with every node on the starting spec (send-only nodes staying so) and every directory
 /// listable again. Then each send-only node overrides, as its user would to bring the
 /// cluster to its version (decision 20), and the cluster drains again.
 pub fn run(seed: u64, ops: &[Op]) -> (Sim, bool) {
-    let mut sim = Sim::new(seed, small_guard(), Faults::DEFAULT, setups());
+    let mut sim = Sim::new(
+        seed,
+        small_guard(),
+        Faults::DEFAULT,
+        setups_with_limits(seed),
+    );
     sim.run_steps(20);
     for op in ops {
         apply(&mut sim, op);
@@ -305,6 +346,11 @@ pub fn apply(sim: &mut Sim, op: &Op) {
                 content_size(content),
                 now_ns,
             );
+            watch(sim, node, written);
+        }
+        Op::Link { node, name, target } => {
+            let fs = &mut sim.nodes[node].fs;
+            let written = fs.user_symlink(NAMES[name], NAMES[target], now_ns);
             watch(sim, node, written);
         }
         Op::Delete { node, name } => {

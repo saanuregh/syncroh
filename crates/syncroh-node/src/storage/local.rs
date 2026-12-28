@@ -252,7 +252,12 @@ impl LocalBackend {
         from: (&OwnedFd, &[u8]),
         to: (&OwnedFd, &[u8]),
     ) -> Result<(), FsError> {
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         if self.exchange {
             use rustix::fs::RenameFlags;
             match rustix::fs::renameat_with(from.0, from.1, to.0, to.1, RenameFlags::NOREPLACE) {
@@ -272,7 +277,8 @@ impl LocalBackend {
                     return rustix::fs::unlinkat(from.0, from.1, AtFlags::empty())
                         .map_err(map_errno);
                 }
-                Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK) => {}
+                // SELinux answers `ACCESS` to Android apps, which may not create hard links.
+                Err(Errno::PERM | Errno::ACCESS | Errno::OPNOTSUPP | Errno::MLINK) => {}
                 Err(errno) => return Err(map_errno(errno)),
             }
         }
@@ -289,7 +295,12 @@ impl LocalBackend {
         if !self.exchange {
             return Err(FsError::Unsupported);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         {
             use rustix::fs::RenameFlags;
             match rustix::fs::renameat_with(from.0, from.1, to.0, to.1, RenameFlags::EXCHANGE) {
@@ -297,7 +308,12 @@ impl LocalBackend {
                 result => result.map_err(map_errno),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
         {
             let _ = (from, to);
             Err(FsError::Unsupported)

@@ -89,6 +89,7 @@ impl Sim {
                         .is_some_and(|base| batch.first_seq <= base.records)
             });
         if batch.author == self.nodes[node].planner_me() && !(in_base && batch.epoch == own_epoch) {
+            self.check_exec_bits(node, &batch.records);
             self.published.extend(batch.records.iter().cloned());
         }
         keep(&mut self.nodes[node].store, &batch);

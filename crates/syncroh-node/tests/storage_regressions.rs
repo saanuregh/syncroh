@@ -449,3 +449,64 @@ fn replace_refuses_content_changed_before_staging_in_memory() {
     );
     assert_eq!(fs.user_read(&root, "x.txt"), None);
 }
+
+/// Without atomic exchange the old file is already in the trash when the new one moves to the
+/// path. If that move fails, the old file goes back: an empty path would be published as the
+/// user's delete by the next scan. One that cannot go back stays in the trash.
+#[test]
+fn a_failed_rename_into_place_restores_the_old_file() {
+    let fs = MemFs::new().without_exchange();
+    let root = Path::new("/folder");
+    fs.user_create_dir(root, ".syncroh").unwrap();
+    fs.user_write(root, "notes.txt", b"old text", T1).unwrap();
+    let folder = fs.open_folder(root, FolderSettings::default()).unwrap();
+    let planned = expected(&scan_full(&folder), "notes.txt");
+    let replace = || {
+        replace_file(
+            &folder,
+            "notes.txt",
+            b"new text!",
+            T2,
+            planned.clone(),
+            OldFile::Trash,
+        )
+    };
+    let failed_with = |result: Result<StepOutcome, StorageError>, wanted: std::io::ErrorKind| {
+        let Err(StorageError::Io { source, .. }) = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(source.kind(), wanted);
+    };
+
+    // The new file cannot move into place, or the trash entry's details cannot be written.
+    for target in ["notes.txt", "/meta"] {
+        fs.fail_next_rename(root, target, std::io::ErrorKind::StorageFull);
+        failed_with(replace(), std::io::ErrorKind::StorageFull);
+        assert_eq!(
+            fs.user_read(root, "notes.txt").as_deref(),
+            Some(&b"old text"[..]),
+            "{target}"
+        );
+        assert!(folder.list_trash().unwrap().is_empty(), "{target}");
+    }
+    // Deleting a file goes through the same trash entry.
+    fs.fail_next_rename(root, "/meta", std::io::ErrorKind::StorageFull);
+    let deleted = folder.trash(&TrashPlan {
+        path: path("notes.txt"),
+        expected: planned.clone(),
+        old: OldFile::Trash,
+    });
+    failed_with(deleted, std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        fs.user_read(root, "notes.txt").as_deref(),
+        Some(&b"old text"[..])
+    );
+
+    // The path was taken before the old file could go back: it stays in the trash.
+    fs.fail_next_rename(root, "notes.txt", std::io::ErrorKind::StorageFull);
+    fs.fail_next_rename(root, "notes.txt", std::io::ErrorKind::AlreadyExists);
+    failed_with(replace(), std::io::ErrorKind::StorageFull);
+    let trash = folder.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].content, Some(hash(b"old text")));
+}

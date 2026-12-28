@@ -184,7 +184,9 @@ impl Planner {
                     self.block(step);
                     continue;
                 }
-                Below::UnsentOnly if step.target.deleted => {
+                Below::UnsentOnly
+                    if step.target.deleted || self.refused_kind(&step.target).is_some() =>
+                {
                     self.keep_refused_directory(step, out);
                     continue;
                 }
@@ -328,8 +330,9 @@ impl Planner {
         }
     }
 
-    /// The cluster deleted a directory that holds only this device's refused entries: the
-    /// index takes the tombstone and the directory stays on disk as a refused local version.
+    /// The cluster deleted a directory that holds only this device's refused entries, or
+    /// replaced it with one this device cannot hold: the index takes that record and the
+    /// directory stays on disk as a refused local version.
     fn keep_refused_directory(&mut self, step: Step, out: &mut Vec<Command>) {
         let path = step.target.path.clone();
         let local = self.on_disk_record(&path).cloned();
@@ -337,17 +340,32 @@ impl Planner {
             .index
             .get(&path)
             .and_then(|entry| entry.disk_name.clone());
+        let state = self.state_once_applied(&step.target, out);
         self.commit(IndexEntry {
             record: step.target,
-            local: LocalState::Present,
+            local: state,
             disk_name,
         });
         let local = local.unwrap_or(FileRecord {
             kind: Kind::Dir,
             deleted: false,
+            symlink_target: None,
             ..step.source
         });
         self.keep_unsent(local, out);
+    }
+
+    /// How the index holds `record` once its step ran: present, or refused (and reported) when
+    /// the filesystem has no entries of its kind, so the step only takes away what it replaces.
+    fn state_once_applied(&self, record: &FileRecord, out: &mut Vec<Command>) -> LocalState {
+        match self.refused_kind(record) {
+            None => LocalState::Present,
+            Some(reason) => {
+                let path = record.path.clone();
+                out.push(Command::Report(StatusEvent::NameSkipped { path, reason }));
+                LocalState::Invalid(reason)
+            }
+        }
     }
 
     fn apply_step(&mut self, step: Step, out: &mut Vec<Command>) {
@@ -382,9 +400,14 @@ impl Planner {
         // publish the merge as a resolution: devices that still hold the loser resolve the
         // conflict themselves and keep it (decision 64).
         let resolution = step.resolution && !(local_deleted && step.keep_old_as.is_some());
+        let local = if expected.holds_content_of(&target) {
+            LocalState::Present
+        } else {
+            self.state_once_applied(&target, out)
+        };
         let entry = IndexEntry {
             record: target.clone(),
-            local: LocalState::Present,
+            local,
             disk_name,
         };
         let start = |planner: &mut Planner, entry: IndexEntry| {
@@ -398,7 +421,7 @@ impl Planner {
             };
             planner.ops.insert(path.clone(), op);
         };
-        if target.deleted {
+        if target.deleted || local != LocalState::Present {
             if expected == DiskState::Absent {
                 self.commit_step(entry, resolution);
             } else {
@@ -416,7 +439,8 @@ impl Planner {
         } else if expected.holds_content_of(&target) {
             let metadata_differs = target.kind != Kind::Dir
                 && believed.as_ref().is_some_and(|disk| {
-                    disk.exec != target.exec || self.mtime_differs(disk.mtime_ns, target.mtime_ns)
+                    self.exec_differs(&target, disk.exec)
+                        || self.mtime_differs(disk.mtime_ns, target.mtime_ns)
                 });
             if metadata_differs {
                 out.push(Command::SetMetadata(MetadataPlan {

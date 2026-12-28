@@ -205,6 +205,7 @@ fn resolution_without_room_for_the_copy_is_not_published() {
         target: Target {
             case_insensitive: true,
             windows_names: false,
+            ..Target::default()
         },
         ..world.config()
     };

@@ -5,7 +5,7 @@
 //! The invariants, each returning every break it finds.
 
 use crate::fs::Node;
-use crate::limits::{behind_unfillable_gap, unpublishable_result};
+use crate::limits::{behind_unfillable_gap, symlink_below_a_file, unpublishable_result};
 use crate::planner_support::*;
 use crate::sim::Sim;
 use syncroh_core::conflict::{conflict_copy_name, resolve};
@@ -23,10 +23,10 @@ use syncroh_core::index::{IndexEntry, LocalState, VectorOrder};
 /// [`cannot_create`]): they merge into its record and do not count as pending. Paths where an author that lost write access published are left out
 /// ([`Sim::revoked_at`]).
 ///
-/// Two known limits are left out too, each defined in [`crate::limits`]: a device that cannot
-/// publish its merged result (plan decisions 67 and 68, [`unpublishable_result`]), and
-/// vectors behind a batch gap no live store can fill (plan decision 69,
-/// [`behind_unfillable_gap`]).
+/// Three known limits are left out too, each defined in [`crate::limits`]: a device that cannot
+/// publish its merged result (plan decisions 67 and 68, [`unpublishable_result`]), vectors
+/// behind a batch gap no live store can fill (plan decision 69, [`behind_unfillable_gap`]), and
+/// a symlink waiting below a file ([`symlink_below_a_file`]).
 ///
 /// A send-only node (M2 decision 19) keeps its own record at every path where it holds
 /// incoming records out of sync, so its record there is left out, and the other nodes must
@@ -117,7 +117,7 @@ pub fn converged(sim: &Sim) -> Vec<String> {
         let held: Vec<&FileRecord> = compared.iter().filter_map(|(_, r)| r.as_ref()).collect();
         if held.first().is_some_and(|first| {
             held.iter()
-                .all(|record| record.deleted && *record == *first)
+                .all(|record| record.deleted && same_but_sequence(record, first))
         }) {
             compared.retain(|(_, record)| record.is_some());
         }
@@ -144,7 +144,7 @@ pub fn converged(sim: &Sim) -> Vec<String> {
             broken.push(format!("{path} differs: {}", summary.join("; ")));
         }
     }
-    for (node, state) in sim.nodes.iter().zip(&states) {
+    for (index, (node, state)) in sim.nodes.iter().zip(&states).enumerate() {
         let lost: Vec<&NfcPath> = state
             .pending
             .iter()
@@ -163,6 +163,7 @@ pub fn converged(sim: &Sim) -> Vec<String> {
             .filter(|record| !lost.iter().any(|path| within(path, &record.path)))
             .filter(|record| !held.contains(&record.path))
             .filter(|record| !sim.revoked_at(&record.path))
+            .filter(|record| !symlink_below_a_file(sim, index, record))
             .collect();
         if !pending.is_empty() {
             let pending: Vec<String> = pending.iter().map(|r| describe(Some(r))).collect();
@@ -242,9 +243,18 @@ fn disk_matches_index(
 ) -> Vec<String> {
     let mut broken = Vec::new();
     let unsent: BTreeSet<&NfcPath> = state.unsent.iter().map(|record| &record.path).collect();
+    let unmerged: BTreeSet<&NfcPath> = state.pending.iter().map(|record| &record.path).collect();
     for entry in &state.entries {
         let record = &entry.record;
         let path = &record.path;
+        // The reason goes with the symlink; what replaced it must have applied.
+        let refused = entry.local == LocalState::Invalid(InvalidReason::NoSymlinks);
+        if refused && record.kind != Kind::Symlink && !unmerged.contains(path) {
+            broken.push(format!(
+                "{name}: {path} is not a symlink but was refused as one: {}",
+                describe(Some(record))
+            ));
+        }
         if record.deleted
             || entry.local != LocalState::Present
             || unsent.contains(path)
@@ -263,7 +273,7 @@ fn disk_matches_index(
                 Kind::File,
             ) => {
                 Some(*content) == record.content
-                    && *exec == record.exec
+                    && (fs.mode.no_exec_bit || *exec == record.exec)
                     && mtime_ns.abs_diff(record.mtime_ns) <= (2 * SECOND).unsigned_abs()
             }
             (Some(Node::Dir { .. }), Kind::Dir) => true,

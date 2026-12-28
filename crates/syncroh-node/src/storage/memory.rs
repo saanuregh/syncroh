@@ -3,251 +3,34 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Folders kept in memory, for tests. Each root is its own tree; the `user_*` methods change a
-//! folder the way a user would, behind storage's back. Exchange can be switched off to run the
-//! fallback sequence.
+//! folder the way a user would, behind storage's back. Exchange, exec bits and symlinks can be
+//! switched off, to run as on a filesystem without them, and renames can be made to fail.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod tree;
 
 use super::backend::{Backend, CopyError, FileRead, FileWrite, FsError, Rename};
-use super::{EntryKind, FolderHandle, FolderSettings, Meta, Storage, StorageError};
+use super::{FolderHandle, FolderSettings, Meta, Storage, StorageError};
 use crate::sync_util::lock;
+use tree::{Data, Node, Tree, is_below, now_ns};
 
-const DEV: u64 = 1;
-
-#[derive(Clone, Debug)]
-enum Data {
-    File { bytes: Arc<Vec<u8>>, exec: bool },
-    Dir,
-    Symlink(Vec<u8>),
-}
-
-#[derive(Clone, Debug)]
-struct Node {
-    data: Data,
-    mtime_ns: i64,
-    ino: u64,
-    ctime_ns: i64,
-}
-
-impl Node {
-    fn meta(&self) -> Meta {
-        let (kind, size, exec) = match &self.data {
-            Data::File { bytes, exec } => (EntryKind::File, bytes.len() as u64, *exec),
-            Data::Dir => (EntryKind::Dir, 0, false),
-            Data::Symlink(target) => (EntryKind::Symlink, target.len() as u64, false),
-        };
-        Meta {
-            kind,
-            size,
-            mtime_ns: self.mtime_ns,
-            exec,
-            dev: DEV,
-            ino: self.ino,
-            ctime_ns: self.ctime_ns,
-        }
-    }
-}
-
-/// One folder's entries by raw path; the root is the empty path.
-#[derive(Debug)]
-struct Tree {
-    nodes: BTreeMap<Vec<u8>, Node>,
-    next_ino: u64,
-    /// The last ctime handed out; ctimes are unique and increasing.
-    clock: i64,
-    /// Every directory synced, in order.
-    synced: Vec<Vec<u8>>,
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)
-        })
-}
-
-fn parent(path: &[u8]) -> Option<&[u8]> {
-    if path.is_empty() {
-        return None;
-    }
-    Some(super::names::parent_of(path))
-}
-
-fn is_below(path: &[u8], dir: &[u8]) -> bool {
-    dir.is_empty() && !path.is_empty()
-        || path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
-}
-
-impl Tree {
-    fn new() -> Tree {
-        let mut tree = Tree {
-            nodes: BTreeMap::new(),
-            next_ino: 1,
-            clock: 0,
-            synced: Vec::new(),
-        };
-        tree.insert(Vec::new(), Data::Dir, now_ns());
-        tree
-    }
-
-    /// The wall clock in nanoseconds, but always later than the previous change.
-    fn tick(&mut self) -> i64 {
-        self.clock = now_ns().max(self.clock + 1);
-        self.clock
-    }
-
-    fn insert(&mut self, path: Vec<u8>, data: Data, mtime_ns: i64) {
-        let ino = self.next_ino;
-        self.next_ino += 1;
-        let ctime_ns = self.tick();
-        self.nodes.insert(
-            path,
-            Node {
-                data,
-                mtime_ns,
-                ino,
-                ctime_ns,
-            },
-        );
-    }
-
-    /// Every proper prefix must be a directory.
-    fn check_parents(&self, path: &[u8]) -> Result<(), FsError> {
-        let mut end = 0;
-        while let Some(offset) = path[end..].iter().position(|&b| b == b'/') {
-            let prefix = &path[..end + offset];
-            match self.nodes.get(prefix).map(|node| &node.data) {
-                Some(Data::Dir) => {}
-                Some(Data::Symlink(_)) => return Err(FsError::SymlinkInPath),
-                Some(Data::File { .. }) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            }
-            end += offset + 1;
-        }
-        Ok(())
-    }
-
-    fn get(&self, path: &[u8]) -> Result<&Node, FsError> {
-        self.check_parents(path)?;
-        self.nodes.get(path).ok_or(FsError::NotFound)
-    }
-
-    fn get_mut(&mut self, path: &[u8]) -> Result<&mut Node, FsError> {
-        self.check_parents(path)?;
-        let ctime_ns = self.tick();
-        let node = self.nodes.get_mut(path).ok_or(FsError::NotFound)?;
-        node.ctime_ns = ctime_ns;
-        Ok(node)
-    }
-
-    fn create(&mut self, path: &[u8], data: Data) -> Result<(), FsError> {
-        self.check_parents(path)?;
-        if let Some(dir) = parent(path)
-            && !matches!(self.nodes.get(dir).map(|node| &node.data), Some(Data::Dir))
-        {
-            return Err(FsError::NotFound);
-        }
-        if self.nodes.contains_key(path) {
-            return Err(FsError::Exists);
-        }
-        let now = now_ns();
-        self.insert(path.to_vec(), data, now);
-        self.touch_parent(path, now);
-        Ok(())
-    }
-
-    fn touch_parent(&mut self, path: &[u8], now: i64) {
-        if let Some(dir) = parent(path) {
-            let ctime_ns = self.tick();
-            if let Some(node) = self.nodes.get_mut(dir) {
-                node.mtime_ns = now;
-                node.ctime_ns = ctime_ns;
-            }
-        }
-    }
-
-    fn has_children(&self, dir: &[u8]) -> bool {
-        self.nodes.keys().any(|key| is_below(key, dir))
-    }
-
-    /// Takes `from` and everything below it out of the tree, keyed relative to `from`.
-    fn take_subtree(&mut self, from: &[u8]) -> Vec<(Vec<u8>, Node)> {
-        let keys: Vec<Vec<u8>> = self
-            .nodes
-            .keys()
-            .filter(|key| key.as_slice() == from || is_below(key, from))
-            .cloned()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| {
-                let node = self.nodes.remove(&key)?;
-                Some((key[from.len()..].to_vec(), node))
-            })
-            .collect()
-    }
-
-    fn put_subtree(&mut self, to: &[u8], entries: Vec<(Vec<u8>, Node)>) {
-        let ctime_ns = self.tick();
-        for (suffix, mut node) in entries {
-            let mut key = to.to_vec();
-            key.extend_from_slice(&suffix);
-            if suffix.is_empty() {
-                node.ctime_ns = ctime_ns;
-            }
-            self.nodes.insert(key, node);
-        }
-    }
-
-    fn rename(
-        &mut self,
-        from: &[u8],
-        to: &[u8],
-        how: Rename,
-        exchange: bool,
-    ) -> Result<(), FsError> {
-        self.get(from)?;
-        self.check_parents(to)?;
-        if from == to || is_below(to, from) || is_below(from, to) {
-            return Err(FsError::Io(io::ErrorKind::InvalidInput.into()));
-        }
-        let target = self.nodes.get(to).map(|node| node.data.clone());
-        match how {
-            Rename::NoReplace if target.is_some() => return Err(FsError::Exists),
-            Rename::Exchange if !exchange => return Err(FsError::Unsupported),
-            Rename::Exchange if target.is_none() => return Err(FsError::NotFound),
-            Rename::Replace if matches!(target, Some(Data::Dir)) && self.has_children(to) => {
-                return Err(FsError::NotEmpty);
-            }
-            _ => {}
-        }
-        if let Some(dir) = parent(to)
-            && !matches!(self.nodes.get(dir).map(|node| &node.data), Some(Data::Dir))
-        {
-            return Err(FsError::NotFound);
-        }
-        let moving = self.take_subtree(from);
-        let displaced = self.take_subtree(to);
-        self.put_subtree(to, moving);
-        if how == Rename::Exchange {
-            self.put_subtree(from, displaced);
-        }
-        let now = now_ns();
-        self.touch_parent(from, now);
-        self.touch_parent(to, now);
-        Ok(())
-    }
+/// What the filesystem a [`MemFs`] stands for cannot do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Missing {
+    exchange: bool,
+    exec_bit: bool,
+    symlinks: bool,
 }
 
 /// In-memory folders keyed by root path. Clones share the folders.
 #[derive(Clone, Debug, Default)]
 pub struct MemFs {
     trees: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<Tree>>>>>,
-    no_exchange: bool,
+    missing: Missing,
 }
 
 impl MemFs {
@@ -257,10 +40,32 @@ impl MemFs {
 
     /// The same folders, but renames cannot exchange, so replaces use the fallback sequence.
     pub fn without_exchange(&self) -> MemFs {
-        MemFs {
-            trees: self.trees.clone(),
-            no_exchange: true,
-        }
+        self.lacking(|missing| missing.exchange = true)
+    }
+
+    /// The same folders on a filesystem without exec bits, as FAT: setting one succeeds and
+    /// changes nothing.
+    pub fn without_exec_bit(&self) -> MemFs {
+        self.lacking(|missing| missing.exec_bit = true)
+    }
+
+    /// The same folders on a filesystem where symlinks cannot be created, as FAT.
+    pub fn without_symlinks(&self) -> MemFs {
+        self.lacking(|missing| missing.symlinks = true)
+    }
+
+    fn lacking(&self, change: impl FnOnce(&mut Missing)) -> MemFs {
+        let mut fs = self.clone();
+        change(&mut fs.missing);
+        fs
+    }
+
+    /// Makes one rename in the folder at `root` fail with `error` and change nothing: the next
+    /// whose target path ends with `target`. Calls add up, so two make two renames fail.
+    /// [`io::ErrorKind::AlreadyExists`] fails it as a taken target does.
+    pub fn fail_next_rename(&self, root: &Path, target: impl AsRef<[u8]>, error: io::ErrorKind) {
+        let failure = (target.as_ref().to_vec(), error);
+        lock(&self.tree(root)).failing_renames.push(failure);
     }
 
     fn tree(&self, root: &Path) -> Arc<Mutex<Tree>> {
@@ -371,7 +176,7 @@ impl Storage for MemFs {
     ) -> Result<FolderHandle, StorageError> {
         let backend = MemBackend {
             tree: self.tree(root),
-            exchange: !self.no_exchange,
+            missing: self.missing,
         };
         FolderHandle::open(root, Arc::new(backend), settings)
     }
@@ -388,7 +193,7 @@ fn into_io(error: FsError) -> io::Error {
 
 struct MemBackend {
     tree: Arc<Mutex<Tree>>,
-    exchange: bool,
+    missing: Missing,
 }
 
 impl MemBackend {
@@ -470,11 +275,14 @@ impl Backend for MemBackend {
     }
 
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), FsError> {
+        if self.missing.symlinks {
+            return Err(FsError::Io(io::ErrorKind::PermissionDenied.into()));
+        }
         self.tree().create(path, Data::Symlink(target.to_vec()))
     }
 
     fn rename(&self, from: &[u8], to: &[u8], how: Rename) -> Result<(), FsError> {
-        self.tree().rename(from, to, how, self.exchange)
+        self.tree().rename(from, to, how, !self.missing.exchange)
     }
 
     fn remove(&self, path: &[u8]) -> Result<(), FsError> {
@@ -501,7 +309,9 @@ impl Backend for MemBackend {
     fn set_exec(&self, path: &[u8], exec: bool) -> Result<(), FsError> {
         match &mut self.tree().get_mut(path)?.data {
             Data::File { exec: bit, .. } => {
-                *bit = exec;
+                if !self.missing.exec_bit {
+                    *bit = exec;
+                }
                 Ok(())
             }
             _ => Err(FsError::Io(io::ErrorKind::InvalidInput.into())),

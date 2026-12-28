@@ -23,7 +23,7 @@ use std::time::Duration;
 use super::apply::{Held, Step};
 use super::retry::newest;
 use super::{Command, DiskState, Phase, Planner, ScanResult, ScanScope, ScannedFile};
-use crate::conflict::Resolution;
+use crate::conflict::{Resolution, merge_mode};
 use crate::guard::DeleteSource;
 use crate::index::{FileRecord, IndexEntry, Kind, LocalState, VectorOrder, VersionVector};
 use crate::paths::{NfcPath, unrepresentable};
@@ -141,7 +141,10 @@ impl Planner {
         let on_disk = self.on_disk_record(path).cloned();
         let same = match &on_disk {
             None => remote.deleted && !self.has_present_children(path),
-            Some(own) => holds_payload(own, remote),
+            Some(own) => {
+                DiskState::of_record(own).holds_content_of(remote)
+                    && !self.exec_differs(remote, own.exec)
+            }
         };
         if !same {
             return false;
@@ -231,7 +234,9 @@ impl Planner {
         let disk = DiskState::of_scan(&file);
         let matching = self.out_of_sync.get(&file.path).and_then(|held| {
             held.iter()
-                .find(|record| disk.holds_content_of(record) && record.exec == file.exec)
+                .find(|record| {
+                    disk.holds_content_of(record) && !self.exec_differs(record, file.exec)
+                })
                 .cloned()
         });
         if let Some(record) = matching {
@@ -302,9 +307,13 @@ impl Planner {
                     .index
                     .get(&path)
                     .and_then(|entry| entry.disk_name.clone());
+                let (exec, mode_version) = self
+                    .known_mode(&path, &own)
+                    .unwrap_or_else(|| (own.exec, version.clone()));
                 let record = FileRecord {
                     content_version: version.clone(),
-                    mode_version: version.clone(),
+                    exec,
+                    mode_version,
                     version,
                     modified_by: self.me_short(),
                     sequence: 0,
@@ -331,15 +340,18 @@ impl Planner {
         self.commit_local(changes, out);
     }
 
-    /// Whether a file could exist at `path` next to the names on disk (decision 18).
+    /// Whether a file could exist at `path` next to the names on disk (decision 18), and no
+    /// record held back there is of a kind this device cannot hold.
     fn could_hold(&self, on_disk: &[NfcPath], path: &NfcPath) -> bool {
         let invalid = self
             .index
             .get(path)
             .is_some_and(|entry| matches!(entry.local, LocalState::Invalid(_)));
+        let mut held = self.out_of_sync.get(path).into_iter().flatten();
+        let refused = held.any(|record| self.refused_kind(record).is_some());
         let mut names = on_disk.to_vec();
         names.push(path.clone());
-        !invalid && !unrepresentable(&names, self.config.target).contains_key(path)
+        !invalid && !refused && !unrepresentable(&names, self.config.target).contains_key(path)
     }
 
     /// Whether some record held back at `path`, or the index record of a file never here,
@@ -361,6 +373,24 @@ impl Planner {
         held.chain(indexed).fold(base.clone(), |version, record| {
             version.merge(&record.version)
         })
+    }
+
+    /// The exec bit and mode vector of `own`, a file on disk, merged with the index record's
+    /// and every held record's at `path`: an override cannot decide a bit its filesystem does
+    /// not store. `None` where it does.
+    fn known_mode(&self, path: &NfcPath, own: &FileRecord) -> Option<(bool, VersionVector)> {
+        if !self.config.target.no_exec_bit || own.kind != Kind::File {
+            return None;
+        }
+        let held = self.out_of_sync.get(path).into_iter().flatten();
+        let indexed = self.index.get(path).map(|entry| &entry.record);
+        let known = held
+            .chain(indexed)
+            .filter(|record| record.kind == Kind::File);
+        let own = (own.exec, own.mode_version.clone());
+        Some(known.fold(own, |(exec, mode), record| {
+            merge_mode((exec, &mode), (record.exec, &record.mode_version))
+        }))
     }
 
     /// A tombstone over every version known at `path`, for an override of a file this device
@@ -386,9 +416,4 @@ impl Planner {
             out,
         )
     }
-}
-
-/// Whether `own` holds `remote`'s content, kind and exec bit.
-fn holds_payload(own: &FileRecord, remote: &FileRecord) -> bool {
-    DiskState::of_record(own).holds_content_of(remote) && own.exec == remote.exec
 }

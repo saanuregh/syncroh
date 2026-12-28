@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 
 use crate::crypto::sha384;
-use crate::index::{FileRecord, Kind, VectorOrder};
+use crate::index::{FileRecord, Kind, VectorOrder, VersionVector};
 use crate::paths::NfcPath;
 
 pub const DEFAULT_MTIME_TOLERANCE_NS: i64 = 2_000_000_000;
@@ -106,12 +106,10 @@ pub fn resolve(local: &FileRecord, remote: &FileRecord, mtime_tolerance_ns: i64)
     merged.sequence = 0;
     merged.version = version;
     merged.content_version = local.content_version.merge(&remote.content_version);
-    merged.mode_version = local.mode_version.merge(&remote.mode_version);
-    merged.exec = match local.mode_version.compare(&remote.mode_version) {
-        VectorOrder::Greater => local.exec,
-        VectorOrder::Lesser => remote.exec,
-        VectorOrder::Equal | VectorOrder::Concurrent => local.exec || remote.exec,
-    };
+    (merged.exec, merged.mode_version) = merge_mode(
+        (local.exec, &local.mode_version),
+        (remote.exec, &remote.mode_version),
+    );
 
     // The order puts live records above deletes and directories above files, so a loser is
     // never a directory and a delete never needs a copy: an edit beats a delete.
@@ -128,6 +126,20 @@ pub fn resolve(local: &FileRecord, remote: &FileRecord, mtime_tolerance_ns: i64)
         }
         _ => Resolution::Merged(merged),
     }
+}
+
+/// Merges two exec bits with their mode vectors: the newer bit, or `true` when neither includes
+/// the other.
+pub(crate) fn merge_mode(
+    a: (bool, &VersionVector),
+    b: (bool, &VersionVector),
+) -> (bool, VersionVector) {
+    let exec = match a.1.compare(b.1) {
+        VectorOrder::Greater => a.0,
+        VectorOrder::Lesser => b.0,
+        VectorOrder::Equal | VectorOrder::Concurrent => a.0 || b.0,
+    };
+    (exec, a.1.merge(b.1))
 }
 
 /// Whether two records describe the same entry: the content part (with its author) and the exec

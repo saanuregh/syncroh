@@ -117,7 +117,8 @@ impl Sim {
         broken
     }
 
-    /// While the guard holds a node's deletes, the node neither trashes an entry nor sends a
+    /// While the guard holds a node's deletes, the node neither trashes an entry (but one a
+    /// symlink it cannot create replaces, which is no delete) nor sends a
     /// delete by its own user (a tombstone whose content vector is its whole vector, unlike a
     /// resolution's, which adds a bump).
     pub(crate) fn check_guard_hold(&mut self, node: usize, command: &Command) {
@@ -127,7 +128,12 @@ impl Sim {
         }
         let me = DeviceShort::of(&entry.planner_me());
         let broken = match command {
-            Command::MoveToTrash(plan) => Some(format!("trashed {}", plan.path)),
+            Command::MoveToTrash(plan) => {
+                let replaced = entry.planner.state().pending.iter().any(|record| {
+                    record.path == plan.path && record.kind == Kind::Symlink && !record.deleted
+                });
+                (!replaced).then(|| format!("trashed {}", plan.path))
+            }
             Command::SendBatch(batch) => batch
                 .records
                 .iter()

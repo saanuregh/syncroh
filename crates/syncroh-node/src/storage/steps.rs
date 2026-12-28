@@ -23,7 +23,8 @@
 //! Without exchange (decision 56), steps 3–5 become: create the trash entry, move the old
 //! entry into it, verify it (moving it back if it differs), then move the new entry to the
 //! path without replacing. A path re-created by someone else in between fails the step and
-//! leaves the old entry in the trash.
+//! leaves the old entry in the trash; any other failure puts the old entry back, since an empty
+//! path would be published as a delete.
 //!
 //! A replace of an absent path moves the prepared entry there without replacing.
 //!
@@ -89,7 +90,7 @@ fn verify(
     let meta = backend
         .lstat(raw)
         .map_err(|error| error.into_storage("stat", &display(raw)))?;
-    if !stat_matches(meta.as_ref(), expected, folder.tolerance()) {
+    if !stat_matches(folder, meta.as_ref(), expected) {
         return Ok(false);
     }
     match expected {
@@ -205,7 +206,7 @@ fn prepare(folder: &FolderHandle, plan: &ReplacePlan) -> Result<Prepared, Storag
             }
             // Anything can be written into `.syncroh/tmp`, so the copy's hash is checked.
             let raw = stage_content(folder, &ready, record.size, &content)?;
-            if let Err(error) = backend
+            if let Err(error) = folder
                 .set_exec(&raw, record.exec)
                 .and_then(|()| backend.set_mtime(&raw, record.mtime_ns))
             {
@@ -368,7 +369,13 @@ pub(crate) fn replace(
                     unprepare(folder, &prepared, &prepared.raw)?;
                     return Err(concurrent(path));
                 }
-                Err(error) => return Err(error.into_storage("rename into place", path.as_str())),
+                Err(error) => {
+                    put_back_after_error(folder, path, &found.raw, &id);
+                    if let Err(undo) = unprepare(folder, &prepared, &prepared.raw) {
+                        tracing::warn!(%path, error = %undo, "a staged entry stays in .syncroh/tmp");
+                    }
+                    return Err(error.into_storage("rename into place", path.as_str()));
+                }
             }
         }
         Err(error) => {
@@ -390,8 +397,36 @@ fn verified_content(expected: &DiskState) -> Option<[u8; 32]> {
     }
 }
 
+/// Moves the old entry in trash entry `id` back to its path `raw`, or keeps it in the trash when
+/// the path was taken meanwhile.
+fn put_back(
+    folder: &FolderHandle,
+    path: &NfcPath,
+    raw: &[u8],
+    id: &trash::TrashId,
+) -> Result<(), StorageError> {
+    match folder
+        .backend()
+        .rename(&data_path(id), raw, Rename::NoReplace)
+    {
+        Ok(()) => trash::abandon(folder, id),
+        Err(FsError::Exists) => trash::finalize(folder, id, None),
+        Err(error) => Err(error.into_storage("move back", path.as_str())),
+    }
+}
+
+/// [`put_back`] after an error that ends the step: without it the path would stay empty, which
+/// the next scan publishes as this device's delete. Only logs its own failure, so the caller
+/// returns the error that ended the step; the old entry is then still in the trash.
+fn put_back_after_error(folder: &FolderHandle, path: &NfcPath, raw: &[u8], id: &trash::TrashId) {
+    if let Err(error) = put_back(folder, path, raw, id) {
+        tracing::warn!(%path, trash = %id, %error, "the old entry stays in the trash");
+    }
+}
+
 /// Moves the old entry at `raw` into trash entry `id` and verifies it there; moves it back
-/// when it differs from `expected`, or keeps it in the trash when the path was taken.
+/// when it differs from `expected` or that cannot be told, or keeps it in the trash when the
+/// path was taken.
 fn move_old_to_trash(
     folder: &FolderHandle,
     path: &NfcPath,
@@ -409,16 +444,23 @@ fn move_old_to_trash(
             error => error.into_storage("move to trash", path.as_str()),
         });
     }
-    if verify(folder, &data, expected, whole_tree, true)? {
-        return trash::finalize(folder, id, verified_content(expected));
+    let verified = verify(folder, &data, expected, whole_tree, true).and_then(|same| {
+        if same {
+            trash::finalize(folder, id, verified_content(expected))?;
+        }
+        Ok(same)
+    });
+    match verified {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            put_back(folder, path, raw, id)?;
+            Err(concurrent(path))
+        }
+        Err(error) => {
+            put_back_after_error(folder, path, raw, id);
+            Err(error)
+        }
     }
-    match backend.rename(&data, raw, Rename::NoReplace) {
-        Ok(()) => trash::abandon(folder, id)?,
-        // Someone created the path meanwhile: the old entry stays in the trash.
-        Err(FsError::Exists) => trash::finalize(folder, id, None)?,
-        Err(error) => return Err(error.into_storage("move back", path.as_str())),
-    }
-    Err(concurrent(path))
 }
 
 /// Up to this many names beside a taken conflict copy name are tried.
@@ -527,10 +569,9 @@ pub(crate) fn set_metadata(folder: &FolderHandle, plan: &MetadataPlan) -> Result
     if !verify(folder, &found.raw, &plan.expected, false, true)? {
         return Err(concurrent(path));
     }
-    let backend = folder.backend();
-    backend
+    folder
         .set_exec(&found.raw, plan.exec)
-        .and_then(|()| backend.set_mtime(&found.raw, plan.mtime_ns))
+        .and_then(|()| folder.backend().set_mtime(&found.raw, plan.mtime_ns))
         .map_err(|error| error.into_storage("set metadata", path.as_str()))
 }
 

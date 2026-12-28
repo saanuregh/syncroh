@@ -111,6 +111,8 @@ pub struct Sim {
     pub(crate) next_pull: u64,
     /// Every record any node sent, in send order.
     pub published: Vec<FileRecord>,
+    /// The exec bits published, in send order; see [`crate::exec_bits`].
+    pub(crate) exec_bits: Vec<crate::exec_bits::ExecBit>,
     /// The records overrides published (M2 decision 20), deletes the guard held included.
     pub overrides: Vec<FileRecord>,
     /// Invariant breaks seen while running, such as a vector that went backwards.
@@ -151,6 +153,7 @@ impl Sim {
             pulls: BTreeMap::new(),
             next_pull: 1,
             published: Vec::new(),
+            exec_bits: Vec::new(),
             overrides: Vec::new(),
             violations: Vec::new(),
             steps: 0,

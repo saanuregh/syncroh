@@ -269,6 +269,7 @@ fn refused_local_file_counts_in_the_name_check() {
         target: Target {
             case_insensitive: true,
             windows_names: false,
+            ..Target::default()
         },
         ..world.config()
     };

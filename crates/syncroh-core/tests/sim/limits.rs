@@ -5,6 +5,7 @@
 //! Known limits [`crate::check::converged`] leaves out, each as narrow as its cause.
 
 use crate::check::same_but_sequence;
+use crate::fs::Node;
 use crate::planner_support::*;
 use crate::sim::Sim;
 use syncroh_core::index::LocalState;
@@ -93,6 +94,29 @@ pub(crate) fn behind_unfillable_gap(sim: &Sim, records: &[Option<FileRecord>]) -
             .filter(|&(device, counter)| record.version.get(device) < counter)
             .all(|(device, _)| stuck.contains(&device))
     })
+}
+
+/// After an index reset a device pulls a symlink again on every full scan, and while that step
+/// runs it settles no tree conflict above it: with a file where the symlink's directory was,
+/// the step always fails. Another device settles the conflict unless it cannot hold the symlink
+/// or publish. A file needs its content from a device that holds it, which then settles it.
+pub(crate) fn symlink_below_a_file(sim: &Sim, node: usize, record: &FileRecord) -> bool {
+    let spec = &sim.specs.last().expect("a spec").folders[FOLDER];
+    let could_settle = |other: usize| {
+        let me = sim.nodes[other].planner_me();
+        other != node
+            && !sim.nodes[other].fs.mode.no_symlinks
+            && !spec.receive_only.contains(&me)
+            && !spec.send_only.contains(&me)
+    };
+    let below_a_file = record.path.as_str().match_indices('/').any(|(end, _)| {
+        let above = sim.nodes[node].fs.file(&record.path.as_str()[..end]);
+        above.is_some_and(|above| !matches!(above, Node::Dir { .. }))
+    });
+    record.kind == Kind::Symlink
+        && !record.deleted
+        && below_a_file
+        && !(0..sim.nodes.len()).any(could_settle)
 }
 
 /// The authors whose batches `node` cannot get past a gap: the batch at its progress in an

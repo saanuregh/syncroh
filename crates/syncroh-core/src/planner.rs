@@ -31,6 +31,7 @@ mod copies;
 mod delete_guard;
 mod fetch;
 mod history;
+mod limits;
 mod local;
 mod names;
 mod publish;

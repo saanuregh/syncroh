@@ -27,6 +27,10 @@ pub struct FsMode {
     pub coarse_mtime: bool,
     /// Refuses names Windows cannot hold.
     pub windows_names: bool,
+    /// Stores no exec bits, as FAT; a scan reports some files as executable anyway.
+    pub no_exec_bit: bool,
+    /// Cannot create symlinks, as FAT.
+    pub no_symlinks: bool,
     /// Reports directory mtimes, which change whenever a child is added or removed. Off, the
     /// scanner reports 0 for every directory.
     pub dir_mtimes: bool,
@@ -158,6 +162,8 @@ impl FakeFs {
         Target {
             case_insensitive: self.mode.case_insensitive,
             windows_names: self.mode.windows_names,
+            no_exec_bit: self.mode.no_exec_bit,
+            no_symlinks: self.mode.no_symlinks,
         }
     }
 
@@ -275,13 +281,15 @@ impl FakeFs {
                 Target {
                     case_insensitive: false,
                     windows_names: true,
+                    ..Target::default()
                 },
             )
             .contains_key(&NfcPath::normalize(path).unwrap())
     }
 
     /// Whether the entry at `path` is what the planner expects. Content, kind, size and exec
-    /// bit must match; mtimes within the folder's 2 s tolerance (decision 53).
+    /// bit (where there is one) must match; mtimes within the folder's 2 s tolerance (decision
+    /// 53).
     fn matches(&self, path: &str, expected: &DiskState) -> bool {
         match (self.get(path).map(|(_, node)| node), expected) {
             (None, DiskState::Absent) => true,
@@ -301,7 +309,7 @@ impl FakeFs {
             ) => {
                 Some(*content) == *want
                     && size == want_size
-                    && exec == want_exec
+                    && (self.mode.no_exec_bit || exec == want_exec)
                     && mtime_ns.abs_diff(*want_mtime) <= TWO_SECONDS.unsigned_abs()
             }
             (Some(Node::Dir { .. }), DiskState::Dir) => !self.has_children(path),
@@ -337,12 +345,17 @@ impl FakeFs {
                     content,
                     size: record.size,
                     mtime_ns: self.mtime(record.mtime_ns),
-                    exec: record.exec,
+                    exec: record.exec && !self.mode.no_exec_bit,
                 }
             }
             Kind::Dir => Node::Dir {
                 mtime_ns: self.mtime(record.mtime_ns),
             },
+            Kind::Symlink if self.mode.no_symlinks => {
+                self.anomalies
+                    .push(format!("symlink at {path}, where none can exist"));
+                return false;
+            }
             Kind::Symlink => Node::Symlink(record.symlink_target.clone().unwrap_or_default()),
         };
         if !self.make_parents(path, now_ns) {
@@ -427,10 +440,11 @@ impl FakeFs {
             return false;
         }
         let mtime = self.mtime(plan.mtime_ns);
+        let stored_exec = plan.exec && !self.mode.no_exec_bit;
         match self.entries.get_mut(&self.key(path)) {
             Some((_, Node::File { mtime_ns, exec, .. })) => {
                 *mtime_ns = mtime;
-                *exec = plan.exec;
+                *exec = stored_exec;
                 true
             }
             _ => {
@@ -473,7 +487,12 @@ impl FakeFs {
                     kind: Kind::File,
                     size: *size,
                     mtime_ns: *mtime_ns,
-                    exec: *exec,
+                    // Where there is no bit, what is reported means nothing.
+                    exec: if self.mode.no_exec_bit {
+                        size % 2 == 0
+                    } else {
+                        *exec
+                    },
                     symlink_target: None,
                     content: Some(*content),
                 },

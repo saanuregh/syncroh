@@ -6,11 +6,17 @@
 
 use syncroh_core::planner::DiskState;
 
-use super::{EntryKind, Meta};
+use super::{EntryKind, FolderHandle, Meta};
 
-/// Kind, size, exec bit and mtime (within `tolerance_ns`) match; content, directory emptiness and symlink
-/// targets need a read and are checked by the caller. A directory's mtime is never compared.
-pub(crate) fn stat_matches(found: Option<&Meta>, expected: &DiskState, tolerance_ns: i64) -> bool {
+/// Kind, size, exec bit and mtime (within the folder's tolerance) match; content, directory
+/// emptiness and symlink targets need a read and are checked by the caller. A directory's mtime
+/// is never compared, nor an exec bit the filesystem does not store: the planner expects the
+/// index's.
+pub(crate) fn stat_matches(
+    folder: &FolderHandle,
+    found: Option<&Meta>,
+    expected: &DiskState,
+) -> bool {
     match (found, expected) {
         (None, DiskState::Absent) => true,
         (
@@ -24,8 +30,8 @@ pub(crate) fn stat_matches(found: Option<&Meta>, expected: &DiskState, tolerance
         ) => {
             meta.kind == EntryKind::File
                 && meta.size == *size
-                && meta.exec == *exec
-                && meta.mtime_ns.abs_diff(*mtime_ns) <= tolerance_ns.unsigned_abs()
+                && (meta.exec == *exec || folder.target().no_exec_bit)
+                && meta.mtime_ns.abs_diff(*mtime_ns) <= folder.tolerance().unsigned_abs()
         }
         (Some(meta), DiskState::Dir) => meta.kind == EntryKind::Dir,
         (Some(meta), DiskState::Symlink { .. }) => meta.kind == EntryKind::Symlink,

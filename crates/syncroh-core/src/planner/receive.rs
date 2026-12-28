@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use super::limits::lacks_kind;
 use super::unmerged::awaits_holding;
 use super::{Command, Held, Phase, Planner, Step};
 use crate::conflict::{self, Resolution, same_payload};
@@ -67,7 +68,11 @@ impl Planner {
                 .as_ref()
                 .is_some_and(|entry| entry.local == LocalState::Present)
                 || self.unsent.contains_key(&path);
-            if !self.settled(&path) || planned.contains(&path) || (present && !running) {
+            let lacks_kind = entry.as_ref().is_some_and(|entry| lacks_kind(entry.local));
+            if !self.settled(&path)
+                || planned.contains(&path)
+                || ((present || lacks_kind) && !running)
+            {
                 self.waiting.entry(path).or_default().push(remote);
                 continue;
             }
@@ -112,9 +117,23 @@ impl Planner {
                 self.hold_unmerged(remote);
                 continue;
             }
+            let source = (lacks_kind && !ignored).then(|| remote.clone());
             let Some(record) = resolution.record(remote) else {
                 continue;
             };
+            // Only a symlink could not be held here, and this is none: it applies as where
+            // nothing is on disk.
+            if let Some(source) = source
+                && self.refused_kind(&record).is_none()
+            {
+                planned.insert(path);
+                steps.push(Step {
+                    resolution: resolves || combined,
+                    source,
+                    ..Step::take(record)
+                });
+                continue;
+            }
             let local = if ignored {
                 LocalState::Ignored
             } else {

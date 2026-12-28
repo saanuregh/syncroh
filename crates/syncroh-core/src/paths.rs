@@ -39,6 +39,10 @@ pub enum InvalidReason {
     CaseClash,
     WindowsName,
     Unsafe(PathError),
+    /// The entry is a symlink and this device's filesystem has none ([`Target::no_symlinks`]).
+    /// It belongs to the entry's kind, not its name: a file later put at the path can exist.
+    /// Last, because the index store encodes the variants by position.
+    NoSymlinks,
 }
 
 /// A safe, relative, `/`-separated path in NFC form: the index key for a file.
@@ -224,14 +228,27 @@ pub fn check_local_names(disk_names: &[Vec<u8>]) -> Vec<LocalName> {
         .collect()
 }
 
-/// What a device's filesystem can hold.
+/// What a device's filesystem can hold. The default holds everything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Target {
     pub case_insensitive: bool,
     pub windows_names: bool,
+    /// Exec bits are not stored (FAT, exFAT, Windows, Android shared storage). What a scan
+    /// reads there says nothing, so this device never changes a file's bit in its records.
+    pub no_exec_bit: bool,
+    /// Symlinks cannot be created, so incoming ones are listed
+    /// ([`InvalidReason::NoSymlinks`]) and never written.
+    pub no_symlinks: bool,
 }
 
-/// Returns the paths that cannot exist on `target`, with the reason. Every member of a case
+impl Target {
+    /// Whether every entry can be created here, whatever its name and kind.
+    pub fn holds_every_entry(self) -> bool {
+        !self.case_insensitive && !self.windows_names && !self.no_symlinks
+    }
+}
+
+/// Returns the paths whose names cannot exist on `target`, with the reason. Every member of a case
 /// clash is listed, including paths under clashing directories, so none overwrites another.
 pub fn unrepresentable(paths: &[NfcPath], target: Target) -> BTreeMap<NfcPath, InvalidReason> {
     let mut invalid = BTreeMap::new();

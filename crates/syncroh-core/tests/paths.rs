@@ -130,6 +130,7 @@ fn case_clash_marked_on_insensitive_target() {
     let insensitive = Target {
         case_insensitive: true,
         windows_names: false,
+        ..Target::default()
     };
     let expected: BTreeMap<NfcPath, InvalidReason> =
         ["Readme.md", "README.md", "Photos/1.jpg", "photos/2.jpg"]
@@ -143,6 +144,7 @@ fn case_clash_marked_on_insensitive_target() {
     let windows = Target {
         case_insensitive: true,
         windows_names: true,
+        ..Target::default()
     };
     let marked = unrepresentable(&paths, windows);
     assert_eq!(marked.len(), 6);

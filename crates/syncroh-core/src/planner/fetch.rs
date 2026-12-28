@@ -58,7 +58,7 @@ impl Planner {
             ) => {
                 content == other_content
                     && size == other_size
-                    && exec == other_exec
+                    && (self.config.target.no_exec_bit || exec == other_exec)
                     && !self.mtime_differs(*mtime_ns, *other_mtime)
             }
             _ => a == b,

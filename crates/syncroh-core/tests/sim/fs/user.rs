@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What a device's user does to the fake folder directly: write, rename, delete and chmod.
+//! What a device's user does to the fake folder directly: write, link, rename, delete and
+//! chmod.
 
 use super::{FakeFs, Node, UserMove, parent};
 use crate::planner_support::*;
@@ -21,9 +22,10 @@ impl FakeFs {
             return None;
         }
         match self.get(path) {
-            Some((_, Node::Dir { .. } | Node::Symlink(_))) => return None,
+            Some((_, Node::Dir { .. })) => return None,
             Some((_, Node::File { content: old, .. })) => self.user_lost.push(*old),
-            None => {}
+            // Saved over the link, as an editor that renames its new file into place does.
+            Some((_, Node::Symlink(_))) | None => {}
         }
         let exec = matches!(self.get(path), Some((_, Node::File { exec: true, .. })));
         let node = Node::File {
@@ -33,6 +35,21 @@ impl FakeFs {
             exec,
         };
         self.insert(path, node, now_ns);
+        self.actual_path(path)
+    }
+
+    /// A user links `path` to `target`, replacing a file there (`ln -sf`); returns the NFC path
+    /// written, or `None` where that cannot happen.
+    pub fn user_symlink(&mut self, path: &str, target: &str, now_ns: i64) -> Option<NfcPath> {
+        if self.mode.no_symlinks || self.windows_invalid(path) || !self.make_parents(path, now_ns) {
+            return None;
+        }
+        match self.get(path) {
+            Some((_, Node::Dir { .. })) => return None,
+            Some((_, Node::File { content: old, .. })) => self.user_lost.push(*old),
+            Some((_, Node::Symlink(_))) | None => {}
+        }
+        self.insert(path, Node::Symlink(target.to_owned()), now_ns);
         self.actual_path(path)
     }
 
@@ -113,6 +130,9 @@ impl FakeFs {
 
     pub fn user_chmod(&mut self, path: &str) -> Option<NfcPath> {
         let actual = self.actual_path(path)?;
+        if self.mode.no_exec_bit {
+            return None;
+        }
         match self.entries.get_mut(&self.key(path)) {
             Some((_, Node::File { exec, .. })) => {
                 *exec = !*exec;
