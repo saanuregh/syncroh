@@ -8,7 +8,7 @@ Status: fourth milestone, not released. The wire and storage formats may still c
 
 - Declarative: each device has a `syncroh.toml`; the cluster is a `cluster.toml` plus `*.cedar`
   files you can keep in git.
-- CLI first, with a web UI; pairing with an invite link, QR code or 12 words; the device key in
+- CLI first, with a tray icon and a web UI; pairing with an invite link, QR code or 12 words; the device key in
   the OS keychain where one is available.
 - Safe by default: replaced and deleted files go to `.syncroh/trash`, concurrent edits make
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
@@ -98,6 +98,23 @@ syncroh service uninstall   # your folders, config, keys and state stay
   `--socket` to `install` when you use other paths, and to the other commands as well.
 - `install` and `uninstall` never touch a service that something else set up. Run `install` again
   after moving the binary or to change the paths.
+
+### Tray icon
+
+`syncroh-tray` shows the daemon's state in the system tray, with a menu to pause syncing, open a folder
+and open the web UI. It notifies you when something needs a decision. It is a client only: syncing goes
+on when you quit it.
+
+```sh
+nix build .#syncroh-tray    # or: cargo build --release -p syncroh-tray
+syncroh-tray                # give it the --config, --state-dir and --socket the daemon has, if any
+```
+
+- Tick `Start at login` in its menu. The line is missing for a program in the Nix store.
+- It runs the `syncroh` command beside it, or else the one in `PATH`; both must be of the same version.
+- GNOME shows tray icons only with the AppIndicator extension. Without a tray, `syncroh-tray --open`,
+  which is also the entry in the applications menu, opens the web UI.
+- It builds for macOS and Windows but is not tried out there yet.
 
 ### Without an invite
 
@@ -339,6 +356,7 @@ nix build .#checks.x86_64-linux.syncroh-keychain    # device key in a GNOME keyr
 nix build .#checks.x86_64-linux.syncroh-pairing     # two VMs pair with an invite link
 nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager user service
 nix build .#checks.x86_64-linux.syncroh-service     # `syncroh service` with the real systemd
+nix build .#checks.x86_64-linux.syncroh-tray        # the tray icon in a headless desktop
 nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links: two holders beat one, two receivers share
 # cargo check for macOS and Windows; zig compiles the C code in build scripts
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do

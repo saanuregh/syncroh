@@ -73,10 +73,20 @@
                 "x86_64-apple-darwin" = "x86_64-macos";
                 "x86_64-pc-windows-gnu" = "x86_64-windows-gnu";
               };
+              # Objective-C needs Apple's SDK, which zig does not have. The shell only checks and
+              # never links, so an empty file stands in for the one a notification crate compiles.
+              emptySource = pkgs.writeText "empty.c" "";
               wrapper =
                 mode: rustTarget:
                 pkgs.writeShellScript "zig-${mode}-${rustTarget}" ''
-                  exec ${pkgs.bash}/bin/bash ${./nix/zig-cc.sh} ${mode} ${zigTargets.${rustTarget}} "$@"
+                  args=()
+                  for arg in "$@"; do
+                    case "$arg" in
+                      *.m) args+=(${emptySource}) ;;
+                      *) args+=("$arg") ;;
+                    esac
+                  done
+                  exec ${pkgs.bash}/bin/bash ${./nix/zig-cc.sh} ${mode} ${zigTargets.${rustTarget}} "''${args[@]}"
                 '';
               crossEnv = pkgs.lib.concatMapAttrs (
                 rustTarget: _:
@@ -140,6 +150,19 @@
               doCheck = false;
             }
           );
+          syncroh-tray = craneLib.buildPackage (
+            commonArgs
+            // {
+              pname = "syncroh-tray";
+              inherit cargoArtifacts;
+              cargoExtraArgs = "--locked -p syncroh-tray";
+              doCheck = false;
+              postInstall = ''
+                install -D -m 644 -t $out/share/applications ${./packaging/linux}/*.desktop
+                install -D -m 644 -t $out/share/icons/hicolor/scalable/apps ${./packaging/linux}/*.svg
+              '';
+            }
+          );
         };
     in
     {
@@ -150,6 +173,7 @@
         in
         {
           syncroh = s.syncroh;
+          syncroh-tray = s.syncroh-tray;
           default = s.syncroh;
         }
       );
@@ -253,6 +277,11 @@
         syncroh-service = import ./nix/vm-service.nix {
           inherit pkgs;
           package = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+        };
+        syncroh-tray = import ./nix/vm-tray.nix {
+          inherit pkgs;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+          tray = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh-tray;
         };
       });
 

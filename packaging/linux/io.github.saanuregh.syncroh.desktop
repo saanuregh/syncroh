@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=syncroh
+GenericName=File Synchronization
+Comment=Open syncroh to see your folders and devices
+Exec=syncroh-tray --open
+Icon=io.github.saanuregh.syncroh
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=sync;folders;backup;p2p;
