@@ -61,7 +61,10 @@ fn decode<T: for<'de> Deserialize<'de>>(body: &[u8]) -> io::Result<T> {
 }
 
 /// Reads a whole frame from an async stream (the daemon's side).
-#[cfg(unix)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the unix socket server calls it")
+)]
 pub(crate) async fn read_frame_async<T: for<'de> Deserialize<'de>>(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> io::Result<T> {
@@ -72,7 +75,10 @@ pub(crate) async fn read_frame_async<T: for<'de> Deserialize<'de>>(
     decode(&body)
 }
 
-#[cfg(unix)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the unix socket server calls it")
+)]
 pub(crate) async fn write_frame_async<T: Serialize>(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     value: &T,

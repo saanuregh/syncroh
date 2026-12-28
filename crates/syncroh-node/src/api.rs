@@ -16,7 +16,7 @@
 //!   after [`Command::Subscribe`]: the daemon then sends [`Reply::Event`] frames until the
 //!   client closes the connection.
 //! - One daemon per state directory: it holds an exclusive lock on `daemon.lock` there while
-//!   it runs ([`server::lock_state_dir`]), so a socket file found at start is stale and is
+//!   it runs ([`lock_state_dir`]), so a socket file found at start is stale and is
 //!   replaced, unless a live daemon still answers on it.
 //!
 //! The recovery words and the root key never cross the socket: for a change that needs the
@@ -30,21 +30,16 @@
 #[cfg(unix)]
 pub mod server;
 
-#[cfg(unix)]
 pub(crate) mod folder_rows;
-#[cfg(unix)]
 pub(crate) mod handlers;
-#[cfg(unix)]
 pub(crate) mod overview;
-#[cfg(unix)]
-mod pairing;
-#[cfg(unix)]
-mod proposals;
-#[cfg(unix)]
 pub(crate) mod snapshot;
 
 mod client;
 mod frames;
+mod lock;
+mod pairing;
+mod proposals;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -56,14 +51,11 @@ use syncroh_core::spec::ClusterSpec;
 
 pub use client::{ClientError, EventStream, call, subscribe};
 pub use frames::{read_frame, write_frame};
-#[cfg(unix)]
-pub(crate) use frames::{read_frame_async, write_frame_async};
-#[cfg(unix)]
 pub use handlers::handle;
-#[cfg(unix)]
+pub use lock::{LockError, StateLock, lock_state_dir};
 pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, State};
 #[cfg(unix)]
-pub use server::{ApiListener, ServeError, StateLock, lock_state_dir, serve};
+pub use server::{ApiListener, ServeError, serve};
 
 /// The request format version; a daemon refuses any other.
 pub const API_VERSION: u32 = 17;

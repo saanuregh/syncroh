@@ -152,7 +152,6 @@ pub struct Node {
     editing: Mutex<()>,
     events: broadcast::Sender<crate::api::Event>,
     /// The web UI's sign-in state; [`crate::ui::start`] serves it.
-    #[cfg(unix)]
     ui: Arc<crate::ui::UiState>,
 }
 
@@ -222,7 +221,6 @@ impl Node {
             .map(|(root, id)| ClusterIdentity { root, id });
         let name = config.device.name.clone();
         let network = config.network.clone();
-        #[cfg(unix)]
         let ui = Arc::new(crate::ui::UiState::new(config.ui.clone()));
         let locator = locator::Locator::default();
         let (transport, events) = {
@@ -272,7 +270,6 @@ impl Node {
             applying: Mutex::new(()),
             editing: Mutex::new(()),
             events: events_sender,
-            #[cfg(unix)]
             ui,
         })
     }
@@ -540,7 +537,6 @@ impl Node {
         &self.pairing
     }
 
-    #[cfg(unix)]
     pub(crate) fn ui(&self) -> &Arc<crate::ui::UiState> {
         &self.ui
     }

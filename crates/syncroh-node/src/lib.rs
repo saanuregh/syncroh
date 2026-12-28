@@ -24,7 +24,6 @@ mod sync_util;
 pub mod text;
 pub mod transfer;
 pub mod transport;
-#[cfg(unix)]
 pub mod ui;
 
 pub use node::{Node, NodeError, NodeOptions};

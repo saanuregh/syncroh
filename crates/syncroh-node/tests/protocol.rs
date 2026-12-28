@@ -5,6 +5,9 @@
 //! Protocol behaviour between in-process nodes: the plan's task 11 tests, and version
 //! negotiation and the outboard messages of `syncroh/3` (M4 task 4).
 
+// Needs folder storage, which Windows refuses (M3 decision 2).
+#![cfg(unix)]
+
 mod protocol_support;
 
 use protocol_support::*;

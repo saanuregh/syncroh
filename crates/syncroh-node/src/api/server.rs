@@ -2,26 +2,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The daemon's side of the local API: the state-directory lock, the owner-only socket, the
-//! peer-credential check, and the accept loop.
+//! The daemon's side of the local API: the owner-only socket, the peer-credential check,
+//! and the accept loop.
 
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{FlockOperation, flock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::frames::{read_frame_async, write_frame_async};
 use super::{
-    API_VERSION, ApiError, Command, Event, LOCK_FILE_NAME, MAX_API_FRAME, Reply, Request, Response,
-    handlers, read_frame_async, write_frame_async,
+    API_VERSION, ApiError, Command, Event, MAX_API_FRAME, Reply, Request, Response, StateLock,
+    handlers,
 };
 use crate::files::effective_uid;
 use crate::node::Node;
@@ -34,8 +34,6 @@ pub enum ServeError {
         #[source]
         source: io::Error,
     },
-    #[error("another syncroh process is using the state directory {0}")]
-    StateDirInUse(PathBuf),
     #[error("a syncroh daemon already answers at {0}")]
     AlreadyServing(PathBuf),
     #[error("{0} exists and is not a socket; remove it or choose another socket path")]
@@ -63,32 +61,6 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ServeError + '_ {
     move |source| ServeError::Io {
         path: path.to_owned(),
         source,
-    }
-}
-
-/// An exclusive lock on the state directory's `daemon.lock`, held by `syncroh run` and by
-/// `syncroh init` while they use the directory. The kernel drops it when the process exits,
-/// so a crash never leaves it held.
-#[derive(Debug)]
-pub struct StateLock {
-    _file: fs::File,
-}
-
-/// Takes the state directory's lock without waiting. The directory must exist.
-pub fn lock_state_dir(state_dir: &Path) -> Result<StateLock, ServeError> {
-    let path = state_dir.join(LOCK_FILE_NAME);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(io_error(&path))?;
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(StateLock { _file: file }),
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(ServeError::StateDirInUse(state_dir.to_owned())),
-        Err(errno) => Err(io_error(&path)(errno.into())),
     }
 }
 
