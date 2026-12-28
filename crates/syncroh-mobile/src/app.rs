@@ -1,0 +1,463 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! [`SyncApp`]: one running node for the app.
+//!
+//! The engine runs on this crate's own tokio runtime, since the threads that call in belong to
+//! Kotlin or Swift. Every exported method is one task there, so giving up on a call never leaves
+//! the engine half-way through it, and a panic becomes an [`AppError`].
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use syncroh_node::api::{self, Command, Reply, StateLock, lock_state_dir};
+use syncroh_node::config::{ConfigFile, EmbeddedConfig, write_embedded_config};
+use syncroh_node::keys::Keychain;
+use syncroh_node::node::create_state_dir;
+use syncroh_node::ui::UiServer;
+use syncroh_node::{Node, NodeOptions};
+use tokio::runtime::Runtime;
+use tokio::sync::{RwLock, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::info;
+
+use crate::error::AppError;
+use crate::overview::{self, Overview, OverviewListener};
+use crate::vault::{KeyVault, VaultStore};
+
+const CONFIG_FILE_NAME: &str = "syncroh.toml";
+/// How long `stop` lets a call that changes something finish. Short, because iOS ends an app
+/// that is not done within seconds of leaving the screen.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Shorter than the longest name allowed, so that it fits on a screen.
+const MAX_SUGGESTED_NAME: usize = 32;
+/// How long `stop` waits for the last users of the node, such as an open page of the web UI.
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+
+static RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name("syncroh")
+        .enable_all()
+        .build()
+});
+
+/// Where a `SyncApp` keeps its files, and how it runs on this phone.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct StartOptions {
+    /// Names this device when it starts for the first time; later starts keep the first name.
+    /// 1 to 64 characters of A-Z, a-z, 0-9, `.`, `_` and `-`.
+    pub device_name: String,
+    /// The absolute path of a directory for the settings, `syncroh.toml`. Private to the app;
+    /// created if needed. It may be the same as `stateDir`.
+    pub config_dir: String,
+    /// The absolute path of a directory for the index of synced files. Private to the app, not
+    /// in a backup, and not in a container shared with an extension; created if needed.
+    pub state_dir: String,
+    /// iOS: the app's Documents directory. Folders must then be below it and are stored
+    /// relative to it, because iOS changes its absolute path when the app is updated. Android:
+    /// nothing.
+    pub folder_base: Option<String>,
+    /// Whether to notice changed files at once. Off on iOS, where they are found when the app
+    /// starts, once an hour and by `syncOnce`.
+    pub watch_files: bool,
+    /// Whether to look for devices on the local network by multicast. On iOS that needs an
+    /// entitlement from Apple; on Android a held `MulticastLock` and, from API 37, the
+    /// `ACCESS_LOCAL_NETWORK` permission. Without it devices still find each other.
+    pub local_discovery: bool,
+}
+
+/// Turns what the phone calls itself, such as `Pixel 9 (Anna's)`, into a name that
+/// `StartOptions.deviceName` takes.
+#[uniffi::export]
+pub fn suggested_device_name(phone: String) -> String {
+    let words: Vec<&str> = phone
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut name = words.join("-").to_ascii_lowercase();
+    name.truncate(MAX_SUGGESTED_NAME);
+    let name = name.trim_end_matches('-');
+    if name.is_empty() { "phone" } else { name }.to_owned()
+}
+
+/// How far joining a cluster got.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum JoinStep {
+    /// This device joined and connects to the inviting device now. With
+    /// `waitingForApprovals` other admins must approve it first.
+    Joined { waiting_for_approvals: bool },
+    /// Nothing is saved yet. Show both fingerprints (`sha384:...`) and ask the user to compare
+    /// `root` with the inviting device's screen, then call `confirmRoot` within 2 minutes.
+    ConfirmRoot { root: String, inviter: String },
+}
+
+/// This phone as a syncing device. `start` runs it and `stop` ends it; in between it syncs on
+/// its own. There is one at a time per state directory. Every method but `deviceName` works in
+/// the background and may be called from any thread. One that is closed or let go of without
+/// `stop` stops itself, some time later.
+#[derive(uniffi::Object)]
+pub struct SyncApp {
+    device_name: String,
+    folder_base: Option<PathBuf>,
+    stopping: watch::Sender<bool>,
+    /// `None` once stopped. Calls hold it for reading while they use the node.
+    running: Arc<RwLock<Option<Running>>>,
+}
+
+struct Running {
+    node: Arc<Node>,
+    ui: UiServer,
+    announcer: JoinHandle<()>,
+    lock: StateLock,
+}
+
+#[uniffi::export]
+impl SyncApp {
+    /// Starts syncing. The first start creates the settings and this device's key, which it
+    /// gives to `vault`; a vault that cannot be read is an error and never makes a new device.
+    /// On Android call `NativeContext.install` first.
+    ///
+    /// Do not cancel this call: a `SyncApp` nobody receives stops itself, but until then
+    /// another start is refused.
+    #[uniffi::constructor]
+    pub async fn start(
+        options: StartOptions,
+        vault: Arc<dyn KeyVault>,
+        listener: Arc<dyn OverviewListener>,
+    ) -> Result<Arc<SyncApp>, AppError> {
+        #[cfg(target_os = "android")]
+        if !crate::android::context_installed() {
+            return Err(AppError::new(
+                "NativeContext.install must be called before the app starts syncing",
+            ));
+        }
+        SyncApp::start_with(options, vault, listener, |_| {}).await
+    }
+
+    /// This device's name.
+    pub fn device_name(&self) -> String {
+        self.device_name.clone()
+    }
+
+    /// The current state. The listener given to `start` gets the same after every change.
+    pub async fn overview(&self) -> Result<Overview, AppError> {
+        self.call(
+            STOP_GRACE,
+            |node| async move { overview::fetch(&node).await },
+        )
+        .await
+    }
+
+    /// Joins a cluster with an invite made on another device: its link (`syncroh://...`, also
+    /// what the QR code holds) or its 12 words. A link joins at once; words need `confirmRoot`.
+    pub async fn join(&self, link_or_words: String) -> Result<JoinStep, AppError> {
+        self.ask(Command::DeviceJoin { link_or_words }, join_step)
+            .await
+    }
+
+    /// Confirms the `root` of a `ConfirmRoot` step, once the user compared it.
+    pub async fn confirm_root(&self, root: String) -> Result<JoinStep, AppError> {
+        self.ask(Command::DeviceJoinConfirm { root }, join_step)
+            .await
+    }
+
+    /// The ids of folders the cluster shares with this device that it has not added
+    /// (`Overview.offered`).
+    pub async fn offered_folders(&self) -> Result<Vec<String>, AppError> {
+        Ok(self.overview().await?.offered)
+    }
+
+    /// Syncs the folder `id` into the directory `path`, which is created if needed. `path` is
+    /// absolute, or relative to `folderBase` when `start` got one. Files already there are
+    /// merged with the cluster's.
+    pub async fn add_folder(&self, id: String, path: String) -> Result<(), AppError> {
+        // The command wants an absolute path; joining keeps one that is. The node checks that it
+        // is below the base.
+        let path = match &self.folder_base {
+            Some(base) => base.join(path),
+            None => PathBuf::from(path),
+        };
+        let ignore = Vec::new();
+        self.ask(Command::FolderAdd { id, path, ignore }, reloaded)
+            .await
+    }
+
+    /// Stops syncing the folder `id` on this device. Its files stay here and everywhere else.
+    pub async fn remove_folder(&self, id: String) -> Result<(), AppError> {
+        self.ask(Command::FolderRemove { id }, reloaded).await
+    }
+
+    /// Pauses or continues syncing on this device; the choice outlives restarts. A paused
+    /// device stays connected, so use `stop` to save data and battery.
+    pub async fn set_paused(&self, paused: bool) -> Result<(), AppError> {
+        self.ask(Command::SetPaused { paused }, |reply| match reply {
+            Reply::Done => Ok(()),
+            other => Err(overview::unexpected(&other)),
+        })
+        .await
+    }
+
+    /// Scans every folder, exchanges changes with every connected device, and returns when that
+    /// is done. It takes as long as the files need; `stop` ends it early with
+    /// `AppError.Stopped`, and the next run goes on from there.
+    pub async fn sync_once(&self) -> Result<(), AppError> {
+        self.call(Duration::ZERO, |node| async move {
+            match api::handle(&node, Command::Sync).await? {
+                Reply::Synced { .. } => Ok(()),
+                other => Err(overview::unexpected(&other)),
+            }
+        })
+        .await
+    }
+
+    /// Call it whenever the system reports another network, such as from Android's
+    /// `ConnectivityManager` callbacks, so connections move to it at once. Harmless when
+    /// nothing changed.
+    pub async fn network_changed(&self) {
+        let _ = self
+            .call(STOP_GRACE, |node| async move {
+                node.endpoint().network_change().await;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// A link that opens the web UI signed in, for a web view. It works once and within two
+    /// minutes, so ask for a new one each time. Allow the web view only this address, and never
+    /// log the link.
+    pub async fn web_ui_url(&self) -> Result<String, AppError> {
+        self.ask(Command::UiLogin, |reply| match reply {
+            Reply::UiLogin { url } => Ok(url),
+            other => Err(overview::unexpected(&other)),
+        })
+        .await
+    }
+
+    /// Stops syncing, saves everything and releases every file and lock, so that the system may
+    /// suspend the app and `start` works again. Usually well under a second. Stopping twice is
+    /// fine; any other call afterwards fails with `AppError.Stopped`.
+    pub async fn stop(&self) -> Result<(), AppError> {
+        self.stopping.send_replace(true);
+        on_engine(stop(self.running.clone())).await
+    }
+}
+
+impl SyncApp {
+    /// [`SyncApp::start`] with node options that `adjust` changes, for tests.
+    #[doc(hidden)]
+    pub async fn start_with(
+        options: StartOptions,
+        vault: Arc<dyn KeyVault>,
+        listener: Arc<dyn OverviewListener>,
+        adjust: impl FnOnce(&mut NodeOptions) + Send + 'static,
+    ) -> Result<Arc<SyncApp>, AppError> {
+        let folder_base = options.folder_base.clone().map(PathBuf::from);
+        on_engine(async move {
+            let running = launch(options, vault, listener, adjust).await?;
+            Ok(Arc::new(SyncApp {
+                device_name: running.node.device_name().to_owned(),
+                folder_base,
+                stopping: watch::Sender::new(false),
+                running: Arc::new(RwLock::new(Some(running))),
+            }))
+        })
+        .await
+    }
+
+    /// Sends `command` as the CLI would and reads its reply with `read`.
+    async fn ask<T: Send + 'static>(
+        &self,
+        command: Command,
+        read: impl FnOnce(Reply) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        self.call(STOP_GRACE, |node| async move {
+            read(api::handle(&node, command).await?)
+        })
+        .await
+    }
+
+    /// Runs `work` with the node. Once the app stops, `work` gets `grace` to finish.
+    async fn call<T, F>(
+        &self,
+        grace: Duration,
+        work: impl FnOnce(Arc<Node>) -> F + Send + 'static,
+    ) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, AppError>> + Send,
+    {
+        let running = self.running.clone();
+        let mut stopping = self.stopping.subscribe();
+        on_engine(async move {
+            let work = async {
+                let running = running.read().await;
+                let running = running.as_ref().ok_or(AppError::Stopped)?;
+                work(running.node.clone()).await
+            };
+            let stopped = async {
+                let _ = stopping.wait_for(|stopping| *stopping).await;
+                tokio::time::sleep(grace).await;
+            };
+            tokio::select! {
+                biased;
+                done = work => done,
+                () = stopped => Err(AppError::Stopped),
+            }
+        })
+        .await
+    }
+}
+
+impl Drop for SyncApp {
+    fn drop(&mut self) {
+        if *self.stopping.borrow() {
+            return;
+        }
+        if let Ok(runtime) = &*RUNTIME {
+            runtime.spawn(stop(self.running.clone()));
+        }
+    }
+}
+
+/// Runs `work` on the engine's runtime to its end, even if the caller gives up on it.
+async fn on_engine<T: Send + 'static>(
+    work: impl Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError> {
+    let runtime = RUNTIME
+        .as_ref()
+        .map_err(|error| AppError::new(format!("starting the engine's threads: {error}")))?;
+    runtime
+        .spawn(work)
+        .await
+        .unwrap_or_else(|error| Err(AppError::new(format!("syncroh failed: {error}"))))
+}
+
+async fn launch(
+    options: StartOptions,
+    vault: Arc<dyn KeyVault>,
+    listener: Arc<dyn OverviewListener>,
+    adjust: impl FnOnce(&mut NodeOptions),
+) -> Result<Running, AppError> {
+    let state_dir = PathBuf::from(options.state_dir);
+    let config_path = PathBuf::from(options.config_dir).join(CONFIG_FILE_NAME);
+    let folder_base = options.folder_base.map(PathBuf::from);
+    let file = ConfigFile::new(&config_path, folder_base.clone());
+    let settings = EmbeddedConfig {
+        device_name: options.device_name,
+        local_discovery: options.local_discovery,
+    };
+    let lock = {
+        let state_dir = state_dir.clone();
+        blocking(move || {
+            create_state_dir(&state_dir).map_err(|error| AppError::from_error(&error))?;
+            let lock = lock_state_dir(&state_dir).map_err(|error| AppError::from_error(&error))?;
+            write_embedded_config(&file, &settings)
+                .map_err(|error| AppError::from_error(&error))?;
+            Ok(lock)
+        })
+        .await?
+    };
+    let mut node_options = NodeOptions::new(config_path, state_dir);
+    node_options.keychain = Arc::new(Keychain::with_store(Arc::new(VaultStore(vault))));
+    node_options.folder_base = folder_base;
+    node_options.watch.watcher = options.watch_files;
+    adjust(&mut node_options);
+    let node = Node::start(node_options)
+        .await
+        .map_err(|error| AppError::from_error(&error))?;
+    let node = Arc::new(node);
+    let ui = syncroh_node::ui::start(&node).await;
+    info!(device = %node.device(), endpoint = %node.endpoint_id(), "syncroh is running");
+    let announcer = tokio::spawn(overview::announce(node.clone(), listener));
+    Ok(Running {
+        node,
+        ui,
+        announcer,
+        lock,
+    })
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(AppError::new(format!("syncroh failed: {error}"))))
+}
+
+/// Takes the node out once every call let go of it, and stops it. A second call waits for the
+/// first and finds nothing.
+async fn stop(running: Arc<RwLock<Option<Running>>>) -> Result<(), AppError> {
+    let mut running = running.write().await;
+    let Some(Running {
+        mut node,
+        ui,
+        announcer,
+        lock,
+    }) = running.take()
+    else {
+        return Ok(());
+    };
+    info!("stopping");
+    announcer.abort();
+    let _ = announcer.await;
+    ui.stop().await;
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    let node = loop {
+        match Arc::try_unwrap(node) {
+            Ok(node) => break node,
+            Err(_) if Instant::now() >= deadline => {
+                return Err(AppError::new(
+                    "syncroh is still in use and could not save its latest state",
+                ));
+            }
+            Err(shared) => node = shared,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let stopped = node.stop().await;
+    drop(lock);
+    stopped.map_err(|error| AppError::from_error(&error))
+}
+
+fn reloaded(reply: Reply) -> Result<(), AppError> {
+    match reply {
+        Reply::Reloaded(_) => Ok(()),
+        other => Err(overview::unexpected(&other)),
+    }
+}
+
+fn join_step(reply: Reply) -> Result<JoinStep, AppError> {
+    match reply {
+        Reply::Joined { proposal, .. } => Ok(JoinStep::Joined {
+            waiting_for_approvals: proposal.is_some(),
+        }),
+        Reply::ConfirmRoot { root, inviter, .. } => Ok(JoinStep::ConfirmRoot { root, inviter }),
+        other => Err(overview::unexpected(&other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_name_becomes_a_device_name() {
+        for (phone, name) in [
+            ("Pixel 9 Pro", "pixel-9-pro"),
+            ("Anna’s iPhone", "anna-s-iphone"),
+            ("小米手机", "phone"),
+            ("", "phone"),
+            (
+                "samsung galaxy s25 ultra 5g x-dual sim",
+                "samsung-galaxy-s25-ultra-5g-x-du",
+            ),
+        ] {
+            assert_eq!(suggested_device_name(phone.to_owned()), name);
+        }
+    }
+}

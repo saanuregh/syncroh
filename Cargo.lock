@@ -296,19 +296,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-compat"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3293517e7da05b02ea72ba703bf2acc2906a53b2addf2c08fb65de7a90530891"
-dependencies = [
- "futures-core",
- "futures-io",
- "once_cell",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "async-executor"
 version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5685,6 +5672,7 @@ dependencies = [
 name = "syncroh-mobile"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "iroh",
  "jni 0.22.5",
  "keyring-core",
@@ -5693,7 +5681,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]
@@ -6341,7 +6331,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "555ca4a960ec148b0448352af0e06b41c11c553c544cf729d6309ce5fc31841b"
 dependencies = [
  "anyhow",
+ "camino",
  "cargo_metadata",
+ "clap",
  "uniffi_bindgen",
  "uniffi_core",
  "uniffi_macros",
@@ -6382,7 +6374,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dcc9bbafb4b538edcfd917ad8d3cc3ad2475fe05d6da7992df17558421d9a9a3"
 dependencies = [
  "anyhow",
- "async-compat",
  "async-trait",
  "bytes",
  "once_cell",

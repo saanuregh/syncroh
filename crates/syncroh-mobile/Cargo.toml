@@ -10,6 +10,20 @@ publish = false
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
 
+# The generators of the Kotlin and Swift bindings, at the version of UniFFI the library uses.
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+path = "src/bin/uniffi-bindgen-swift.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
 # UniFFI's generated exports and iroh's Android setup need `unsafe`; the rest of the workspace
 # denies it.
 [lints.rust]
@@ -19,13 +33,17 @@ unsafe_code = "allow"
 syncroh-node.workspace = true
 keyring-core.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-uniffi = { workspace = true, features = ["tokio"] }
+tracing-subscriber.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 iroh.workspace = true
 jni.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
+iroh.workspace = true
 tempfile.workspace = true

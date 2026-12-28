@@ -64,4 +64,4 @@ jobs:
           target: aarch64-linux-android,x86_64-linux-android
           rustflags: -D warnings
       - run: cargo install --locked cargo-ndk@4.1.2
-      - run: cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node
+      - run: cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node -p syncroh-mobile
