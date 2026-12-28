@@ -7,17 +7,20 @@
 //!
 //! Records do not name the batch that delivered them, so each admitted record's sequence is
 //! remembered with its path until no uncommitted record is left at that path: none waiting,
-//! failed, in a step, blocked, held by the guard, held unmerged (decision 68) or held out of
-//! sync. A whole path counts, because merging replaces a record with one carrying another
-//! sequence; that only delays an acknowledgement. A batch refused or not merged (as one with
-//! a counter too far ahead) stays uncommitted from its first new sequence until a spec change
-//! fetches it again.
+//! failed, in a step, blocked, held by the guard, held unmerged (decision 68), awaiting a scan
+//! (`LocalState::NeedsScan`), or held out of sync. A whole path counts, because merging
+//! replaces a record with one carrying another sequence; that only delays an acknowledgement. A
+//! batch refused or not merged (as one with a counter too far ahead) stays uncommitted from its
+//! first new sequence until a spec change fetches it again. While this device holds an orphan
+//! tombstone at a path where it cannot publish a live merge, other authors' current base epochs
+//! are omitted from [`Planner::committed_progress`] until those tombstones are dropped
+//! ([`super::history`]).
 
 use std::collections::BTreeSet;
 
 use super::{Planner, UncommittedSequence};
 use crate::crypto::Fingerprint;
-use crate::index::{FileRecord, SignedBatch};
+use crate::index::{FileRecord, LocalState, SignedBatch};
 use crate::paths::NfcPath;
 
 impl Planner {
@@ -27,14 +30,27 @@ impl Planner {
     /// than before in the same planner epoch ([`Planner::epoch`]), which an index reset or a
     /// compaction changes. Epochs a base replaced are left out.
     pub fn committed_progress(&self) -> Vec<(Fingerprint, u64, u64)> {
+        let hold_bases = self.bases.keys().any(|author| *author != self.me)
+            && self.has_non_publisher_orphan_tombstone();
         let mut progress: Vec<(Fingerprint, u64, u64)> = self
             .progress
             .iter()
             .flat_map(|(&author, epochs)| {
-                epochs.iter().map(move |(&epoch, &next)| {
-                    let first_uncommitted = self.first_uncommitted(author, epoch).unwrap_or(next);
-                    (author, epoch, next.min(first_uncommitted))
-                })
+                let held_base = (hold_bases && author != self.me)
+                    .then(|| {
+                        self.bases
+                            .get(&author)
+                            .and_then(|base| base.replaced_epoch.checked_add(1))
+                    })
+                    .flatten();
+                epochs
+                    .iter()
+                    .filter(move |&(&epoch, _)| Some(epoch) != held_base)
+                    .map(move |(&epoch, &next)| {
+                        let first_uncommitted =
+                            self.first_uncommitted(author, epoch).unwrap_or(next);
+                        (author, epoch, next.min(first_uncommitted))
+                    })
             })
             .collect();
         if !progress
@@ -109,7 +125,15 @@ impl Planner {
                 .map(|record| &record.path)
                 .collect();
             for sequences in uncommitted.values_mut() {
-                sequences.retain(|_, path| path.as_ref().is_none_or(|path| waiting.contains(path)));
+                sequences.retain(|_, path| {
+                    path.as_ref().is_none_or(|path| {
+                        waiting.contains(path)
+                            || self
+                                .index
+                                .get(path)
+                                .is_some_and(|entry| entry.local == LocalState::NeedsScan)
+                    })
+                });
             }
         }
         uncommitted.retain(|_, sequences| !sequences.is_empty());

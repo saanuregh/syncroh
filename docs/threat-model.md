@@ -127,14 +127,18 @@ device relays them. It can still read the folder.
 
 - A send-only member (`send_only`) never applies other devices' changes; its own changes are
   checked like any member's.
-- Delete markers are dropped only once every member has applied them. A member silent for
-  `absence_limit_days` stops counting; when it returns, files whose deletes it missed and whose
-  history was compacted go to its trash under the delete guard rather than coming back.
-- Known limit: a receive-only device that still holds a delete the writers have already pruned
-  can merge that delete with a writer's new version of the file. It cannot publish the merge, so
-  its version for that path differs from the writers' until the path changes again, and a later
-  edit may reach it as a conflict there. No content is lost; the writers' copies stay correct.
-  The ignored simulator test `gather_seed_99_converges` reproduces it.
+- Delete markers are pruned in two phases once every counted member has applied them: first the
+  marker's author compacts it out of its base, then non-publishing devices (receive-only members,
+  paths forbidden by policy, ignored paths, or unrepresentable names) drop the orphaned marker
+  before acknowledging that base, and writers drop it only after every counted member has learned
+  the base. A member silent for `absence_limit_days` stops counting; when it returns, files whose
+  deletes it missed and whose history was compacted go to its trash under the delete guard rather
+  than coming back.
+- Narrow known limit: if a receive-only device is silent past `absence_limit_days` while holding a
+  delete marker that writers prune and then recreate, and on return receives the recreated file
+  before the author's base that omitted the marker, it can still merge the old marker into the new
+  version without being able to publish the merge. No content is lost; the writers' copies stay
+  correct.
 - Acknowledgements of applied changes are signed by each device and bound to the cluster ID, so a
   peer cannot forge another device's progress to make history be dropped early.
 

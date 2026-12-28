@@ -13,13 +13,14 @@
 //! not on a send-only device while incoming records are held out of sync.
 //!
 //! The base is epoch `E + 1` from sequence 1, holding each record this device signed (in `E`
-//! or an older epoch of its own) that is still the index's record, or that an unsigned merge
-//! in the index includes, since that merge needs it; the first batch carries [`BaseInfo`]. A
-//! record another author superseded, or a tombstone already pruned, is left out. While the
-//! spec bars this device from a path whose record it still states, it does not compact:
-//! receivers would refuse the base, and leaving the record out would orphan it. Before the
-//! base is sent the driver stores the planner state and the base in one commit, which also
-//! archives the replaced epochs (`Command::SendBatch`).
+//! or an older epoch of its own) that is still the index's record (unless it is a prunable
+//! tombstone, see [`super::history`]), or that an unsigned merge in the index includes, since
+//! that merge needs it; the first batch carries [`BaseInfo`]. A record another author
+//! superseded, or a tombstone ready to prune, is left out. While the spec bars this device
+//! from a path whose record it still states, it does not compact: receivers would refuse the
+//! base, and leaving the record out would orphan it. Before the base is sent the driver stores
+//! the planner state and the base in one commit, which also archives the replaced epochs
+//! (`Command::SendBatch`).
 //!
 //! A device that admits a base of an author forgets that author's replaced epochs and refuses
 //! their batches from then on; a base it refuses under its spec changes nothing. It merges the
@@ -139,10 +140,18 @@ impl Planner {
         if barred || undecided {
             return;
         }
+        let counted = self.counted_members();
+        let can_prune = self.refused.is_empty()
+            && self.authorizer.is_some()
+            && self.bases_complete()
+            && self.caught_up(&counted)
+            && self.bases_learned(&counted);
         let kept: Vec<(u64, FileRecord)> = self
             .own_records
             .values()
-            .filter(|(_, own)| self.still_stated(own))
+            .filter(|(_, own)| {
+                self.still_stated(own) && !(can_prune && self.prunable_tombstone(own, &counted))
+            })
             .cloned()
             .collect();
         let kept_here = kept

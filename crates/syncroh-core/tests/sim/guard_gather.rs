@@ -374,11 +374,14 @@ fn gather_seed_77_content_d() {
     assert_clean(344_179_998_084_436_737, &ops);
 }
 
-/// `sim_converges`, seed 99 at 16384 cases. Root cause: a receive-only device that still holds
-/// a delete the writers pruned merges a writer's new live record with it and, unable to publish
-/// the merge (decision 64), keeps a version no other device has. Known limit, not fixed here.
+/// `sim_converges`, seed 99 at 16384 cases. `nas` (receive-only) acknowledged `desk`'s delete
+/// of `d` while `d` was still `NeedsScan` after an index reset, before its scan discovered
+/// `d/x.txt` blocking the delete, and the writers dropped the tombstone in one phase while
+/// `nas` still held it; when `peer` recreated `d`, `nas` kept an unsigned merge with the
+/// pruned delete's vector. `NeedsScan` now stays uncommitted until scanned, and tombstones are
+/// pruned in two phases via author compaction so non-publishers drop them before acknowledging
+/// the base.
 #[test]
-#[ignore = "known limit: receive-only device keeps a merge of a pruned delete; see long-term plan"]
 fn gather_seed_99_converges() {
     let ops = vec![
         Delete { node: 0, name: 0 },

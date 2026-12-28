@@ -269,8 +269,8 @@ impl Planner {
         let scan_with_holds = matches!(event, Event::Scanned(_)) && !self.held.is_empty();
         match event {
             Event::MarkerMissing => self.stop(PauseReason::MarkerMissing, &mut out),
-            Event::SpecChanged(spec) => self.set_spec(&spec, &mut out),
-            Event::IgnoreChanged(matcher) => self.ignore_changed(matcher, &mut out),
+            Event::SpecChanged(spec) => self.set_spec(now, &spec, &mut out),
+            Event::IgnoreChanged(matcher) => self.ignore_changed(now, matcher, &mut out),
             Event::Scanned(scan) => self.on_scan(now, scan, &mut out),
             Event::RemoteBatch(batch) => self.on_batch(now, batch, &mut out),
             Event::BlocksReady { content } => self.on_blocks_ready(content, &mut out),
@@ -405,7 +405,7 @@ impl Planner {
     /// Refused changes the new policy allows are dropped from `unsent` and rescanned, so the
     /// scan compares the disk with the index again and sends them; refused batches it allows
     /// are fetched again.
-    fn set_spec(&mut self, spec: &EffectiveSpec, out: &mut Vec<Command>) {
+    fn set_spec(&mut self, now: Duration, spec: &EffectiveSpec, out: &mut Vec<Command>) {
         let was_send_only = self.send_only;
         self.load_spec(spec, out);
         self.send_only_changed(was_send_only, out);
@@ -422,11 +422,12 @@ impl Planner {
             out.push(Command::Rescan(ScanScope::Paths(granted)));
         }
         self.refetch_refused(out);
+        self.prune_history(now, out);
     }
 
     /// A newly ignored path keeps its record; an un-ignored one is rescanned, so a missing file
     /// is pulled (after the name check) and never deleted (decision 52).
-    fn ignore_changed(&mut self, matcher: IgnoreMatcher, out: &mut Vec<Command>) {
+    fn ignore_changed(&mut self, now: Duration, matcher: IgnoreMatcher, out: &mut Vec<Command>) {
         let mut unignored = Vec::new();
         for (path, entry) in &mut self.index {
             let kind = entry.record.kind;
@@ -440,6 +441,7 @@ impl Planner {
         if self.phase == Phase::Running && !unignored.is_empty() {
             out.push(Command::Rescan(ScanScope::Paths(unignored)));
         }
+        self.prune_history(now, out);
     }
 
     fn reset(&mut self, epoch: u64, out: &mut Vec<Command>) {

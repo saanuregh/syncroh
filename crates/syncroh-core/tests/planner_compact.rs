@@ -9,7 +9,6 @@ mod planner_support;
 use planner_support::compact::*;
 use planner_support::*;
 use syncroh_core::index::BaseInfo;
-use syncroh_core::planner::MemberAck;
 
 /// `peer` writes `a.jpg` and `b.jpg` in epoch 7, edits `a.jpg` and deletes `b.jpg`; returns
 /// the planner and every batch it sent, in order.
@@ -176,49 +175,85 @@ fn a_lagging_device_takes_the_base_and_refuses_the_replaced_epoch() {
     assert!(!commands.iter().any(touches_disk));
 }
 
-/// `local` holds `peer`'s history up to the base, and the base.
-fn local_with_base(world: &World) -> (Planner, Vec<SignedBatch>, SignedBatch) {
+/// `peer` with base epoch 8 (`a.jpg` live, `b.jpg` deleted) and `local` holding history + base.
+fn peer_and_local_with_base(world: &World) -> (Planner, Planner) {
     let (mut peer, history) = peer_history(world);
     let base = compact(world, &mut peer).remove(0);
     let mut local = world.planner();
     let commands = local.handle(at(0), full_scan(Vec::new()));
     complete(&mut local, 0, commands);
-    for batch in history.iter().chain([&base]) {
-        let commands = local.handle(at(1), Event::RemoteBatch(batch.clone()));
-        complete(&mut local, 1, commands);
-    }
-    (local, history, base)
-}
-
-/// Every other member acknowledged `peer`'s base epoch 8 up to `next_seq`.
-fn base_acks(world: &World, next_seq: u64) -> Vec<MemberAck> {
-    vec![
-        ack(&world.peer, &[(&world.peer, 8, next_seq)]),
-        ack(&world.nas, &[(&world.peer, 8, next_seq)]),
-        ack(&world.desk, &[(&world.peer, 8, next_seq)]),
-    ]
+    apply_batches(&mut local, 1, history.into_iter().chain([base]));
+    (peer, local)
 }
 
 #[test]
 fn a_tombstone_whose_history_was_compacted_is_pruned_once_everyone_acknowledged_it() {
     let world = World::new();
-    let (mut local, _, _) = local_with_base(&world);
+    let (mut peer, mut local) = peer_and_local_with_base(&world);
     let b = path("b.jpg");
 
-    let mut behind = base_acks(&world, 3);
+    let mut behind = peer_acks(&world, 8, 3);
     behind[1] = ack(&world.nas, &[(&world.peer, 8, 2)]);
-    local.handle(at(10), Event::Acks(behind));
-    assert!(local.entry(&b).is_some(), "nas has not acknowledged it");
+    assert!(sent(&peer.handle(at(10), Event::Acks(behind))).is_empty());
+    assert!(peer.entry(&b).is_some(), "nas has not acknowledged it");
 
-    let mut unaware = base_acks(&world, 3);
+    let mut unaware = peer_acks(&world, 8, 3);
     unaware[2] = ack(&world.desk, &[(&world.peer, 7, 5)]);
-    local.handle(at(11), Event::Acks(unaware));
-    assert!(local.entry(&b).is_some(), "desk may still serve epoch 7");
+    assert!(sent(&peer.handle(at(11), Event::Acks(unaware))).is_empty());
+    assert!(peer.entry(&b).is_some(), "desk may still serve epoch 7");
 
-    let mut nas_absent = base_acks(&world, 3);
+    // Phase 1: once every counted member acknowledged epoch 8, `peer` compacts epoch 8 -> 9
+    // omitting `b.jpg`, while keeping `b.jpg` locally until everyone learns epoch 9.
+    let mut nas_absent = peer_acks(&world, 8, 3);
     nas_absent[1] = absent(&world.nas);
-    local.handle(at(12), Event::Acks(nas_absent));
+    let pruned_base = sent(&peer.handle(at(12), Event::Acks(nas_absent)));
+    assert_eq!(pruned_base.len(), 1);
+    let pruned_base = pruned_base.into_iter().next().unwrap();
+    assert_eq!(
+        pruned_base.base,
+        Some(BaseInfo {
+            replaced_epoch: 8,
+            final_seq: 3,
+            records: 1,
+        })
+    );
+    assert!(pruned_base.records.iter().all(|r| r.path != b));
+    assert!(
+        peer.entry(&b).is_some(),
+        "author keeps tombstone until epoch 9 is learned"
+    );
+
+    // Phase 2: `local` receives epoch 9, waits until `desk` also learns epoch 9, then both
+    // `peer` and `local` drop `b.jpg`.
+    let commands = local.handle(at(13), Event::RemoteBatch(pruned_base));
+    complete(&mut local, 13, commands);
+    local.handle(
+        at(14),
+        Event::Acks(vec![
+            ack(&world.peer, &[(&world.peer, 9, 2)]),
+            absent(&world.nas),
+            ack(&world.desk, &[(&world.peer, 8, 3)]),
+        ]),
+    );
+    assert!(
+        local.entry(&b).is_some(),
+        "writer waits until every counted member learned epoch 9"
+    );
+
+    let mut learned_on_peer = peer_acks(&world, 9, 2);
+    learned_on_peer[1] = absent(&world.nas);
+    peer.handle(at(15), Event::Acks(learned_on_peer));
+    local.handle(
+        at(15),
+        Event::Acks(vec![
+            ack(&world.peer, &[(&world.peer, 9, 2)]),
+            absent(&world.nas),
+            ack(&world.desk, &[(&world.peer, 9, 2)]),
+        ]),
+    );
+    assert!(peer.entry(&b).is_none(), "an absent member does not count");
     assert!(local.entry(&b).is_none(), "an absent member does not count");
+    assert!(peer.entry(&path("a.jpg")).is_some());
     assert!(local.entry(&path("a.jpg")).is_some());
 }
 
@@ -246,26 +281,25 @@ fn a_tombstone_stays_while_a_served_batch_holds_a_version_it_replaced() {
     );
 }
 
-/// `desk` wrote `b.jpg` and `peer` deleted it. `desk`'s epoch 5 still serves the live version,
-/// so the tombstone stays; so it does after `desk`'s base when `desk`, as a send-only device
-/// that never applied the delete, keeps its own version. Once a base of `desk` leaves the
-/// version out, the tombstone goes.
-/// `local` holds `desk`'s `b.jpg` from desk's epoch 5 and `peer`'s delete of it.
-fn local_with_desk_delete(world: &World) -> (Planner, FileRecord) {
-    let mut local = world.planner();
-    let commands = local.handle(at(0), full_scan(Vec::new()));
-    complete(&mut local, 0, commands);
+/// `desk` wrote `b.jpg` in epoch 5 and `peer` deleted it in epoch 7. `desk`'s epoch 5 still
+/// serves the live version, so `peer` does not prune the tombstone; so it stays after `desk`'s
+/// base when `desk`, as a send-only device that never applied the delete, keeps its own
+/// version. Once a base of `desk` leaves the version out, `peer` compacts the tombstone out
+/// into epoch 8 and drops it once everyone learns epoch 8.
+fn peer_with_desk_delete(world: &World) -> (Planner, FileRecord) {
+    let mut peer = device(world, 3, 7);
+    let commands = peer.handle(at(0), full_scan(Vec::new()));
+    complete(&mut peer, 0, commands);
     let written = record(&world.desk, "b.jpg", Some(9), 5);
-    let deleted = edit(&world.peer, &written, None, 20, 20);
-    let commands = local.handle(
+    let commands = peer.handle(
         at(1),
         batch_in(world, &world.desk, 5, 1, vec![written.clone()]),
     );
-    complete(&mut local, 1, commands);
-    let commands = local.handle(at(2), batch_in(world, &world.peer, 7, 1, vec![deleted]));
-    complete(&mut local, 2, commands);
-    assert!(local.entry(&path("b.jpg")).unwrap().record.deleted);
-    (local, written)
+    complete(&mut peer, 1, commands);
+    let commands = handle_and_judge(&mut peer, at(20), full_scan(Vec::new()));
+    assert_eq!(sent(&commands).len(), 1);
+    assert!(peer.entry(&path("b.jpg")).unwrap().record.deleted);
+    (peer, written)
 }
 
 fn desk_base(world: &World, records: Vec<FileRecord>) -> Event {
@@ -285,40 +319,49 @@ fn desk_base(world: &World, records: Vec<FileRecord>) -> Event {
     Event::RemoteBatch(signed)
 }
 
-/// Every other member acknowledged desk's epoch and peer's epoch 7.
-fn desk_acks(world: &World, desk_epoch: u64, desk_next: u64) -> Event {
-    let progress = [(&world.desk, desk_epoch, desk_next), (&world.peer, 7, 2)];
+/// Every other member (from `peer`'s view) acknowledged desk's epoch and peer's epoch.
+fn desk_acks(
+    world: &World,
+    desk_epoch: u64,
+    desk_next: u64,
+    peer_epoch: u64,
+    peer_next: u64,
+) -> Event {
+    let progress = [
+        (&world.desk, desk_epoch, desk_next),
+        (&world.peer, peer_epoch, peer_next),
+    ];
     Event::Acks(vec![
-        ack(&world.peer, &progress),
+        ack(&world.local, &progress),
         ack(&world.nas, &progress),
         ack(&world.desk, &progress),
     ])
 }
 
-/// `desk` wrote `b.jpg` and `peer` deleted it. `desk`'s epoch 5 still serves the live version,
-/// so the tombstone stays; so it does after `desk`'s base when `desk`, as a send-only device
-/// that never applied the delete, keeps its own version. Once a base of `desk` leaves the
-/// version out, the tombstone goes.
 #[test]
 fn a_tombstone_stays_while_a_send_only_members_version_is_served() {
     let world = World::new();
     let b = path("b.jpg");
-    let (mut local, written) = local_with_desk_delete(&world);
-    local.handle(at(10), desk_acks(&world, 5, 2));
+    let (mut peer, written) = peer_with_desk_delete(&world);
+    assert!(sent(&peer.handle(at(30), desk_acks(&world, 5, 2, 7, 2))).is_empty());
     assert!(
-        local.entry(&b).is_some(),
+        peer.entry(&b).is_some(),
         "desk's epoch 5 serves the live version"
     );
-    let commands = local.handle(at(11), desk_base(&world, vec![written]));
-    complete(&mut local, 11, commands);
-    local.handle(at(12), desk_acks(&world, 6, 2));
-    assert!(local.entry(&b).is_some(), "desk's base still serves it");
+    let commands = peer.handle(at(31), desk_base(&world, vec![written]));
+    complete(&mut peer, 31, commands);
+    assert!(sent(&peer.handle(at(32), desk_acks(&world, 6, 2, 7, 2))).is_empty());
+    assert!(peer.entry(&b).is_some(), "desk's base still serves it");
 
-    let (mut local, _) = local_with_desk_delete(&world);
-    let commands = local.handle(at(11), desk_base(&world, Vec::new()));
-    complete(&mut local, 11, commands);
-    local.handle(at(12), desk_acks(&world, 6, 1));
-    assert!(local.entry(&b).is_none());
+    let (mut peer, _) = peer_with_desk_delete(&world);
+    let commands = peer.handle(at(31), desk_base(&world, Vec::new()));
+    complete(&mut peer, 31, commands);
+    let pruned = sent(&peer.handle(at(32), desk_acks(&world, 6, 1, 7, 2)));
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(pruned[0].base.unwrap().records, 0);
+    assert!(peer.entry(&b).is_some(), "waits for epoch 8 to be learned");
+    peer.handle(at(33), desk_acks(&world, 6, 1, 8, 1));
+    assert!(peer.entry(&b).is_none());
 }
 
 #[test]
@@ -333,54 +376,34 @@ fn a_record_its_authors_base_left_out_is_an_orphan_and_goes_to_the_trash() {
     complete(&mut local, 1, commands);
     assert!(local.entry(&path("c.jpg")).is_some());
 
-    // Away from local, peer deletes c.jpg, compacts, and prunes the tombstone; its next base
-    // leaves c.jpg out.
+    // Away from local, peer deletes c.jpg, compacts epoch 7 -> 8 (keeping the tombstone), then
+    // compacts epoch 8 -> 9 leaving c.jpg out and drops the tombstone once epoch 9 is learned.
     sent(&handle_and_judge(&mut peer, at(10), full_scan(Vec::new())));
-    let acks = |next| {
+    let only_local = |epoch, next| {
         Event::Acks(vec![
-            ack(&world.local, &[(&world.peer, 7, next)]),
+            ack(&world.local, &[(&world.peer, epoch, next)]),
             absent(&world.nas),
             absent(&world.desk),
         ])
     };
-    let first_base = sent(&peer.handle(at(20), acks(3)));
+    let first_base = sent(&peer.handle(at(20), only_local(7, 3)));
     assert_eq!(first_base[0].base.unwrap().records, 1);
-    let pruned = Event::Acks(vec![
-        ack(&world.local, &[(&world.peer, 8, 2)]),
-        absent(&world.nas),
-        absent(&world.desk),
-    ]);
-    peer.handle(at(30), pruned);
-    assert!(peer.entry(&path("c.jpg")).is_none());
-
-    // local, not counted meanwhile, learns the second base after the first one.
-    let mut second_peer = peer;
-    let more = sent(&second_peer.handle(
-        at(40),
-        full_scan(vec![file("d.jpg", 6, 40), file("e.jpg", 7, 40)]),
-    ));
-    sent(&second_peer.handle(
-        at(50),
-        full_scan(vec![file("d.jpg", 8, 50), file("e.jpg", 7, 40)]),
-    ));
-    let second_base = sent(&second_peer.handle(
-        at(60),
-        Event::Acks(vec![
-            ack(&world.local, &[(&world.peer, 8, 5)]),
-            absent(&world.nas),
-            absent(&world.desk),
-        ]),
-    ));
-    assert!(!more.is_empty());
+    let second_base = sent(&peer.handle(at(30), only_local(8, 2)));
+    assert_eq!(second_base.len(), 1);
     let base = second_base[0].clone();
     assert_eq!(base.base.unwrap().replaced_epoch, 8);
+    assert_eq!(base.base.unwrap().records, 0);
     assert!(base.records.iter().all(|r| r.path.as_str() != "c.jpg"));
+    peer.handle(at(35), only_local(9, 1));
+    assert!(peer.entry(&path("c.jpg")).is_none());
+
+    // local, which only ever saw epoch 7's live c.jpg, learns epoch 9 (replacing 8 and 7).
     let commands = local.handle(at(61), Event::RemoteBatch(base));
     complete(&mut local, 61, commands);
     let commands = local.handle(
         at(62),
         Event::Acks(vec![
-            ack(&world.peer, &[(&world.peer, 9, 3)]),
+            ack(&world.peer, &[(&world.peer, 9, 1)]),
             absent(&world.nas),
             absent(&world.desk),
         ]),
@@ -391,7 +414,7 @@ fn a_record_its_authors_base_left_out_is_an_orphan_and_goes_to_the_trash() {
     local.handle(
         at(63),
         Event::Acks(vec![
-            ack(&world.peer, &[(&world.peer, 9, 3)]),
+            ack(&world.peer, &[(&world.peer, 9, 1)]),
             absent(&world.nas),
             absent(&world.desk),
         ]),
@@ -416,33 +439,17 @@ fn an_edit_over_an_orphan_survives_as_a_newer_version() {
         at(10),
         full_scan(vec![file("d.jpg", 6, 10)]),
     ));
-    let only_local = |next| {
+    let only_local = |epoch, next| {
         Event::Acks(vec![
-            ack(&world.local, &[(&world.peer, 7, next)]),
+            ack(&world.local, &[(&world.peer, epoch, next)]),
             absent(&world.nas),
             absent(&world.desk),
         ])
     };
-    sent(&peer.handle(at(20), only_local(4)));
-    peer.handle(
-        at(30),
-        Event::Acks(vec![
-            ack(&world.local, &[(&world.peer, 8, 3)]),
-            absent(&world.nas),
-            absent(&world.desk),
-        ]),
-    );
+    sent(&peer.handle(at(20), only_local(7, 4)));
+    let base = sent(&peer.handle(at(30), only_local(8, 3))).remove(0);
+    peer.handle(at(35), only_local(9, 2));
     assert!(peer.entry(&path("c.jpg")).is_none());
-    sent(&peer.handle(at(40), full_scan(vec![file("d.jpg", 7, 40)])));
-    let base = sent(&peer.handle(
-        at(50),
-        Event::Acks(vec![
-            ack(&world.local, &[(&world.peer, 8, 4)]),
-            absent(&world.nas),
-            absent(&world.desk),
-        ]),
-    ))
-    .remove(0);
     let commands = local.handle(at(51), Event::RemoteBatch(base));
     complete(&mut local, 51, commands);
     let commands = local.handle(

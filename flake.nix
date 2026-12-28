@@ -142,10 +142,8 @@
                 exit 1
               fi
               export PROPTEST_CASES="''${PROPTEST_CASES:-16384}"
-              # Seed 99 hits a known limit kept as the ignored test `gather_seed_99_converges`
-              # (a receive-only device merging a pruned delete); add it back once that is fixed.
               failed=()
-              for seed in default 1 7 77 31337 424242; do
+              for seed in default 1 7 77 99 31337 424242; do
                 echo "sim sweep: seed $seed, $PROPTEST_CASES cases"
                 if [ "$seed" = default ]; then
                   run=(env -u PROPTEST_RNG_SEED)

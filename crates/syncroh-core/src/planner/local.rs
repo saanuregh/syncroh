@@ -111,6 +111,7 @@ impl Planner {
         }
         let mut deletes = Vec::new();
         let mut pulls = Vec::new();
+        let mut confirmed_deleted = Vec::new();
         for (path, entry) in &self.index {
             let skip = seen.contains(path)
                 || parked.contains(path)
@@ -123,7 +124,22 @@ impl Planner {
             match entry.missing_on_disk() {
                 MissingAction::Tombstone if self.on_disk(path) => deletes.push(path.clone()),
                 MissingAction::Pull => pulls.push(Step::take(entry.record.clone())),
+                MissingAction::Leave
+                    if entry.local == LocalState::NeedsScan
+                        && entry.record.deleted
+                        && self.settled(path)
+                        && !self.unmerged.contains_key(path)
+                        && !self.failed.contains_key(path)
+                        && !self.has_present_children(path) =>
+                {
+                    confirmed_deleted.push(path.clone());
+                }
                 MissingAction::Tombstone | MissingAction::Leave => {}
+            }
+        }
+        for path in confirmed_deleted {
+            if let Some(entry) = self.index.get_mut(&path) {
+                entry.local = LocalState::Present;
             }
         }
         if resync {
@@ -227,6 +243,11 @@ impl Planner {
         if let Some(unsent) = self.unsent.get(&file.path)
             && self.unchanged(unsent, &file)
         {
+            if let Some(entry) = self.index.get_mut(&file.path)
+                && entry.local == LocalState::NeedsScan
+            {
+                entry.local = LocalState::Present;
+            }
             return;
         }
         self.fold_waiting(&file.path);
@@ -252,6 +273,9 @@ impl Planner {
                 ..Step::take(record)
             });
         } else if record.deleted {
+            if let Some(entry) = self.index.get_mut(&file.path) {
+                entry.local = LocalState::Present;
+            }
             self.push_new(now, file, Some(&record.version), &mut plan.changes, out);
         } else if scanned.holds_content_of(&record) {
             // A merge stored while this device did not hold the path was never published

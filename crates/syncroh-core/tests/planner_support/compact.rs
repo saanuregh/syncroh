@@ -54,6 +54,35 @@ pub fn absent(member: &SigningKey) -> MemberAck {
     }
 }
 
+/// Every other member of `photos` (from `peer`'s view) acknowledged `peer`'s `epoch`.
+pub fn peer_acks(world: &World, epoch: u64, next_seq: u64) -> Vec<MemberAck> {
+    vec![
+        ack(&world.local, &[(&world.peer, epoch, next_seq)]),
+        ack(&world.nas, &[(&world.peer, epoch, next_seq)]),
+        ack(&world.desk, &[(&world.peer, epoch, next_seq)]),
+    ]
+}
+
+pub fn apply_batches(
+    planner: &mut Planner,
+    time: u64,
+    batches: impl IntoIterator<Item = SignedBatch>,
+) {
+    for batch in batches {
+        let commands = planner.handle(at(time), Event::RemoteBatch(batch));
+        complete(planner, time, commands);
+    }
+}
+
+pub fn acked_epoch(planner: &Planner, author: &SigningKey, epoch: u64) -> Option<u64> {
+    let author = fp(author);
+    planner
+        .committed_progress()
+        .into_iter()
+        .find(|&(a, e, _)| a == author && e == epoch)
+        .map(|(_, _, next)| next)
+}
+
 /// Answers every step and fetch as done, until the planner asks for nothing more.
 pub fn complete(planner: &mut Planner, seconds: u64, commands: Vec<Command>) {
     let mut queue = commands;
