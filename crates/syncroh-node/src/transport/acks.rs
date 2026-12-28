@@ -62,10 +62,10 @@ impl Shared {
         ack: SignedAck,
     ) -> Result<bool, SessionError> {
         ack.check(&self.cluster_id(), &self.trust().spec)?;
-        let (store, stored) = (self.store.clone(), ack.clone());
+        let (shared, stored) = (self.clone(), ack.clone());
         let trust = self.trust();
         let raised = blocking(move || {
-            store.put_ack(&stored, now_s(), |author| {
+            shared.store.put_ack(&stored, now_s(), |author| {
                 trust.spec.devices.contains_key(author)
             })
         })
@@ -112,11 +112,11 @@ impl Shared {
             .filter(|folder| trust.may_read(&link.peer, folder))
             .cloned()
             .collect();
-        let store = self.store.clone();
+        let shared = self.clone();
         let stored = blocking(move || {
             let mut acks = Vec::new();
             for folder in folders {
-                acks.extend(store.folder_acks(&folder)?);
+                acks.extend(shared.store.folder_acks(&folder)?);
             }
             Ok::<_, crate::store::StoreError>(acks)
         })
@@ -148,12 +148,15 @@ impl Shared {
 
     /// After a spec change, drops the stored acknowledgements of devices that are no longer
     /// members of the folder.
-    pub(super) async fn prune_acks(&self) {
+    pub(super) async fn prune_acks(self: &Arc<Self>) {
         let spec = self.trust().spec.clone();
-        let store = self.store.clone();
-        let pruned =
-            blocking(move || store.retain_acks(|folder, acker| is_member(&spec, folder, acker)))
-                .await;
+        let shared = self.clone();
+        let pruned = blocking(move || {
+            shared
+                .store
+                .retain_acks(|folder, acker| is_member(&spec, folder, acker))
+        })
+        .await;
         if let Err(error) = pruned {
             warn!(error = %crate::text::error_chain(&error), "dropping removed members' acknowledgements");
         }

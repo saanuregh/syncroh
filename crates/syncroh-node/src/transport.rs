@@ -399,18 +399,8 @@ impl Transport {
     /// goes. Session tasks end on their own once their connection closed, but may still be
     /// storing what arrived just before.
     pub async fn wait_released(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        while Arc::strong_count(&self.shared) > 1 {
-            if Instant::now() >= deadline {
-                tracing::warn!(
-                    holders = Arc::strong_count(&self.shared) - 1,
-                    "session tasks still hold the transport after {limit:?}; stopping without \
-                     waiting for them"
-                );
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::sync_util::wait_until_released(&self.shared, 1, Instant::now() + limit, "transport")
+            .await;
     }
 
     /// Whether the device holds a membership log.

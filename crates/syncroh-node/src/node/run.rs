@@ -351,6 +351,7 @@ impl Engine {
         self.sync_waiters.clear();
         for runtime in self.folders.values_mut() {
             runtime.stop_watching();
+            runtime.scan_queue.clear();
         }
         // A dropped handle (no reply) still stops the loop.
         self.stopping = Some(reply.unwrap_or_else(|| oneshot::channel().0));

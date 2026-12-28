@@ -17,6 +17,7 @@ use tracing::warn;
 use super::run::{Engine, Internal, RescanKind};
 use crate::scan::{KnownFile, ScanOptions, ScanReport, scan};
 use crate::storage::StorageError;
+use crate::transport::blocking;
 
 /// How long a file that changed while it was hashed gets to settle before the next try. The
 /// pause doubles with each try that finds the path still changing, up to
@@ -71,10 +72,10 @@ pub(super) enum ScanOrigin {
     Background,
 }
 
-/// A finished scan and the hash cache after it.
+/// A finished scan and the hash-cache diff computed off the event loop, before touching the store.
 pub(super) struct ScanOutput {
     pub(super) report: ScanReport,
-    pub(super) known: KnownMap,
+    known_diff: Option<KnownDiff>,
 }
 
 impl Engine {
@@ -101,6 +102,9 @@ impl Engine {
     }
 
     fn start_scan(&mut self, folder: &str) {
+        if self.stopping.is_some() {
+            return;
+        }
         let Some(runtime) = self.folders.get_mut(folder) else {
             return;
         };
@@ -117,11 +121,7 @@ impl Engine {
             .planner
             .as_ref()
             .map(|planner| planner.scan_started());
-        let (known, store, internal) = (
-            runtime.known.clone(),
-            self.store.clone(),
-            self.internal.clone(),
-        );
+        let (known, internal) = (runtime.known.clone(), self.internal.clone());
         let (folder, generation) = (folder.to_owned(), runtime.generation);
         tokio::task::spawn_blocking(move || {
             let lookup = |path: &NfcPath| known.get(path).copied();
@@ -130,8 +130,8 @@ impl Engine {
                 ..ScanOptions::new(&rules)
             };
             let outcome = scan(&handle, &scope, &options).map(|report| {
-                let known = update_known(&store, &folder, &known, &report);
-                ScanOutput { report, known }
+                let known_diff = diff_known(&known, &report);
+                ScanOutput { report, known_diff }
             });
             let _ = internal.send(Internal::Scanned {
                 folder,
@@ -156,12 +156,28 @@ impl Engine {
             return;
         }
         runtime.scan_running = false;
+        if self.stopping.is_some() {
+            return;
+        }
         let upto = runtime.scan_running_upto;
         let mut unhashed = Vec::new();
         match outcome {
             Ok(output) => {
-                runtime.known = output.known;
                 let mut report = output.report;
+                if let Some(diff) = output.known_diff {
+                    runtime.known = diff.next;
+                    let (store, folder_id) = (self.store.clone(), folder.to_owned());
+                    if let Err(error) = blocking(move || {
+                        store
+                            .save_known(&folder_id, &diff.changed)
+                            .and_then(|()| store.remove_known(&folder_id, &diff.removed))
+                    })
+                    .await
+                    {
+                        warn!(folder, %error, "updating the hash cache failed");
+                    }
+                }
+                let runtime = self.folders.get_mut(folder).expect("checked above");
                 // Steps ran during the scan; the planner rescans the paths they finished at.
                 report.result.started = runtime.scan_started;
                 unhashed = report.unhashed.clone();
@@ -265,14 +281,14 @@ fn merge_scopes(scopes: Vec<ScanScope>) -> ScanScope {
     ScanScope::Paths(paths.into_iter().collect())
 }
 
-/// The hash cache after a scan: hashed files added, files the scan saw that were not hashed
-/// again removed. Stored as it changes; a failed store write only costs re-hashing later.
-fn update_known(
-    store: &crate::store::Store,
-    folder: &str,
-    known: &KnownMap,
-    report: &ScanReport,
-) -> KnownMap {
+struct KnownDiff {
+    next: KnownMap,
+    changed: Vec<(NfcPath, CachedHash)>,
+    removed: Vec<NfcPath>,
+}
+
+/// Computes the updated hash cache and store diff for `report`; `None` when nothing changed.
+fn diff_known(known: &KnownMap, report: &ScanReport) -> Option<KnownDiff> {
     let hashed: BTreeMap<&NfcPath, &KnownFile> = report
         .hashed
         .iter()
@@ -290,13 +306,7 @@ fn update_known(
         .map(|(path, file)| (path.clone(), CachedHash::from(*file)))
         .collect();
     if removed.is_empty() && changed.is_empty() {
-        return known.clone();
-    }
-    if let Err(error) = store
-        .save_known(folder, &changed)
-        .and_then(|()| store.remove_known(folder, &removed))
-    {
-        warn!(folder, %error, "updating the hash cache failed");
+        return None;
     }
     let mut next = (**known).clone();
     for path in &removed {
@@ -305,7 +315,11 @@ fn update_known(
     for (path, file) in &report.hashed {
         next.insert(path.clone(), *file);
     }
-    Arc::new(next)
+    Some(KnownDiff {
+        next: Arc::new(next),
+        changed,
+        removed,
+    })
 }
 
 #[cfg(test)]

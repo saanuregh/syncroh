@@ -213,8 +213,8 @@ async fn serve_batches(
         })
         .collect();
     let epochs = {
-        let (store, folder) = (shared.store.clone(), folder.clone());
-        blocking(move || store.batch_epochs(&folder)).await?
+        let (shared, folder) = (shared.clone(), folder.clone());
+        blocking(move || shared.store.batch_epochs(&folder)).await?
     };
     for (author, epoch) in epochs {
         let mut seq = seen
@@ -227,9 +227,13 @@ async fn serve_batches(
                 return link.answer(denied).await;
             }
             let page = {
-                let (store, folder) = (shared.store.clone(), folder.clone());
-                blocking(move || store.batches_from(&folder, &author, epoch, seq, BATCH_PAGE))
-                    .await?
+                let (shared, folder) = (shared.clone(), folder.clone());
+                blocking(move || {
+                    shared
+                        .store
+                        .batches_from(&folder, &author, epoch, seq, BATCH_PAGE)
+                })
+                .await?
             };
             let full = page.len() == BATCH_PAGE;
             // `max` steps past an empty batch, which would otherwise repeat forever.
@@ -289,8 +293,8 @@ async fn receive_batch(
     }
     drop(trust);
     let stored = {
-        let (store, batch) = (shared.store.clone(), batch.clone());
-        blocking(move || store.put_batch(&batch)).await?
+        let (shared, batch) = (shared.clone(), batch.clone());
+        blocking(move || shared.store.put_batch(&batch)).await?
     };
     if stored == BatchOutcome::Replaced {
         debug!(%peer, author = %batch.author, epoch = batch.epoch, "dropped a batch of a replaced epoch");

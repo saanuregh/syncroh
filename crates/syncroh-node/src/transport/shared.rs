@@ -261,10 +261,10 @@ impl Shared {
     /// Stores the public key of a device whose hello verified, so an admin can later certify
     /// it. A failure only costs that ability, so it is logged rather than ending the session.
     pub(crate) async fn remember_key(self: &Arc<Self>, key: PublicKey) {
-        let store = self.store.clone();
+        let shared = self.clone();
         let stored = super::blocking(move || -> Result<(), StoreError> {
-            if store.peer_key(&key.fingerprint())?.is_none() {
-                store.put_peer_key(&key)?;
+            if shared.store.peer_key(&key.fingerprint())?.is_none() {
+                shared.store.put_peer_key(&key)?;
             }
             Ok(())
         })
@@ -470,7 +470,7 @@ impl Shared {
     /// After a log change: tells the caller about a changed spec (unless it made the change),
     /// closes sessions with devices the spec no longer lists and pushes new heads to the rest,
     /// and drops the acknowledgements of devices no longer members.
-    pub(crate) async fn log_updated(&self, update: LogUpdate, from_peer: bool) {
+    pub(crate) async fn log_updated(self: &Arc<Self>, update: LogUpdate, from_peer: bool) {
         if !update.spec_changed && !update.heads_changed && !update.refused_changed {
             return;
         }

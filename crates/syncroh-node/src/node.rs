@@ -505,7 +505,7 @@ impl Node {
     }
 
     /// Finishes running steps, saves every folder's state, closes the endpoint and waits
-    /// briefly for session tasks to let go of the store.
+    /// briefly for session and background tasks to let go of the transport and store.
     pub async fn stop(mut self) -> Result<(), NodeError> {
         self.pairing.close_all().await;
         let (reply, done) = oneshot::channel();
@@ -514,7 +514,11 @@ impl Node {
         }
         let _ = (&mut self.task).await;
         self.transport.endpoint().close().await;
+        let deadline = tokio::time::Instant::now() + STOP_RELEASE_LIMIT;
         self.transport.wait_released(STOP_RELEASE_LIMIT).await;
+        // `Node` holds one reference to `self.store` and `self.transport`'s unique `Shared`
+        // holds the second; wait until detached blocking tasks have dropped their clones too.
+        crate::sync_util::wait_until_released(&self.store, 2, deadline, "store").await;
         Ok(())
     }
 

@@ -379,6 +379,21 @@ async fn edits_cross_a_star_through_the_hub() {
     }
 }
 
+/// Stopping a node while its initial full scan is still hashing files must release the store
+/// before `Node::stop` returns, so an immediate reopen does not fail with `DatabaseAlreadyOpen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_releases_store_while_initial_scan_runs() {
+    let a = Device::new("a", 85);
+    let cluster = Cluster::new(&[&a], &[("docs", &[&a])]);
+    a.write_config(&cluster.root_fp(), &["docs"]);
+    // Large enough that the initial full scan's blocking hash is still running when `stop` runs.
+    a.write("docs", "big.bin", &vec![0x5a; 16 * 1024 * 1024]);
+    let node = a.start(&cluster).await.unwrap();
+    node.stop().await.unwrap();
+    let store = Store::open(a.state_dir().join("index.redb")).unwrap();
+    drop(store);
+}
+
 async fn wait_until_connected(node: &Node, peer: &Fingerprint) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
