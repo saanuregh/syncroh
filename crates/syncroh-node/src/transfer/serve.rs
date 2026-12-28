@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Serving block and outboard requests, and the outboards blocks are encoded from. Blocks of
-//! content this device is still fetching come from what the fetch holds (`holding.rs`).
+//! Serving block and outboard requests, and the outboards blocks are encoded from. For content
+//! this device is still fetching, both come from what the fetch holds (`holding.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -234,8 +234,8 @@ async fn stream_blocks(
     Ok(())
 }
 
-/// Where the folder holds `content`, and its outboard. A device fetching the content itself
-/// answers [`BlocksRefusal::Fetching`].
+/// Where the folder holds `content`, and its outboard; [`BlocksRefusal::Fetching`] while this
+/// device fetches the content itself.
 async fn served_outboard(
     shared: &Shared,
     folder_id: &str,
@@ -258,9 +258,10 @@ async fn served_outboard(
     Ok((folder, place, outboard))
 }
 
-/// The [`Message::Outboard`] for `content`, checked as a block request is. A file too large
-/// for one frame ([`MAX_OUTBOARD_FILE`]) is refused as a bad request: the requester should
-/// not have asked.
+/// The [`Message::Outboard`] for `content`, checked as a block request is. A device fetching the
+/// content itself has it once its own in-place delta got it (`delta.rs`). A file too large for
+/// one frame ([`MAX_OUTBOARD_FILE`]) is refused as a bad request: the requester should not have
+/// asked.
 async fn outboard_answer(
     shared: &Shared,
     peer: Fingerprint,
@@ -270,22 +271,23 @@ async fn outboard_answer(
     if !shared.may_read(&peer, folder_id) {
         return Err(BlocksRefusal::Denied);
     }
-    let (_, _, outboard) = served_outboard(shared, folder_id, content).await?;
+    let served = Served::find(shared, folder_id, content).await?;
     // Building a missing outboard can take long enough for access to be revoked meanwhile.
     if !shared.may_read(&peer, folder_id) {
         return Err(BlocksRefusal::Denied);
     }
-    let size = outboard.tree.size();
+    let size = served.tree().size();
     if size > MAX_OUTBOARD_FILE {
         return Err(BlocksRefusal::BadRequest);
     }
-    Ok(Message::Outboard {
-        size,
-        bytes: outboard.data.clone(),
-    })
+    let bytes = match served {
+        Served::File { outboard, .. } => outboard.data.clone(),
+        Served::Unfinished(holding) => holding.outboard().ok_or(BlocksRefusal::Fetching)?,
+    };
+    Ok(Message::Outboard { size, bytes })
 }
 
-/// Where a block request is served from.
+/// Where a request is served from.
 enum Served {
     File {
         file: Arc<FolderFile>,
@@ -300,7 +302,7 @@ impl Served {
         shared: &Shared,
         folder_id: &str,
         content: [u8; 32],
-    ) -> Result<Served, ServeError> {
+    ) -> Result<Served, BlocksRefusal> {
         // Its holding is released once the file is in place, so where neither is found at
         // first, the file may be there on a second look.
         for _ in 0..2 {
@@ -314,13 +316,7 @@ impl Served {
                 return Ok(Served::Unfinished(holding));
             }
         }
-        let (folder, place, outboard) =
-            served_outboard(shared, folder_id, content)
-                .await
-                .map_err(|refusal| match refusal {
-                    BlocksRefusal::Fetching => ServeError::StillFetching(ChunkRanges::empty()),
-                    refusal => refusal.into(),
-                })?;
+        let (folder, place, outboard) = served_outboard(shared, folder_id, content).await?;
         let file = Arc::new(FolderFile {
             folder,
             path: place.path,

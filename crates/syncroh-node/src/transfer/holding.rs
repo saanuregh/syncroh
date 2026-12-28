@@ -49,6 +49,8 @@ struct State {
     verified: ChunkRanges,
     /// Ranges verified before this holding was there, so without hash pairs to serve them.
     unpaired: ChunkRanges,
+    /// Every hash pair is known, from an outboard that verified.
+    all_pairs: bool,
     /// Set once nobody is served from here any more, though an attempt may still run.
     released: bool,
 }
@@ -69,6 +71,7 @@ impl Holding {
                 temp: String::new(),
                 verified: ChunkRanges::empty(),
                 unpaired,
+                all_pairs: false,
                 released: false,
             }),
             pairs: Mutex::new(PostOrderMemOutboard {
@@ -130,8 +133,19 @@ impl Holding {
     pub(super) fn set_pairs(&self, outboard: Vec<u8>) {
         if outboard.len() as u64 == self.tree.outboard_size() {
             self.pairs().data = outboard;
-            self.state().unpaired = ChunkRanges::empty();
+            let mut state = self.state();
+            state.unpaired = ChunkRanges::empty();
+            state.all_pairs = true;
         }
+    }
+
+    /// The content's outboard, once an attempt has got it ([`Holding::set_pairs`]).
+    pub(super) fn outboard(&self) -> Option<Vec<u8>> {
+        let known = {
+            let state = self.state();
+            state.all_pairs && !state.released
+        };
+        known.then(|| self.pairs().data.clone())
     }
 
     /// Whether all of `wanted` can be served; if not, the whole pieces that can, as of the

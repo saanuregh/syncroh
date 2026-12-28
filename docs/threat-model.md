@@ -182,7 +182,10 @@ peer's outboard (the file's BLAKE3 hash tree) only if every hash pair chains to 
 root, writes a group only from the bytes it just hashed against that outboard, and hashes the
 whole result again before use; a mismatch means the content is fetched whole, so a file changing
 meanwhile costs only bandwidth. Outboards are answered only to devices that may read the folder
-and are derived from content they could fetch anyway.
+and are derived from content they could fetch anyway. While no peer gives the outboard and one
+says it is still fetching the file, a fetch that holds nothing of it yet takes no blocks and asks
+again later (`MAX_OUTBOARD_WAITS` in `transfer.rs`), so such a peer can delay an edit by some
+minutes when no other gives the outboard.
 
 ### Fetching from several peers
 
@@ -196,9 +199,10 @@ only bandwidth and time.
 
 ### Sharing a file while fetching it
 
-A device serves the pieces it verified of a file it is still fetching, under the same read check
-as any block request. Each group is checked against the content's root again as it is served, so a
-part file damaged on disk is refused, not passed on. On `syncroh/4` the device names those pieces
+A device serves the pieces it verified of a file it is still fetching, and the file's outboard
+once it has it, under the same read check as any request. Each group is checked against the
+content's root again as it is served, so a part file damaged on disk is refused, not passed on.
+On `syncroh/4` the device names those pieces
 (`Held`) to devices that may read the folder; the index already told them the file exists, so
 they learn only how far this device got. What a peer says it holds only decides whom to ask: a
 piece it claimed and then refused is not asked of it again during that fetch, and every block is

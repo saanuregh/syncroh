@@ -112,7 +112,7 @@ async fn an_outboard_that_does_not_verify_leaves_a_whole_fetch() {
         bytes: vec![7; (groups - 1) * 64],
     };
     let (fetched, served) = setup.fetch_through_x(Some(bad), false).await;
-    assert_eq!(fetched.reused, 0);
+    assert_eq!(fetched.unwrap().reused, 0);
     // One block stream per 1 MiB piece.
     assert_eq!(served, ["outboard", "blocks", "blocks", "blocks", "blocks"]);
     assert_eq!(
@@ -127,7 +127,7 @@ async fn an_outboard_that_does_not_verify_leaves_a_whole_fetch() {
 async fn a_result_that_does_not_hash_is_fetched_again_whole() {
     let setup = Setup::new().await;
     let (fetched, served) = setup.fetch_through_x(None, true).await;
-    assert_eq!(fetched.reused, 0);
+    assert_eq!(fetched.unwrap().reused, 0);
     // The piece with the changed group, then the four pieces of the whole file.
     assert_eq!(
         served,
@@ -139,13 +139,114 @@ async fn a_result_that_does_not_hash_is_fetched_again_whole() {
     );
 }
 
-/// A shares a 4 MiB file; B holds an older version with one group different; x, a member that
-/// B fetches through, relays to A.
+/// B, still fetching an edit through x, gives C the outboard as soon as it has it, so C too keeps
+/// what its older file holds and takes only the changed group. Until then C takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_still_fetching_an_edit_tells_what_changed() {
+    let setup = Setup::new().await;
+    let kept = setup.request.size - GROUP as u64;
+    setup.node_b.fetches(setup.request.content);
+    let (session, relay) = setup.connect_through_x(None, false).await;
+    let (c_to_b, _b_side) = tokio::join!(
+        setup.node_c.connect(&setup.devices[1], &setup.node_b),
+        setup.node_b.accept_one()
+    );
+    let c_to_b = c_to_b.unwrap();
+    let on_c = || c_to_b.request_blocks("photos", &setup.request);
+
+    let request = setup.request.clone();
+    let on_b = tokio::spawn(async move { session.request_blocks("photos", &request).await });
+    let (asked, send) = relay.next().await.unwrap();
+    assert!(matches!(asked, Message::GetOutboard { .. }), "{asked:?}");
+    let early = on_c().await.unwrap_err();
+    assert!(
+        matches!(early, TransferError::StillFetching { .. }),
+        "{early:?}"
+    );
+    relay.relay(&asked, send).await;
+
+    let (asked, send) = relay.next().await.unwrap();
+    assert!(matches!(asked, Message::GetBlocks { .. }), "{asked:?}");
+    let waiting = on_c().await.unwrap_err();
+    assert!(
+        matches!(waiting, TransferError::StillFetching { .. }),
+        "{waiting:?}"
+    );
+    relay.relay(&asked, send).await;
+    assert_eq!(on_b.await.unwrap().unwrap().reused, kept);
+
+    assert_eq!(on_c().await.unwrap().resumed_from, kept);
+    assert_eq!(
+        fetched_bytes(&setup.node_c, &setup.request.content),
+        setup.new
+    );
+}
+
+/// A peer that is still fetching an edit and cannot give the outboard yet is not asked for
+/// blocks: they would be the whole file. Once a part of the file came without the outboard, B
+/// does not wait for it, since two devices could wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_wait_for_the_outboard_of_a_peer_still_fetching() {
+    let setup = Setup::new().await;
+    let refused = |reason| Some(Message::OutboardRefused { reason });
+    let fetching = refused(BlocksRefusal::Fetching);
+    let (fetched, served) = setup.fetch_through_x(fetching.clone(), false).await;
+    assert!(
+        matches!(fetched, Err(TransferError::StillFetching { .. })),
+        "{fetched:?}"
+    );
+    assert_eq!(served, ["outboard"]);
+
+    let (session, relay) = setup
+        .connect_through_x(refused(BlocksRefusal::Unavailable), false)
+        .await;
+    let request = setup.request.clone();
+    let interrupted = tokio::spawn(async move { session.request_blocks("photos", &request).await });
+    for _ in 0..2 {
+        let (asked, send) = relay.next().await.unwrap();
+        relay.relay(&asked, send).await;
+    }
+    relay.downstream.close(0u32.into(), b"gone");
+    interrupted.await.unwrap().unwrap_err();
+
+    let (fetched, served) = setup.fetch_through_x(fetching, false).await;
+    assert_eq!(fetched.unwrap().resumed_from, MIB as u64);
+    assert_eq!(served, ["outboard", "blocks", "blocks", "blocks"]);
+}
+
+/// Peers that each hold a part of an edit may never get its outboard, once the only holder of it
+/// all is gone. So B, which has the older file and none of the edit, asks for blocks in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outboard_that_never_comes_does_not_hold_up_a_fetch_for_ever() {
+    let setup = Setup::new().await;
+    let refused = Message::OutboardRefused {
+        reason: BlocksRefusal::Fetching,
+    };
+    let (session, relay) = setup.connect_through_x(Some(refused), false).await;
+    let _serving = tokio::spawn(relay.run());
+    let mut waits = 0;
+    let fetched = loop {
+        match session.request_blocks("photos", &setup.request).await {
+            Err(TransferError::StillFetching { .. }) if waits < 50 => waits += 1,
+            fetched => break fetched.unwrap(),
+        }
+    };
+    assert!(waits > 1, "{waits} waits");
+    assert_eq!(fetched.reused, 0);
+    assert_eq!(
+        fetched_bytes(&setup.node_b, &setup.request.content),
+        setup.new
+    );
+}
+
+/// A shares a 4 MiB file; B and C hold an older version with one group different; x, a member
+/// that B fetches through, relays to A.
 struct Setup {
     cluster: Cluster,
-    devices: [Device; 3],
+    devices: [Device; 4],
     node_a: Node,
     node_b: Node,
+    node_c: Node,
     request: BlockRequest,
     new: Vec<u8>,
 }
@@ -156,60 +257,68 @@ impl Setup {
             Device::new("a", 2),
             Device::new("b", 3),
             Device::new("x", 4),
+            Device::new("c", 5),
         ];
-        let [a, b, x] = &devices;
-        let cluster = Cluster::new(&[a, b, x], &[("photos", &[a, b, x])]);
+        let [a, b, _, c] = &devices;
+        let all: Vec<&Device> = devices.iter().collect();
+        let cluster = Cluster::new(&all, &[("photos", &all)]);
         let (root, entries) = (cluster.root_fp(), cluster.entries());
         let node_a = node(a, root, &entries).await;
         let node_b = node(b, root, &entries).await;
+        let node_c = node(c, root, &entries).await;
         let old = bytes(5, 4 * MIB);
         let mut new = old.clone();
         new[3 * GROUP] ^= 0xff;
         let request = node_a.share("video.mp4", &new);
-        std::fs::write(node_b.folder.root().join("video.mp4"), &old).unwrap();
+        for node in [&node_b, &node_c] {
+            std::fs::write(node.folder.root().join("video.mp4"), &old).unwrap();
+        }
         Setup {
             cluster,
             devices,
             node_a,
             node_b,
+            node_c,
             request,
             new,
         }
     }
 
-    /// B fetches through x, which answers outboard requests with `outboard` when given (else
-    /// relays them) and, with `damage`, damages B's part file before relaying the first block
-    /// request. Returns the fetch and what x served, in order.
-    async fn fetch_through_x(
-        &self,
-        outboard: Option<Message>,
-        damage: bool,
-    ) -> (Fetched, Vec<&'static str>) {
-        let [a, b, x] = &self.devices;
+    /// B connects to x, which answers outboard requests with `outboard` when given (else relays
+    /// them) and, with `damage`, damages B's part file before relaying the first block request.
+    async fn connect_through_x(&self, outboard: Option<Message>, damage: bool) -> (Session, Relay) {
+        let [a, b, x, _] = &self.devices;
         let x_endpoint = endpoint(&x.secret).await;
         let a_addr = self.node_a.transport.endpoint().addr();
         let (upstream, accepted) = tokio::join!(
             dial_raw(&x_endpoint, x, a, a_addr, &self.cluster, Version::CURRENT),
             self.node_a.accept_one()
         );
-        let _a_side = accepted.unwrap();
         let (x_addr, x_fp) = (x_endpoint.addr(), x.fp());
         let (session, downstream) = tokio::join!(
             self.node_b.transport.connect_addr(&x_fp, x_addr),
             accept_raw(&x_endpoint, x, b, &self.cluster, Version::CURRENT)
         );
-        let session = session.unwrap();
         let relay = Relay {
             downstream: downstream.conn.clone(),
             upstream: upstream.conn.clone(),
             outboard,
             damage: damage.then(|| self.node_b.folder.root().join(".syncroh/tmp")),
+            _open: (x_endpoint, accepted.unwrap(), upstream, downstream),
         };
+        (session.unwrap(), relay)
+    }
+
+    /// B fetches through x ([`Setup::connect_through_x`]). Returns the fetch and what x served,
+    /// in order.
+    async fn fetch_through_x(
+        &self,
+        outboard: Option<Message>,
+        damage: bool,
+    ) -> (Result<Fetched, TransferError>, Vec<&'static str>) {
+        let (session, relay) = self.connect_through_x(outboard, damage).await;
         let serving = tokio::spawn(relay.run());
-        let fetched = session
-            .request_blocks("photos", &self.request)
-            .await
-            .unwrap();
+        let fetched = session.request_blocks("photos", &self.request).await;
         session.close();
         (fetched, serving.await.unwrap())
     }
@@ -223,37 +332,47 @@ struct Relay {
     outboard: Option<Message>,
     /// B's tmp folder, whose part files are damaged once, before the first block request.
     damage: Option<std::path::PathBuf>,
+    /// What must stay open meanwhile.
+    _open: (Endpoint, Session, RawPeer, RawPeer),
 }
 
 impl Relay {
+    /// The next request of b and the stream to answer on; `None` once b closed the connection.
+    async fn next(&self) -> Option<(Message, SendStream)> {
+        let (send, mut recv) = self.downstream.accept_bi().await.ok()?;
+        Some((read_frame(&mut recv).await.unwrap().unwrap(), send))
+    }
+
     /// Answers b's streams until b closes the connection; returns what it served, in order.
     async fn run(mut self) -> Vec<&'static str> {
         let mut served = Vec::new();
-        while let Ok((mut send, mut recv)) = self.downstream.accept_bi().await {
-            let request = read_frame(&mut recv).await.unwrap().unwrap();
-            match (&request, &self.outboard) {
-                (Message::GetOutboard { .. }, Some(answer)) => {
-                    served.push("outboard");
-                    write_frame(&mut send, answer).await.unwrap();
-                }
-                (Message::GetOutboard { .. }, None) => {
-                    served.push("outboard");
-                    self.forward(&request, &mut send).await;
-                }
-                (Message::GetBlocks { .. }, _) => {
-                    served.push("blocks");
+        while let Some((request, send)) = self.next().await {
+            served.push(match &request {
+                Message::GetOutboard { .. } => "outboard",
+                Message::GetBlocks { .. } => {
                     if let Some(tmp) = self.damage.take() {
                         damage_part_files(&tmp);
                     }
-                    self.forward(&request, &mut send).await;
+                    "blocks"
                 }
-                (other, _) => panic!("unexpected {other:?}"),
-            }
-            send.finish().unwrap();
-            // Keep the stream until b read it all.
-            let _ = send.stopped().await;
+                other => panic!("unexpected {other:?}"),
+            });
+            self.relay(&request, send).await;
         }
         served
+    }
+
+    /// Answers one request.
+    async fn relay(&self, request: &Message, mut send: SendStream) {
+        match (request, &self.outboard) {
+            (Message::GetOutboard { .. }, Some(answer)) => {
+                write_frame(&mut send, answer).await.unwrap();
+            }
+            _ => self.forward(request, &mut send).await,
+        }
+        send.finish().unwrap();
+        // Keep the stream until b read it all.
+        let _ = send.stopped().await;
     }
 
     /// Sends `request` to a and every frame of its answer back to b.

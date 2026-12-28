@@ -12,7 +12,6 @@
 mod node_support;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use node_support::*;
 
@@ -37,19 +36,6 @@ fn content(seed: u64) -> Vec<u8> {
 fn received(node: &Node) -> u64 {
     let socket = &node.endpoint().metrics().socket;
     socket.recv_data_ipv4.get() + socket.recv_data_ipv6.get()
-}
-
-/// Syncs `node` until `done` holds, or fails after [`WAIT`].
-async fn sync_until(node: &Node, what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    loop {
-        sync(node).await;
-        if done() {
-            return;
-        }
-        assert!(started.elapsed() < WAIT, "{what} never happened");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 async fn two_nodes(seed: u8, folders: &[&str]) -> (Device, Node, Device, Node) {

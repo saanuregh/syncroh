@@ -13,28 +13,12 @@
 
 mod node_support;
 
-use std::time::{Duration, Instant};
-
 use node_support::*;
 use syncroh_node::protocol::Version;
 
 /// 256 groups of 64 KiB.
 const SIZE: usize = 16 << 20;
 const GROUP: usize = 64 << 10;
-
-/// Deterministic bytes that do not compress (xorshift64*).
-fn content(seed: u64, len: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut out = Vec::with_capacity(len + 8);
-    while out.len() < len {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        out.extend_from_slice(&state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
-    }
-    out.truncate(len);
-    out
-}
 
 /// `bytes` with the groups at `groups` replaced by other bytes.
 fn edited(bytes: &[u8], groups: &[usize], seed: u64) -> Vec<u8> {
@@ -49,19 +33,6 @@ fn edited(bytes: &[u8], groups: &[usize], seed: u64) -> Vec<u8> {
 fn received(node: &Node) -> u64 {
     let socket = &node.endpoint().metrics().socket;
     socket.recv_data_ipv4.get() + socket.recv_data_ipv6.get()
-}
-
-/// Syncs `node` until `done` holds, or fails after [`WAIT`].
-async fn sync_until(node: &Node, what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    loop {
-        sync(node).await;
-        if done() {
-            return;
-        }
-        assert!(started.elapsed() < WAIT, "{what} never happened");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// A and B share folder `f`; A speaks at most `a_newest`, B at most `b_newest`.
