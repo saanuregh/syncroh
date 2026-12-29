@@ -275,8 +275,11 @@ impl LocalBackend {
                     return rustix::fs::unlinkat(from.0, from.1, AtFlags::empty())
                         .map_err(map_errno);
                 }
-                // SELinux answers `ACCESS` to Android apps, which may not create hard links.
-                Err(Errno::PERM | Errno::ACCESS | Errno::OPNOTSUPP | Errno::MLINK) => {}
+                // SELinux answers `ACCESS` to Android apps, which may not create hard links, and a
+                // FUSE filesystem without them answers `NOSYS`.
+                Err(
+                    Errno::PERM | Errno::ACCESS | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK,
+                ) => {}
                 Err(errno) => return Err(map_errno(errno)),
             }
         }
