@@ -14,7 +14,6 @@ you.
 
 import argparse
 import re
-import shutil
 from pathlib import Path
 
 
@@ -47,7 +46,6 @@ def main() -> None:
             target = args.out / directory.name / template.name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(fill(template.read_text(), args.version, sums))
-            shutil.copymode(template, target)
             print(target)
 
 

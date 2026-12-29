@@ -31,12 +31,9 @@ let
       ];
     }).config;
 
-  agents = lib.mapAttrs (_: agent: lib.filterAttrs (_: value: value != null) agent.config) {
-    inherit (home.launchd.agents) syncroh syncroh-tray;
-  };
   support = "Library/Application Support/syncroh";
   cfg = home.services.syncroh;
-  exits = lib.filterAttrs (_: value: value != null);
+  withoutNulls = lib.filterAttrs (_: value: value != null);
 
   expected = {
     syncroh = {
@@ -61,7 +58,12 @@ let
       EnvironmentVariables.PATH = "${cfg.package}/bin:/usr/bin:/bin:/usr/sbin:/sbin";
     };
   };
-  actual = lib.mapAttrs (_: agent: agent // { KeepAlive = exits agent.KeepAlive; }) agents;
+  actual =
+    lib.mapAttrs
+      (_: agent: withoutNulls agent.config // { KeepAlive = withoutNulls agent.config.KeepAlive; })
+      {
+        inherit (home.launchd.agents) syncroh syncroh-tray;
+      };
 in
 assert lib.assertMsg (
   actual == expected

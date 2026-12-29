@@ -25,6 +25,7 @@ WORDS = "abandon " * 23 + "art"
 UNINSTALL = rf"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}"
 PROGRAMS = ["syncroh.exe", "syncroh-background.exe", "syncroh-tray.exe"]
 WINDOWS = os.name == "nt"
+STARTER = [] if WINDOWS else ["wine"]
 
 
 def run(*command, check=True, timeout=120):
@@ -33,7 +34,7 @@ def run(*command, check=True, timeout=120):
     log = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / f"installer-test-{os.getpid()}.log"
     with open(log, "w+b") as out:
         code = subprocess.run(
-            ([] if WINDOWS else ["wine"]) + command,
+            STARTER + command,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -49,7 +50,7 @@ def run(*command, check=True, timeout=120):
 
 def start(*command):
     return subprocess.Popen(
-        ([] if WINDOWS else ["wine"]) + [str(part) for part in command],
+        STARTER + [str(part) for part in command],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -126,10 +127,11 @@ def main(old, new):
     config, state = rf"{data}\syncroh\config\syncroh.toml", rf"{data}\syncroh\data"
     photos = rf"{data}\syncroh-test-photos"
     assert not local(rf"{data}\syncroh").exists(), "there is a syncroh already"
-    path_before = registry(r"HKCU\Environment", "Path")
 
     def path():
         return registry(r"HKCU\Environment", "Path")
+
+    path_before = path()
 
     def uninstall(*options):
         run(rf"{programs}\uninstall.exe", "/S", *options)

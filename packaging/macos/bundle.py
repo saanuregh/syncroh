@@ -3,7 +3,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Puts the built programs into `Syncroh.app`. It runs on any system.
+"""Puts the built programs into `Syncroh.app`. Without `--sign` it runs on any system.
 
     nix build .#icons
     packaging/macos/bundle.py --bin-dir target/release --icon result/syncroh.icns --out dist
@@ -12,6 +12,7 @@
 import argparse
 import plistlib
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -45,10 +46,22 @@ def bundle(bin_dir: Path, icon: Path, out: Path) -> Path:
     return app
 
 
+def sign(app: Path) -> None:
+    """Signs without an identity: Macs with an Apple chip run nothing unsigned. Signing with an
+    Apple account and notarizing replace it here once there is an account."""
+    for part in [app / "Contents/MacOS/syncroh", app]:
+        subprocess.run(["codesign", "--force", "-s", "-", part], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Put the built programs into Syncroh.app")
     parser.add_argument("--bin-dir", type=Path, required=True, help="has syncroh and syncroh-tray")
     parser.add_argument("--icon", type=Path, required=True, help="syncroh.icns")
     parser.add_argument("--out", type=Path, required=True, help="gets Syncroh.app")
+    parser.add_argument("--sign", action="store_true", help="sign without an identity, on macOS")
     args = parser.parse_args()
-    print(bundle(args.bin_dir, args.icon, args.out))
+    app = bundle(args.bin_dir, args.icon, args.out)
+    if args.sign:
+        sign(app)
+    print(app)

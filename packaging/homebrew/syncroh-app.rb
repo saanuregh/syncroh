@@ -15,21 +15,26 @@ cask "syncroh-app" do
   app "Syncroh.app"
   binary "#{appdir}/Syncroh.app/Contents/MacOS/syncroh"
 
-  uninstall launchctl: [
-              "io.github.saanuregh.syncroh.daemon",
-              "io.github.saanuregh.syncroh.tray",
-            ],
-            quit:      "io.github.saanuregh.syncroh",
-            delete:    [
-              "~/Library/LaunchAgents/io.github.saanuregh.syncroh.daemon.plist",
-              "~/Library/LaunchAgents/io.github.saanuregh.syncroh.tray.plist",
-            ]
+  # Homebrew does this before an upgrade too, so the agents that start syncroh at login must not
+  # be in it: nothing would put them back.
+  uninstall quit: "io.github.saanuregh.syncroh"
 
   # Also the config, the index and a key kept in a file; a key in the Keychain stays.
-  zap trash: "~/Library/Application Support/syncroh"
+  zap launchctl: [
+        "io.github.saanuregh.syncroh.daemon",
+        "io.github.saanuregh.syncroh.tray",
+      ],
+      delete:    [
+        "~/Library/LaunchAgents/io.github.saanuregh.syncroh.daemon.plist",
+        "~/Library/LaunchAgents/io.github.saanuregh.syncroh.tray.plist",
+      ],
+      trash:     "~/Library/Application Support/syncroh"
 
   caveats <<~EOS
     Syncroh.app is not signed by Apple yet, so macOS blocks it the first time. Open it once,
     then allow it in System Settings > Privacy & Security.
+
+    Before you uninstall it, run `syncroh service uninstall` and untick "Start at login" in the
+    icon's menu.
   EOS
 end

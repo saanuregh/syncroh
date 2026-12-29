@@ -120,15 +120,10 @@ jobs:
           name: assets
           path: assets
       - run: cargo build --locked --release --target "$TARGET" -p syncroh -p syncroh-tray
-      # `-s -` signs without an identity: Macs with an Apple chip run nothing unsigned. Signing
-      # with an Apple account and notarizing replace it here once there is an account.
       - name: Make Syncroh.app
         run: |
           mkdir dist
-          python3 packaging/macos/bundle.py --bin-dir "target/$TARGET/release" --icon assets/syncroh.icns --out .
-          codesign --force -s - Syncroh.app/Contents/MacOS/syncroh
-          codesign --force -s - Syncroh.app
-          codesign --verify --deep --strict Syncroh.app
+          python3 packaging/macos/bundle.py --bin-dir "target/$TARGET/release" --icon assets/syncroh.icns --out . --sign
           ditto -c -k --keepParent Syncroh.app "dist/syncroh-app-$VERSION-$ARCH-macos.zip"
       - run: tar -czf "dist/syncroh-$VERSION-$ARCH-macos.tar.gz" -C "$PWD" LICENSE README.md -C "$PWD/target/$TARGET/release" syncroh
       - name: Start the app
@@ -243,8 +238,8 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Build and sign the APK
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_BASE64: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEYSTORE: ${{ runner.temp }}/release.keystore
           PUBLISH: ${{ needs.version.outputs.publish }}
           VERSION: ${{ needs.version.outputs.version }}
