@@ -14,15 +14,28 @@ pictures of the screens and the log.
 import argparse
 import pathlib
 import re
-import shlex
 import shutil
 import subprocess
 import sys
 import time
 
 from device import (
-    APP, HOME, PROGRAMS, Computer, Failed, Phone, adb, allow, allow_files, become_root, configure, eventually, install,
-    link_of, shell, show_code,
+    APP,
+    HOME,
+    PROGRAMS,
+    Computer,
+    Failed,
+    Phone,
+    adb,
+    allow,
+    allow_files,
+    become_root,
+    configure,
+    eventually,
+    install,
+    link_of,
+    shell,
+    show_code,
 )
 
 SHARED = "/sdcard/syncroh-test"
@@ -76,7 +89,10 @@ def join_and_sync(phone: Phone, computer: Computer) -> None:
     computer.write("hello.txt", "hello phone")
     phone.press("Type the 12 words")
     phone.press("The 12 words of the invite")
-    shell(f"input text {shlex.quote(link_of(computer.invite("phone")))}")
+    link = link_of(computer.invite("phone"))
+    phone.type(link)
+    # The field still grows, and moves the button.
+    phone.see(link)
     phone.press("Join")
     phone.see("Shared with this phone")
     phone.picture("offered")
@@ -289,7 +305,7 @@ def scan(phone: Phone, computer: Computer) -> None:
     # A new one: the folders in the list do not answer `input tap` on API 30.
     phone.press("Create new folder")
     phone.see("OK")
-    shell("input text picked")
+    phone.type("picked")
     phone.press("OK")
     eventually("the folder opens", lambda: not phone.find("DCIM"))
     phone.press("Use this folder")

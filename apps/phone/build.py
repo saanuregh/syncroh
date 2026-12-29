@@ -107,6 +107,8 @@ def check_versions(target: str) -> None:
     system, triple = ("ios", "aarch64-apple-ios") if target.startswith("ios") else ("android", "aarch64-linux-android")
     ours = {(package["name"], package["version"])
             for package in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
+    # What starts an iOS app, which only the finished app has.
+    ours |= {("nsh-ios-app", version) for name, version in ours if name == "nsh-platform-ios"}
     [workspace] = [path.parent for path in (HERE / ".nsh").glob("rust*/Cargo.lock")]
     tree = subprocess.run(
         ["cargo", "tree", "--locked", "--package", f"nsh-app-syncroh-phone-app-rust-{system}", "--edges", "normal,build",

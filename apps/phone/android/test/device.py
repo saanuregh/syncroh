@@ -4,6 +4,7 @@
 """What the device tests are written with: the emulator, the app on it, and another device of the
 cluster."""
 
+import html
 import os
 import pathlib
 import re
@@ -150,7 +151,7 @@ class Phone:
         found = None
         for node in re.findall(r"<node [^>]*>", self.screen()):
             words = re.findall(r'(?:text|content-desc)="([^"]*)"', node)
-            if text.lower() in (word.replace("&#10;", "\n").lower() for word in words):
+            if text.lower() in (html.unescape(word).lower() for word in words):
                 left, top, right, bottom = map(int, re.findall(r"\d+", re.search(r'bounds="([^"]*)"', node)[1]))
                 found = ((left + right) // 2, (top + bottom) // 2)
         return found
@@ -161,6 +162,12 @@ class Phone:
     def press(self, text: str) -> None:
         x, y = self.see(text)
         shell(f"input tap {x} {y}")
+
+    def type(self, text: str) -> None:
+        # All keys of one `input text` carry the time it began, and Android drops keys older than
+        # ten seconds: a slow emulator loses the end of a long text.
+        for start in range(0, len(text), 30):
+            shell(f"input text {shlex.quote(text[start : start + 30])}")
 
     def back(self) -> None:
         shell("input keyevent BACK")
