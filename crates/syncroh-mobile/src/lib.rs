@@ -15,6 +15,7 @@ mod app;
 mod error;
 mod logging;
 mod overview;
+pub mod phone;
 mod run_conditions;
 mod vault;
 

@@ -326,14 +326,18 @@ impl Drop for SyncApp {
     }
 }
 
+/// The engine's threads.
+pub(crate) fn runtime() -> Result<&'static Runtime, AppError> {
+    RUNTIME
+        .as_ref()
+        .map_err(|error| AppError::new(format!("starting the engine's threads: {error}")))
+}
+
 /// Runs `work` on the engine's runtime to its end, even if the caller gives up on it.
 async fn on_engine<T: Send + 'static>(
     work: impl Future<Output = Result<T, AppError>> + Send + 'static,
 ) -> Result<T, AppError> {
-    let runtime = RUNTIME
-        .as_ref()
-        .map_err(|error| AppError::new(format!("starting the engine's threads: {error}")))?;
-    runtime
+    runtime()?
         .spawn(work)
         .await
         .unwrap_or_else(|error| Err(AppError::new(format!("syncroh failed: {error}"))))

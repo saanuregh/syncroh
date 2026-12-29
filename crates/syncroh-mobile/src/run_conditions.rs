@@ -4,6 +4,8 @@
 
 //! When a phone may sync, decided the same way in both apps.
 
+use serde::{Deserialize, Serialize};
+
 /// How the phone reaches the network now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum NetworkKind {
@@ -32,7 +34,8 @@ pub struct DeviceConditions {
 }
 
 /// What the user allows. `defaultRunSettings` has the values for a new installation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(default)]
 pub struct RunSettings {
     /// Never on cellular data.
     pub only_wifi: bool,
