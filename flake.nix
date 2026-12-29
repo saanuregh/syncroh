@@ -24,12 +24,15 @@
       ...
     }:
     let
-      systems = [
+      # The VM checks and the cross and Android shells need Linux.
+      linuxSystems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems =
-        f:
+      # nixpkgs no longer supports Macs with an Intel processor.
+      allSystems = linuxSystems ++ [ "aarch64-darwin" ];
+      forSystems =
+        systems: f:
         nixpkgs.lib.genAttrs systems (
           system:
           f (
@@ -39,6 +42,7 @@
             }
           )
         );
+      forAllSystems = forSystems allSystems;
       setup =
         pkgs:
         let
@@ -124,20 +128,59 @@
                   android_sdk.accept_license = true;
                 };
               };
-              sdk = sdkPkgs.androidenv.composeAndroidPackages { includeNDK = true; };
-              ndk = "${sdk.ndk-bundle}/libexec/android-sdk/ndk-bundle";
+              buildTools = "37.0.0";
+              versions = {
+                buildToolsVersions = [ buildTools ];
+                includeNDK = true;
+              };
+              shell =
+                sdk: extra:
+                let
+                  root = "${sdk.androidsdk}/libexec/android-sdk";
+                in
+                pkgs.mkShell (
+                  {
+                    packages = [
+                      (toolchain.override {
+                        targets = [
+                          "aarch64-linux-android"
+                          "x86_64-linux-android"
+                        ];
+                      })
+                      pkgs.cargo-ndk
+                      pkgs.jdk21_headless
+                      pkgs.python3
+                      sdk.androidsdk
+                    ];
+                    ANDROID_HOME = root;
+                    ANDROID_NDK_HOME = "${root}/ndk/${sdk.ndk-bundle.version}";
+                    JAVA_HOME = pkgs.jdk21_headless.home;
+                    # The aapt2 that Gradle downloads does not run on NixOS.
+                    GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${buildTools}/aapt2";
+                  }
+                  // extra
+                );
             in
-            pkgs.mkShell {
-              packages = [
-                (toolchain.override {
-                  targets = [
-                    "aarch64-linux-android"
-                    "x86_64-linux-android"
+            {
+              build = shell (sdkPkgs.androidenv.composeAndroidPackages (
+                versions // { platformVersions = [ "37.2" ]; }
+              )) { };
+              # `apps/android/emulator.py` starts these.
+              emulator = shell (sdkPkgs.androidenv.composeAndroidPackages (
+                versions
+                // {
+                  platformVersions = [
+                    "30"
+                    "36"
+                    "37.0"
+                    "37.2"
                   ];
-                })
-                pkgs.cargo-ndk
-              ];
-              ANDROID_NDK_HOME = ndk;
+                  includeEmulator = true;
+                  includeSystemImages = true;
+                  systemImageTypes = [ "default" ];
+                  abiVersions = [ "x86_64" ];
+                }
+              )) { };
             };
         in
         {
@@ -157,7 +200,7 @@
               inherit cargoArtifacts;
               cargoExtraArgs = "--locked -p syncroh-tray";
               doCheck = false;
-              postInstall = ''
+              postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 install -D -m 644 -t $out/share/applications ${./packaging/linux}/*.desktop
                 install -D -m 644 -t $out/share/icons/hicolor/scalable/apps ${./packaging/linux}/*.svg
               '';
@@ -174,6 +217,11 @@
         {
           syncroh = s.syncroh;
           syncroh-tray = s.syncroh-tray;
+          icons = pkgs.callPackage ./nix/icons.nix { };
+          windows-resources = pkgs.callPackage ./nix/windows-resources.nix {
+            icons = self.packages.${pkgs.stdenv.hostPlatform.system}.icons;
+            inherit ((pkgs.lib.importTOML ./Cargo.toml).workspace.package) version;
+          };
           default = s.syncroh;
         }
       );
@@ -236,14 +284,17 @@
           { lib, pkgs, ... }:
           {
             imports = [ ./nix/hm-module.nix ];
-            services.syncroh.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+            services.syncroh = {
+              package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
+              tray.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh-tray;
+            };
           };
         default = self.homeManagerModules.syncroh;
       };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
 
-      checks = forAllSystems (pkgs: {
+      checks = forSystems linuxSystems (pkgs: {
         syncroh-two-nodes = import ./nix/vm-test.nix {
           inherit pkgs;
           module = self.nixosModules.syncroh;
@@ -274,6 +325,10 @@
           homeManager = home-manager.nixosModules.home-manager;
           module = self.homeManagerModules.syncroh;
         };
+        syncroh-home-macos = import ./nix/home-macos.nix {
+          inherit pkgs nixpkgs home-manager;
+          module = self.homeManagerModules.syncroh;
+        };
         syncroh-service = import ./nix/vm-service.nix {
           inherit pkgs;
           package = self.packages.${pkgs.stdenv.hostPlatform.system}.syncroh;
@@ -294,8 +349,11 @@
           default = pkgs.mkShell {
             packages = [ s.toolchain ];
           };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           cross = s.cross.shell;
-          android = s.android;
+          android = s.android.build;
+          android-emulator = s.android.emulator;
         }
       );
     };

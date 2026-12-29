@@ -8,10 +8,7 @@
 }:
 let
   inherit (import ./test-identities.nix { inherit (pkgs) lib; }) words;
-  host = pkgs.writeShellScriptBin "tray-host" ''
-    exec ${pkgs.python3.withPackages (ps: [ ps.dbus-next ])}/bin/python3 \
-      ${../crates/syncroh-tray/tests/tray_host.py} "$@"
-  '';
+  host = import ./tray-host.nix { inherit pkgs; };
   opener = pkgs.writeShellScriptBin "xdg-open" ''
     echo "$1" >>"$HOME/opened"
   '';
