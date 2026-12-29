@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- bundle.py adds the version. LSUIElement: no icon in the Dock and no menu bar. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.saanuregh.syncroh</string>
+	<key>CFBundleName</key>
+	<string>Syncroh</string>
+	<key>CFBundleDisplayName</key>
+	<string>Syncroh</string>
+	<key>CFBundleExecutable</key>
+	<string>syncroh-tray</string>
+	<key>CFBundleIconFile</key>
+	<string>syncroh</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Licensed under MPL-2.0</string>
+</dict>
+</plist>

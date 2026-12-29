@@ -54,6 +54,33 @@ jobs:
         env:
           SYNCROH_TEST_LOGON_TASK: "1"
 
+  # Bundles the menu bar app and opens it. `-s -` signs without an identity.
+  macos-app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: -D warnings
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix build .#icons
+      - run: cargo build --locked -p syncroh -p syncroh-tray
+      - run: |
+          python3 packaging/macos/bundle.py --bin-dir target/debug --icon result/syncroh.icns --out .
+          codesign --force -s - Syncroh.app/Contents/MacOS/syncroh
+          codesign --force -s - Syncroh.app
+          codesign --verify --deep --strict Syncroh.app
+          plutil -lint Syncroh.app/Contents/Info.plist
+      - run: python3 packaging/macos/test_app.py Syncroh.app
+
+  # The packages the Home Manager module uses on macOS.
+  macos-nix:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix build --print-build-logs .#syncroh .#syncroh-tray
+
   # Compiles the engine for phones; ubuntu runners carry an Android NDK. Nothing runs there yet.
   android:
     runs-on: ubuntu-latest
