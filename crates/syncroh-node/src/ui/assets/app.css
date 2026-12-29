@@ -244,5 +244,7 @@ pre.spec { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-r
   .fp { grid-template-columns: repeat(4, max-content); }
   .facts, .facts.wide { grid-template-columns: minmax(0, 1fr); gap: 0; } .facts dd { margin-bottom: 8px; }
 }
+/* Touch screens: no keys to press. */
+@media (hover: none) and (pointer: coarse) { kbd, .keys { display: none !important; } .cmd .lo { display: inline !important; } }
 @media (pointer: coarse) { td, .paths li { padding-block: 9px; } .btn, .side a { padding-block: 7px; } }
 @media (prefers-reduced-motion: reduce) { *, *::after { transition: none !important; animation: none !important; } }

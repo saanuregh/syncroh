@@ -68,6 +68,9 @@ sudo ln -s /Applications/Syncroh.app/Contents/MacOS/syncroh /usr/local/bin/syncr
   `uninstall.exe /S`. Exit code 2 means a syncroh program was in the way.
 - The zip has the same programs without an installer.
 
+**Android** (11 or later, 64-bit ARM). Install the APK from the releases page, or let
+[Obtainium](https://obtainium.imranr.dev) keep it up to date. See [Android](#android) below.
+
 ## Quick start (two machines, CLI)
 
 On the first machine:
@@ -151,6 +154,26 @@ syncroh-tray                # give it the --config, --state-dir and --socket the
 - GNOME shows tray icons only with the AppIndicator extension. Without a tray, `syncroh-tray --open`,
   which is also the entry in the applications menu, opens the web UI.
 - On macOS and Windows it is not tried out by hand yet.
+
+### Android
+
+The app runs the same engine as the daemon. A phone joins a cluster made on a computer, then syncs the
+folders shared with it:
+
+1. Allow access to files, and also notifications, the local network and no battery limits if you want
+   what the app says about each.
+2. On a computer run `syncroh device invite phone --folder photos`, and scan the code in the app.
+3. Tap `Add` beside the folder and choose where it goes.
+
+- It syncs only on Wi-Fi, not on metered networks and not in battery saver. The settings change that.
+  On mobile data an idle connection alone costs about 1.4 GB a month.
+- While it waits, the engine is stopped. `Sync now` runs it once whatever the settings say.
+- It starts with the phone and shows one quiet notification, which Android requires. Some makers stop
+  background apps anyway; [dontkillmyapp.com](https://dontkillmyapp.com) says what to change.
+- `Manage` opens the web UI for devices, conflicts, trash and held deletes.
+- Android's shared storage has no exec bits and no symlinks. Exec bits stay as the other devices set
+  them; symlinks are listed, not created.
+- It is new and was tried only on emulators so far.
 
 ### Without an invite
 
@@ -404,6 +427,10 @@ nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links:
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
   RUSTFLAGS='-D warnings' nix develop .#cross -c cargo check --locked --workspace --all-targets --target $t
 done
+# the Android app, and its tests on an emulator that is gone afterwards (needs /dev/kvm)
+nix develop .#android -c apps/android/gradlew --project-dir apps/android :app:testDebugUnitTest :app:lintRelease
+nix develop .#android-emulator -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest
+nix develop .#android-emulator -c apps/android/emulator.py --api 37.0 -- apps/android/device_test.py
 # cargo check for Android phones and emulators
 RUSTFLAGS='-D warnings' nix develop .#android -c cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node -p syncroh-mobile
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
@@ -418,6 +445,10 @@ attestations, which GitHub offers only for public repositories on most plans. Yo
 
 - Linux programs are built in the `manylinux_2_28` image: they need glibc 2.28 or later and no other
   library. `packaging/linux/archive.py` checks that.
+- An APK needs your signing key in the repository secrets `ANDROID_KEYSTORE_BASE64` and
+  `ANDROID_KEYSTORE_PASSWORD`; without them a release has none. Make it once and keep a copy offline,
+  because Android accepts updates only with the same key:
+  `keytool -genkeypair -keystore release.keystore -alias syncroh -keyalg RSA -keysize 4096 -validity 20000`.
 - The run's artifact `package-managers` holds the Homebrew and winget files with the version and the
   checksums filled in (`packaging/fill.py`). Copy `syncroh-app.rb` into `Casks/` and `syncroh.rb`
   (the command only) into `Formula/` of your tap; both install the `syncroh` command, so people pick

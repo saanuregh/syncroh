@@ -246,6 +246,20 @@ sends anything. Key files and the state directory carry access lists for the use
 directories); a key file others can read is refused. SYSTEM and Administrators are trusted as root is
 on Unix: they can take over any file.
 
+### Phones
+
+- The Android app runs the engine in its own process. Its key is encrypted with an AES-256 key that
+  stays in the phone's secure hardware, where there is one, and needs no unlock, because syncing starts
+  with the phone. A key that cannot be read stops the engine; it never becomes a new device.
+- Settings, state and key are excluded from backups and from the transfer to a new phone, since two
+  phones with one key are a cloned identity.
+- Synced folders lie in shared storage, so every app with access to all files can read and change
+  them, as every program of the user can on a computer. The app itself needs that access. Without it
+  Android hides files from the app, which would look deleted, so the engine does not run then.
+- The web UI listens on a random loopback port. Other apps can reach the port but cannot sign in; the
+  app's own web view gets a one-use login link.
+- An invite link pasted from the clipboard is removed from it.
+
 ### New devices joining
 
 A new device trusts only the root fingerprint (and, after a rotation, the cluster ID) in its

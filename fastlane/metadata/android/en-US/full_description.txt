@@ -1,0 +1,10 @@
+syncroh keeps folders the same on your own devices. They sync directly with each other, without an account or a server that holds your files.
+
+* Connections are encrypted and authenticated with post-quantum cryptography (ML-KEM-1024 and ML-DSA-87).
+* Deleted and replaced files go to a trash folder. Edits on two devices at once make a conflict copy. Large deletes wait until you confirm them.
+* Only changed parts of a file are sent.
+* It runs on Wi-Fi only unless you allow more, and stops in battery saver.
+
+You need a computer with syncroh (Linux, macOS or Windows) to create the cluster. The phone joins it with a QR code.
+
+Permissions: access to all files, to sync the folders you choose; the local network, to reach your devices directly; notifications; and an exemption from battery limits, to sync while the phone sleeps.
