@@ -2,14 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What the Android and iOS apps call: the engine of `syncroh-node`, in the app's process.
+//! The phone app without its screens: the engine of `syncroh-node` in the app's process.
 //!
-//! [`SyncApp`] runs one node and answers through the API handlers the CLI and the web UI use,
-//! so a phone behaves like every other device. Whatever both apps must decide the same way
-//! ([`run_decision`], the words of an [`Overview`]) is decided here or in the engine; the apps
-//! hold screens and calls to their system. Doc comments become the Kotlin and Swift docs, so
-//! they are written for the developers of the apps and use the names seen there, `syncOnce` for
-//! `sync_once`.
+//! [`SyncApp`] runs one node and answers through the API handlers the CLI and the web UI use, so a
+//! phone behaves like every other device. [`phone`] decides when it runs. `apps/phone` has the
+//! screens and the calls to Android and iOS.
 
 mod app;
 mod error;
@@ -19,16 +16,10 @@ pub mod phone;
 mod run_conditions;
 mod vault;
 
-#[cfg(target_os = "android")]
-mod android;
-
-pub use app::{JoinStep, StartOptions, SyncApp, suggested_device_name};
+pub use app::{JoinStep, StartOptions, SyncApp};
 pub use error::AppError;
 pub use logging::{init_logging, log_dir};
-pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, OverviewListener, SyncState};
-pub use run_conditions::{
-    DeviceConditions, NetworkKind, RunDecision, RunSettings, default_run_settings, run_decision,
-};
+pub use overview::OverviewListener;
+pub use run_conditions::{NetworkKind, RunSettings};
+pub use syncroh_node::api::{FolderOverview, Health, Need, NeedKind, Overview, State};
 pub use vault::{KeyVault, VaultError};
-
-uniffi::setup_scaffolding!();

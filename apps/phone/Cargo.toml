@@ -1,0 +1,37 @@
+[package]
+name = "syncroh-phone"
+description = "The app for Android and iOS: the screens, and what each system needs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The functions that Java calls need `unsafe`; the rest of the workspace denies it.
+[lints.rust]
+unsafe_code = "allow"
+
+[dependencies]
+nsh-base.workspace = true
+nsh-core.workspace = true
+syncroh-mobile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context.workspace = true
+nsh-platform-android.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+iroh.workspace = true
+nsh-engine.workspace = true
+nsh-testing.workspace = true
+syncroh-node.workspace = true
+tempfile.workspace = true
+
+[package.metadata.nsh.android]
+# Made by `build.py` from `android/`.
+libraries = ["../../target/phone/android-part.aar"]

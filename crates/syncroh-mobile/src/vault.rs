@@ -13,13 +13,12 @@ use keyring_core::api::{Credential, CredentialApi, CredentialStoreApi};
 use keyring_core::{Entry, Error, Result};
 use zeroize::Zeroizing;
 
-/// Keeps this device's secret key. The app implements it: on Android with a file encrypted by
+/// Keeps this device's secret key. The app has one for each system: on Android with a file encrypted by
 /// a Keystore key, on iOS with a Keychain item readable after the first unlock and never
 /// synced or restored to another device.
 ///
 /// There is one secret per app. Whoever has it is this device, so it must not reach a backup.
 /// Both methods are called from a background thread and may block.
-#[uniffi::export(with_foreign)]
 pub trait KeyVault: Send + Sync {
     /// The bytes last given to `store`, or nothing if `store` was never called. Any trouble,
     /// such as a locked phone or a ciphertext that does not decrypt, must be an error: with
@@ -27,24 +26,13 @@ pub trait KeyVault: Send + Sync {
     fn load(&self) -> std::result::Result<Option<Vec<u8>>, VaultError>;
 
     /// Keeps `secret` durably before it returns, replacing what was there.
-    fn store(&self, secret: Vec<u8>) -> std::result::Result<(), VaultError>;
+    fn store(&self, secret: &[u8]) -> std::result::Result<(), VaultError>;
 }
 
-/// Why a `KeyVault` could not do its work.
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-pub enum VaultError {
-    /// `reason` is shown to the user after "cannot read the device key".
-    #[error("{reason}")]
-    Unavailable { reason: String },
-}
-
-impl From<uniffi::UnexpectedUniFFICallbackError> for VaultError {
-    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> VaultError {
-        VaultError::Unavailable {
-            reason: error.reason,
-        }
-    }
-}
+/// Why a [`KeyVault`] could not do its work, shown to the user after "cannot read the device key".
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct VaultError(pub String);
 
 /// A [`KeyVault`] as a credential store with a single entry.
 ///
@@ -86,9 +74,8 @@ fn failed(error: VaultError) -> Error {
 }
 
 impl CredentialApi for VaultCredential {
-    // The copy belongs to UniFFI, which cannot wipe what it passes to Kotlin or Swift.
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
-        self.0.store(secret.to_vec()).map_err(failed)
+        self.0.store(secret).map_err(failed)
     }
 
     /// The engine wipes what this returns.

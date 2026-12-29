@@ -1,0 +1,26 @@
+{
+  "name": "syncroh",
+  "id": "io.github.saanuregh.syncroh",
+  "rust": ".",
+  "root": "App",
+  "theme": "theme.json",
+  "appearance": "system",
+  "icon": {
+    "android": {
+      "foreground": "../../target/phone/icon.png",
+      "background": "#2a51c7",
+      "monochrome": "../../target/phone/icon.png"
+    }
+  },
+  "capabilities": {
+    "webview": { "hosts": ["127.0.0.1"] },
+    "clipboard": true
+  },
+  "android": {
+    "minSdk": 30,
+    "targetSdk": 37,
+    "allowBackup": false,
+    "usesCleartextTraffic": true,
+    "launchScreen": { "background": { "light": "#f6f7f9", "dark": "#14161b" } }
+  }
+}

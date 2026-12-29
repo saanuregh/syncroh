@@ -22,15 +22,13 @@ struct Vault(Mutex<Option<Vec<u8>>>, Mutex<bool>);
 impl KeyVault for Vault {
     fn load(&self) -> Result<Option<Vec<u8>>, VaultError> {
         if *self.1.lock().unwrap() {
-            return Err(VaultError::Unavailable {
-                reason: "the phone is locked".to_owned(),
-            });
+            return Err(VaultError("the phone is locked".to_owned()));
         }
         Ok(self.0.lock().unwrap().clone())
     }
 
-    fn store(&self, secret: Vec<u8>) -> Result<(), VaultError> {
-        *self.0.lock().unwrap() = Some(secret);
+    fn store(&self, secret: &[u8]) -> Result<(), VaultError> {
+        *self.0.lock().unwrap() = Some(secret.to_vec());
         Ok(())
     }
 }
@@ -137,7 +135,7 @@ impl Setup {
     async fn waits(&self, reason: &str) {
         self.wait(
             reason,
-            |now| matches!(now, EngineState::Waiting(text) if text == reason),
+            |now| matches!(now, EngineState::Waiting(text) if *text == reason),
         )
         .await;
     }
@@ -147,7 +145,7 @@ impl Setup {
 async fn the_engine_runs_while_the_phone_and_the_user_allow_it() {
     let setup = setup(ON_WIFI);
     let (phone, system) = (&setup.phone, &setup.system);
-    setup.waits("Syncing is switched off.").await;
+    setup.waits("Syncing is switched off").await;
     phone.change(|choices| choices.set_up = true);
     setup.runs().await;
     system
@@ -174,7 +172,7 @@ async fn the_engine_runs_while_the_phone_and_the_user_allow_it() {
         battery_saver: true,
         ..ON_WIFI
     });
-    setup.waits("Waiting until battery saver is off.").await;
+    setup.waits("Waiting until battery saver is off").await;
     let mut shown = system.shown.subscribe();
     let title = |status: &Option<Status>| status.as_ref().map(|status| status.title.clone());
     timeout(
@@ -191,10 +189,10 @@ async fn the_engine_runs_while_the_phone_and_the_user_allow_it() {
     let needed = phone.needed();
     setup.runs().await;
     drop(needed);
-    setup.waits("Waiting until battery saver is off.").await;
+    setup.waits("Waiting until battery saver is off").await;
 
     phone.change(|choices| choices.switched_on = false);
-    setup.waits("Syncing is switched off.").await;
+    setup.waits("Syncing is switched off").await;
     system
         .background
         .subscribe()

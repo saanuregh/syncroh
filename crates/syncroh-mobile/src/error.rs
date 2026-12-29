@@ -8,8 +8,7 @@ use syncroh_node::api::ApiError;
 use syncroh_node::text::error_chain;
 
 /// Why a call failed. The message is a full sentence or two from the engine, fit to show.
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
+#[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("{0}")]
     Failed(String),

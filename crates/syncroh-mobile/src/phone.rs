@@ -27,10 +27,11 @@ pub use system::{AWAKE_LIMIT, Allowed, Conditions, System};
 
 use crate::app::{StartOptions, SyncApp, runtime, suggested_device_name};
 use crate::error::AppError;
-use crate::overview::{Health, Overview, OverviewListener};
-use crate::run_conditions::{DeviceConditions, RunDecision, run_decision};
+use crate::overview::OverviewListener;
+use crate::run_conditions::{DeviceConditions, wait_reason};
 use joining::Joining;
 use settings::Settings;
+use syncroh_node::api::{Health, Overview};
 
 /// Wi-Fi often comes back at once, as when the phone changes access points.
 const BEFORE_STOP: Duration = Duration::from_secs(5);
@@ -44,7 +45,7 @@ const MESSAGES: usize = 8;
 #[derive(Clone)]
 pub enum EngineState {
     /// Stopped until a condition of the phone or the user changes; the text says which.
-    Waiting(String),
+    Waiting(&'static str),
     /// Stopped because the user has not given access to files, or took it back.
     NoFilesAccess,
     Starting,
@@ -57,7 +58,7 @@ pub enum EngineState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Wish {
     Run { local_network: bool },
-    Wait(String),
+    Wait(&'static str),
     NoFilesAccess,
 }
 
@@ -227,11 +228,11 @@ impl Phone {
             switched_on: choices.background(),
             needed_now: *self.needs.borrow() > 0,
         };
-        match run_decision(conditions, choices.run) {
-            RunDecision::Run => Wish::Run {
+        match wait_reason(conditions, choices.run) {
+            None => Wish::Run {
                 local_network: allowed.local_network,
             },
-            RunDecision::Wait { text } => Wish::Wait(text),
+            Some(reason) => Wish::Wait(reason.text()),
         }
     }
 
@@ -305,7 +306,7 @@ impl Phone {
                         .await
                         .is_ok();
                 if !back {
-                    self.stop_engine(EngineState::Waiting(text.clone())).await;
+                    self.stop_engine(EngineState::Waiting(text)).await;
                 }
             }
             Wish::NoFilesAccess => self.stop_engine(EngineState::NoFilesAccess).await,
@@ -319,20 +320,16 @@ impl Phone {
             self.system.hear_local_network(true);
         }
         let home = self.system.home().join("syncroh");
-        let home = home.to_string_lossy().into_owned();
         let options = StartOptions {
-            device_name: suggested_device_name(self.system.phone_name()),
+            device_name: suggested_device_name(&self.system.phone_name()),
             config_dir: home.clone(),
             state_dir: home,
-            folder_base: self
-                .system
-                .folder_base()
-                .map(|base| base.to_string_lossy().into_owned()),
+            folder_base: self.system.folder_base(),
             watch_files: self.system.watch_files(),
             local_discovery: local_network,
         };
         let listener = Arc::new(Listener(Arc::downgrade(self)));
-        match SyncApp::start_with(options, self.system.vault(), listener, |_| {}).await {
+        match SyncApp::start(options, self.system.vault(), listener).await {
             Ok(app) => {
                 self.engine.send_replace(EngineState::Running(app));
                 true

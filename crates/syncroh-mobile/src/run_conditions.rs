@@ -2,12 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! When a phone may sync, decided the same way in both apps.
+//! When a phone may sync, decided the same way on Android and iOS.
 
 use serde::{Deserialize, Serialize};
 
 /// How the phone reaches the network now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkKind {
     NoNetwork,
     Wifi,
@@ -18,8 +18,8 @@ pub enum NetworkKind {
 }
 
 /// What the phone's system reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct DeviceConditions {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceConditions {
     pub network: NetworkKind,
     /// Whether the system says data on this network is limited or paid for.
     pub metered: bool,
@@ -33,8 +33,9 @@ pub struct DeviceConditions {
     pub needed_now: bool,
 }
 
-/// What the user allows. `defaultRunSettings` has the values for a new installation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+/// What the user allows. The default is for a new installation: only on Wi-Fi or a cable, not on a
+/// metered network, not in battery saver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunSettings {
     /// Never on cellular data.
@@ -55,16 +56,9 @@ impl Default for RunSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum RunDecision {
-    /// Keep a `SyncApp` running.
-    Run,
-    /// Stop it, because even an idle one uses data and battery. `text` is a sentence to show.
-    Wait { text: String },
-}
-
+/// Why the engine is stopped: even an idle one uses data and battery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitReason {
+pub(crate) enum WaitReason {
     SwitchedOff,
     BatterySaver,
     NotCharging,
@@ -74,38 +68,25 @@ enum WaitReason {
 }
 
 impl WaitReason {
-    fn text(self) -> &'static str {
+    /// In words to show.
+    pub(crate) fn text(self) -> &'static str {
         match self {
-            WaitReason::SwitchedOff => "Syncing is switched off.",
-            WaitReason::BatterySaver => "Waiting until battery saver is off.",
-            WaitReason::NotCharging => "Waiting for a charger.",
-            WaitReason::NoNetwork => "Waiting for a network.",
-            WaitReason::NotWifi => "Waiting for Wi-Fi.",
-            WaitReason::Metered => "Waiting for a network without a data limit.",
+            WaitReason::SwitchedOff => "Syncing is switched off",
+            WaitReason::BatterySaver => "Waiting until battery saver is off",
+            WaitReason::NotCharging => "Waiting for a charger",
+            WaitReason::NoNetwork => "Waiting for a network",
+            WaitReason::NotWifi => "Waiting for Wi-Fi",
+            WaitReason::Metered => "Waiting for a network without a data limit",
         }
     }
 }
 
-/// The settings of a new installation: only on Wi-Fi or a cable, not on a metered network, not
-/// in battery saver.
-#[uniffi::export]
-pub fn default_run_settings() -> RunSettings {
-    RunSettings::default()
-}
-
-/// Whether to sync now. Ask again whenever a condition or a setting changes.
-#[uniffi::export]
-pub fn run_decision(conditions: DeviceConditions, settings: RunSettings) -> RunDecision {
-    match wait_reason(conditions, settings) {
-        None => RunDecision::Run,
-        Some(reason) => RunDecision::Wait {
-            text: reason.text().to_owned(),
-        },
-    }
-}
-
-/// The first reason to wait, unless the app is needed now: what the user chose, then the battery, then the network.
-fn wait_reason(conditions: DeviceConditions, settings: RunSettings) -> Option<WaitReason> {
+/// The first reason not to sync now: what the user chose, then the battery, then the network. Ask
+/// again whenever a condition or a setting changes.
+pub(crate) fn wait_reason(
+    conditions: DeviceConditions,
+    settings: RunSettings,
+) -> Option<WaitReason> {
     if conditions.needed_now {
         return None;
     }
@@ -215,11 +196,8 @@ mod tests {
             (needed, charging_only, None),
         ];
         for (conditions, settings, expected) in cases {
-            let expected = expected.map_or(RunDecision::Run, |reason| RunDecision::Wait {
-                text: reason.text().to_owned(),
-            });
             assert_eq!(
-                run_decision(conditions, settings),
+                wait_reason(conditions, settings),
                 expected,
                 "{conditions:?} {settings:?}"
             );

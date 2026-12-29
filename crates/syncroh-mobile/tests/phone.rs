@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The phone apps' engine as Kotlin and Swift use it, against a desktop node in the same
+//! The phone apps' engine against a desktop node in the same
 //! process. Endpoints are on localhost, without relays or discovery.
 
 // Phones are Unix systems, and the test's paths are theirs.
@@ -37,16 +37,14 @@ struct Vault {
 impl KeyVault for Vault {
     fn load(&self) -> Result<Option<Vec<u8>>, VaultError> {
         if *self.broken.lock().unwrap() {
-            return Err(VaultError::Unavailable {
-                reason: "the phone is locked".to_owned(),
-            });
+            return Err(VaultError("the phone is locked".to_owned()));
         }
         Ok(self.secret.lock().unwrap().clone())
     }
 
-    fn store(&self, secret: Vec<u8>) -> Result<(), VaultError> {
+    fn store(&self, secret: &[u8]) -> Result<(), VaultError> {
         self.stored.fetch_add(1, Ordering::Relaxed);
-        *self.secret.lock().unwrap() = Some(secret);
+        *self.secret.lock().unwrap() = Some(secret.to_vec());
         Ok(())
     }
 }
@@ -103,12 +101,11 @@ impl Phone {
     }
 
     fn options(&self) -> StartOptions {
-        let text = |path: PathBuf| path.to_str().unwrap().to_owned();
         StartOptions {
             device_name: "phone".to_owned(),
-            config_dir: text(self.container.join("Library/config")),
-            state_dir: text(self.state_dir()),
-            folder_base: Some(text(self.container.join("Documents"))),
+            config_dir: self.container.join("Library/config"),
+            state_dir: self.state_dir(),
+            folder_base: Some(self.container.join("Documents")),
             watch_files: false,
             local_discovery: false,
         }
@@ -256,10 +253,7 @@ async fn a_phone_joins_and_syncs_and_an_app_update_moves_its_files() {
     let shown = app.overview().await.unwrap();
     assert!(shown.offered.is_empty(), "{shown:?}");
     assert_eq!(shown.folders.len(), 1);
-    assert_eq!(
-        shown.folders[0].path,
-        phone.file("").to_str().unwrap().trim_end_matches('/')
-    );
+    assert_eq!(shown.folders[0].path, phone.file(""));
     // Only the device the cluster knows is let in, so this also shows that the key is the same.
     eventually("the folder syncs both ways again", || async {
         app.sync_once().await.unwrap();
@@ -314,9 +308,9 @@ async fn a_vault_in_trouble_never_makes_a_new_device() {
 async fn the_app_writes_its_own_settings_and_log() {
     let dir = TempDir::new().unwrap();
     let logs = dir.path().join("logs");
-    init_logging(logs.to_str().unwrap().to_owned()).unwrap();
-    init_logging("/ignored".to_owned()).unwrap();
-    assert_eq!(log_dir().unwrap(), logs.to_str().unwrap());
+    init_logging(logs.clone()).unwrap();
+    init_logging("/ignored".into()).unwrap();
+    assert_eq!(log_dir().unwrap(), logs);
 
     let phone = Phone::new(dir.path().join("app"));
     let mut options = phone.options();

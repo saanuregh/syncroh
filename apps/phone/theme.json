@@ -1,0 +1,5 @@
+{ "cssVars": {
+  "theme": { "radius": "1rem" },
+  "light": { "background": "#f6f7f9", "foreground": "#1a1f2a", "card": "#ffffff", "card-foreground": "#1a1f2a", "primary": "#2a51c7", "primary-foreground": "#ffffff", "muted": "#e9ecf1", "muted-foreground": "#4f586a", "border": "#d9dce4", "input": "#848c9e", "good": "#156c3a", "warn": "#7d5200", "warn-background": "#fbeac0", "bad": "#b0213a", "bad-background": "#fbdce1" },
+  "dark": { "background": "#14161b", "foreground": "#e1e4ea", "card": "#1b1e26", "card-foreground": "#e1e4ea", "primary": "#8fb0ff", "primary-foreground": "#10162a", "muted": "#232731", "muted-foreground": "#a3a9b8", "border": "#2a2e39", "input": "#68708a", "good": "#74d99a", "warn": "#f2c466", "warn-background": "#3a2d10", "bad": "#ff93a4", "bad-background": "#44202a" }
+} }

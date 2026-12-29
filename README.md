@@ -429,12 +429,12 @@ nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links:
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
   RUSTFLAGS='-D warnings' nix develop .#cross -c cargo check --locked --workspace --all-targets --target $t
 done
-# the Android app, and its tests on an emulator that is gone afterwards (needs /dev/kvm)
-nix develop .#android -c apps/android/gradlew --project-dir apps/android :app:testDebugUnitTest :app:lintRelease
-nix develop .#android-emulator-37 -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest
-nix develop .#android-emulator-37 -c apps/android/emulator.py apps/android/device_test.py   # also -30, -36
-# cargo check for Android phones and emulators
-RUSTFLAGS='-D warnings' nix develop .#android -c cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node -p syncroh-mobile
+# the phone app for Android (`apps/phone/.nsh/out/syncroh.apk`)
+nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a
+# its tests on an emulator that is gone afterwards (needs /dev/kvm); also -30, -36
+nix develop .#android -c apps/phone/build.py package --target android --abi x86_64
+nix develop .#android -c apps/phone/android/test_programs.py target/phone/programs
+nix develop .#android-emulator-37 -c apps/phone/android/emulator.py apps/phone/android/device_test.py --apk apps/phone/.nsh/out/syncroh.apk --programs target/phone/programs
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
 

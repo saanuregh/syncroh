@@ -4,16 +4,16 @@
 
 //! [`SyncApp`]: one running node for the app.
 //!
-//! The engine runs on this crate's own tokio runtime, since the threads that call in belong to
-//! Kotlin or Swift. Every exported method is one task there, so giving up on a call never leaves
-//! the engine half-way through it, and a panic becomes an [`AppError`].
+//! The engine runs on this crate's own tokio runtime, since the threads that call in belong to the
+//! app's screens and its system. Every public method is one task there, so giving up on a call never
+//! leaves the engine half-way through it, and a panic becomes an [`AppError`].
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use syncroh_node::api::{self, Command, Reply, StateLock, lock_state_dir};
+use syncroh_node::api::{self, Command, Overview, Reply, StateLock, lock_state_dir};
 use syncroh_node::config::{ConfigFile, EmbeddedConfig, write_embedded_config};
 use syncroh_node::keys::Keychain;
 use syncroh_node::node::create_state_dir;
@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use tracing::info;
 
 use crate::error::AppError;
-use crate::overview::{self, Overview, OverviewListener};
+use crate::overview::{self, OverviewListener};
 use crate::vault::{KeyVault, VaultStore};
 
 const CONFIG_FILE_NAME: &str = "syncroh.toml";
@@ -51,23 +51,23 @@ static RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
 });
 
 /// Where a `SyncApp` keeps its files, and how it runs on this phone.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct StartOptions {
     /// Names this device when it starts for the first time; later starts keep the first name.
     /// 1 to 64 characters of A-Z, a-z, 0-9, `.`, `_` and `-`.
     pub device_name: String,
     /// The absolute path of a directory for the settings, `syncroh.toml`. Private to the app;
-    /// created if needed. It may be the same as `stateDir`.
-    pub config_dir: String,
+    /// created if needed. It may be the same as `state_dir`.
+    pub config_dir: PathBuf,
     /// The absolute path of a directory for the index of synced files. Private to the app, not
     /// in a backup, and not in a container shared with an extension; created if needed.
-    pub state_dir: String,
+    pub state_dir: PathBuf,
     /// iOS: the app's Documents directory. Folders must then be below it and are stored
     /// relative to it, because iOS changes its absolute path when the app is updated. Android:
     /// nothing.
-    pub folder_base: Option<String>,
+    pub folder_base: Option<PathBuf>,
     /// Whether to notice changed files at once. Off on iOS, where they are found when the app
-    /// starts, once an hour and by `syncOnce`.
+    /// starts, once an hour and by [`SyncApp::sync_once`].
     pub watch_files: bool,
     /// Whether to look for devices on the local network by multicast. On iOS that needs an
     /// entitlement from Apple; on Android a held `MulticastLock` and, from API 37, the
@@ -76,9 +76,8 @@ pub struct StartOptions {
 }
 
 /// Turns what the phone calls itself, such as `Pixel 9 (Anna's)`, into a name that
-/// `StartOptions.deviceName` takes.
-#[uniffi::export]
-pub fn suggested_device_name(phone: String) -> String {
+/// [`StartOptions::device_name`] takes.
+pub(crate) fn suggested_device_name(phone: &str) -> String {
     let words: Vec<&str> = phone
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -90,21 +89,19 @@ pub fn suggested_device_name(phone: String) -> String {
 }
 
 /// How far joining a cluster got.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinStep {
     /// This device joined and connects to the inviting device now. With
-    /// `waitingForApprovals` other admins must approve it first.
+    /// `waiting_for_approvals` other admins must approve it first.
     Joined { waiting_for_approvals: bool },
     /// Nothing is saved yet. Show both fingerprints (`sha384:...`) and ask the user to compare
-    /// `root` with the inviting device's screen, then call `confirmRoot` within 2 minutes.
+    /// `root` with the inviting device's screen, then call [`SyncApp::confirm_root`] within 2 minutes.
     ConfirmRoot { root: String, inviter: String },
 }
 
 /// This phone as a syncing device. `start` runs it and `stop` ends it; in between it syncs on
-/// its own. There is one at a time per state directory. Every method but `deviceName` works in
-/// the background and may be called from any thread. One that is closed or let go of without
+/// its own. There is one at a time per state directory. Methods may be called from any thread. One that is closed or let go of without
 /// `stop` stops itself, some time later.
-#[derive(uniffi::Object)]
 pub struct SyncApp {
     device_name: String,
     folder_base: Option<PathBuf>,
@@ -120,26 +117,18 @@ struct Running {
     lock: StateLock,
 }
 
-#[uniffi::export]
 impl SyncApp {
     /// Starts syncing. The first start creates the settings and this device's key, which it
     /// gives to `vault`; a vault that cannot be read is an error and never makes a new device.
-    /// On Android call `NativeContext.install` first.
+    /// On Android iroh reads the DNS servers through `ndk-context`, which the app sets first.
     ///
     /// Do not cancel this call: a `SyncApp` nobody receives stops itself, but until then
     /// another start is refused.
-    #[uniffi::constructor]
     pub async fn start(
         options: StartOptions,
         vault: Arc<dyn KeyVault>,
         listener: Arc<dyn OverviewListener>,
     ) -> Result<Arc<SyncApp>, AppError> {
-        #[cfg(target_os = "android")]
-        if !crate::android::context_installed() {
-            return Err(AppError::new(
-                "NativeContext.install must be called before the app starts syncing",
-            ));
-        }
         SyncApp::start_with(options, vault, listener, |_| {}).await
     }
 
@@ -158,20 +147,20 @@ impl SyncApp {
     }
 
     /// Joins a cluster with an invite made on another device: its link (`syncroh://...`, also
-    /// what the QR code holds) or its 12 words. A link joins at once; words need `confirmRoot`.
+    /// what the QR code holds) or its 12 words. A link joins at once; words need [`SyncApp::confirm_root`].
     pub async fn join(&self, link_or_words: String) -> Result<JoinStep, AppError> {
         self.ask(Command::DeviceJoin { link_or_words }, join_step)
             .await
     }
 
-    /// Confirms the `root` of a `ConfirmRoot` step, once the user compared it.
+    /// Confirms the `root` of a [`JoinStep::ConfirmRoot`], once the user compared it.
     pub async fn confirm_root(&self, root: String) -> Result<JoinStep, AppError> {
         self.ask(Command::DeviceJoinConfirm { root }, join_step)
             .await
     }
 
     /// Syncs the folder `id` into the directory `path`, which is created if needed. `path` is
-    /// absolute, or relative to `folderBase` when `start` got one. Files already there are
+    /// absolute, or relative to [`StartOptions::folder_base`] when there is one. Files already there are
     /// merged with the cluster's.
     pub async fn add_folder(&self, id: String, path: String) -> Result<(), AppError> {
         // The command wants an absolute path; joining keeps one that is. The node checks that it
@@ -202,7 +191,7 @@ impl SyncApp {
 
     /// Scans every folder, exchanges changes with every connected device, and returns when this
     /// device has theirs and has sent what they asked for. It takes as long as the files need;
-    /// `stop` ends it early with `AppError.Stopped`, and the next run goes on from there. It
+    /// `stop` ends it early with [`AppError::Stopped`], and the next run goes on from there. It
     /// fails when no other device can be reached.
     pub async fn sync_once(&self) -> Result<(), AppError> {
         self.call(Duration::ZERO, |node| async move {
@@ -242,7 +231,7 @@ impl SyncApp {
 
     /// Stops syncing, saves everything and releases every file and lock, so that the system may
     /// suspend the app and `start` works again. Usually well under a second. Stopping twice is
-    /// fine; any other call afterwards fails with `AppError.Stopped`.
+    /// fine; any other call afterwards fails with [`AppError::Stopped`].
     pub async fn stop(&self) -> Result<(), AppError> {
         self.stopping.send_replace(true);
         on_engine(stop(self.running.clone())).await
@@ -258,7 +247,7 @@ impl SyncApp {
         listener: Arc<dyn OverviewListener>,
         adjust: impl FnOnce(&mut NodeOptions) + Send + 'static,
     ) -> Result<Arc<SyncApp>, AppError> {
-        let folder_base = options.folder_base.clone().map(PathBuf::from);
+        let folder_base = options.folder_base.clone();
         on_engine(async move {
             let running = launch(options, vault, listener, adjust).await?;
             Ok(Arc::new(SyncApp {
@@ -349,9 +338,9 @@ async fn launch(
     listener: Arc<dyn OverviewListener>,
     adjust: impl FnOnce(&mut NodeOptions),
 ) -> Result<Running, AppError> {
-    let state_dir = PathBuf::from(options.state_dir);
-    let config_path = PathBuf::from(options.config_dir).join(CONFIG_FILE_NAME);
-    let folder_base = options.folder_base.map(PathBuf::from);
+    let state_dir = options.state_dir;
+    let config_path = options.config_dir.join(CONFIG_FILE_NAME);
+    let folder_base = options.folder_base;
     let file = ConfigFile::new(&config_path, folder_base.clone());
     let settings = EmbeddedConfig {
         device_name: options.device_name,
@@ -498,7 +487,7 @@ mod tests {
                 "samsung-galaxy-s25-ultra-5g-x-du",
             ),
         ] {
-            assert_eq!(suggested_device_name(phone.to_owned()), name);
+            assert_eq!(suggested_device_name(phone), name);
         }
     }
 }

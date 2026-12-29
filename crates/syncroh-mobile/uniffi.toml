@@ -1,9 +1,0 @@
-[bindings.kotlin]
-package_name = "io.github.saanuregh.syncroh.engine"
-cdylib_name = "syncroh_mobile"
-android = true
-generate_immutable_records = true
-
-[bindings.swift]
-module_name = "SyncrohEngine"
-generate_immutable_records = true

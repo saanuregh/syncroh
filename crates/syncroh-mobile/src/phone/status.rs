@@ -4,8 +4,8 @@
 
 //! The state in a title, a line and an icon, for the home screen, a notification or a tile.
 
-use crate::overview::{Health, Overview};
 use crate::phone::EngineState;
+use syncroh_node::api::{Health, Overview};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -46,9 +46,7 @@ impl Status {
             look,
         };
         match (state, overview) {
-            (EngineState::Waiting(text), _) => {
-                status(text.trim_end_matches('.'), None, Look::Paused)
-            }
+            (EngineState::Waiting(text), _) => status(text, None, Look::Paused),
             (EngineState::NoFilesAccess, _) => status(
                 "No access to files",
                 Some("Allow it in the app to sync."),

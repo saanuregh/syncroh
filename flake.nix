@@ -128,10 +128,21 @@
                   android_sdk.accept_license = true;
                 };
               };
-              buildTools = "37.0.0";
               versions = {
-                buildToolsVersions = [ buildTools ];
+                buildToolsVersions = [ "37.0.0" ];
                 includeNDK = true;
+              };
+              nsh = pkgs.callPackage ./nix/nsh.nix { };
+              # Reads QR codes in the phone app.
+              zxing = pkgs.fetchurl {
+                url = "https://repo1.maven.org/maven2/com/google/zxing/core/3.6.0/core-3.6.0.jar";
+                hash = "sha256-efNe3f6dcrOgyEMkpxLW/UwUJj40z/FcsqsfP61uU5I=";
+              };
+              androidToolchain = toolchain.override {
+                targets = [
+                  "aarch64-linux-android"
+                  "x86_64-linux-android"
+                ];
               };
               shell =
                 sdk:
@@ -140,22 +151,19 @@
                 in
                 pkgs.mkShell {
                   packages = [
-                    (toolchain.override {
-                      targets = [
-                        "aarch64-linux-android"
-                        "x86_64-linux-android"
-                      ];
-                    })
+                    androidToolchain
                     pkgs.cargo-ndk
+                    nsh
                     pkgs.jdk21_headless
                     pkgs.python3
+                    pkgs.resvg
                     sdk.androidsdk
                   ];
                   ANDROID_HOME = root;
                   ANDROID_NDK_HOME = "${root}/ndk/${sdk.ndk-bundle.version}";
                   JAVA_HOME = pkgs.jdk21_headless.home;
-                  # The aapt2 that Gradle downloads does not run on NixOS.
-                  GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${buildTools}/aapt2";
+                  RUST_BIN = "${androidToolchain}/bin";
+                  ZXING_JAR = zxing;
                 };
             in
             {

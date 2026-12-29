@@ -257,7 +257,7 @@ on Unix: they can take over any file.
   them, as every program of the user can on a computer. The app itself needs that access. Without it
   Android hides files from the app, which would look deleted, so the engine does not run then.
 - The web UI listens on a random loopback port. Other apps can reach the port but cannot sign in; the
-  app's own web view gets a one-use login link.
+  app's own web view gets a one-use login link and opens no other address.
 - An invite link pasted from the clipboard is removed from it.
 
 ### New devices joining

@@ -239,7 +239,7 @@ jobs:
       - name: Build and sign the APK
         env:
           KEYSTORE_BASE64: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          NSH_KEYSTORE_PASSWORD: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEYSTORE: ${{ runner.temp }}/release.keystore
           PUBLISH: ${{ needs.version.outputs.publish }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -250,14 +250,15 @@ jobs:
             echo "::warning::no signing key, so this release has no APK"
             exit 0
           else
-            export ANDROID_KEYSTORE_PASSWORD=throwaway
+            export NSH_KEYSTORE_PASSWORD=throwaway
             nix develop .#android -c keytool -genkeypair -keystore "$ANDROID_KEYSTORE" -storepass throwaway \
               -alias syncroh -keyalg RSA -keysize 3072 -validity 1 -dname CN=throwaway
           fi
-          nix develop .#android -c apps/android/gradlew --project-dir apps/android -Pabis=arm64-v8a :app:assembleRelease
+          nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a \
+            --keystore "$ANDROID_KEYSTORE" --key-alias syncroh
           mkdir dist
           apk="dist/syncroh-$VERSION-android-arm64.apk"
-          cp apps/android/app/build/outputs/apk/release/app-release.apk "$apk"
+          cp apps/phone/.nsh/out/syncroh.apk "$apk"
           # shellcheck disable=SC2016 # the inner shell expands it
           nix develop .#android -c sh -c '"$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$1" &&
             "$ANDROID_HOME"/build-tools/*/zipalign -c -P 16 4 "$1"' - "$apk"
