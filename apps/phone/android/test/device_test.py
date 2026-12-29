@@ -173,7 +173,7 @@ def notification(phone: Phone, _computer: Computer) -> None:
     """The service's notification opens the app that is open already, and switches syncing off."""
     for _ in range(2):
         phone.leave()
-        shell("cmd statusbar expand-notifications")
+        phone.notifications()
         phone.press("All synced")
         phone.see("docs, synced")
     activities = shell(f"dumpsys activity activities | grep -c 'Hist .*{APP}/'", check=False).strip()
@@ -183,7 +183,7 @@ def notification(phone: Phone, _computer: Computer) -> None:
     shell(f"am start -W -a {APP}.OPEN -n {APP}/com.longbridge.nsh.AppActivity --activity-single-top --es screen manage")
     phone.press("Done")
     phone.see("docs, synced")
-    shell("cmd statusbar expand-notifications")
+    phone.notifications()
     if not phone.find("Switch off"):
         phone.press("Expand")
     phone.press("Switch off")
@@ -213,7 +213,10 @@ def ended_by_android(phone: Phone, _computer: Computer) -> None:
     phone.leave()
     # After a while without a screen Android refuses to start services from there.
     time.sleep(15)
-    shell(f"kill -9 {phone.running()}")
+    process = phone.running()
+    shell(f"kill -9 {process}")
+    # Until then it takes the app for running, and does not open it again.
+    eventually("Android notices", lambda: f"{process}:{APP}" not in shell(f"dumpsys activity services {APP}"))
     eventually("it syncs again or says that it does not",
                lambda: phone.service() or "syncroh is not running" in shell("dumpsys notification --noredact"), 90)
     phone.open()

@@ -141,6 +141,13 @@ class Phone:
     def leave(self) -> None:
         shell("input keyevent HOME")
 
+    def notifications(self) -> None:
+        """Opens the list of notifications, and waits until it no longer moves."""
+        shell("cmd statusbar expand-notifications")
+        place = self.see("All synced")
+        while (now := self.see("All synced")) != place:
+            place = now
+
     def screen(self) -> str:
         shell("uiautomator dump /sdcard/window.xml", check=False)
         return shell("cat /sdcard/window.xml", check=False)
