@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tokio::net::{UnixListener, UnixStream};
@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use super::{ServeError, io_error};
 use crate::api::StateLock;
-use crate::files::effective_uid;
+use crate::files::{create_dir_owner_only, effective_uid};
 
 /// The bound socket. Dropping it removes the socket file if it is still this one.
 #[derive(Debug)]
@@ -106,11 +106,7 @@ fn prepare_socket_dir(dir: &Path) -> Result<(), ServeError> {
     match fs::metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .map_err(io_error(dir))?;
+            create_dir_owner_only(dir).map_err(io_error(dir))?;
             // The umask may have cleared bits, never set them; this pins the exact mode.
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_error(dir))?;
         }

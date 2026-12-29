@@ -10,30 +10,23 @@ mod login_file;
 #[cfg(windows)]
 mod run_key;
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
-use syncroh_node::paths::Given;
+use syncroh_node::paths::{Given, short_lived};
+use syncroh_node::text::path_text;
 
 #[cfg(unix)]
 use login_file::LoginFile as Entry;
 #[cfg(windows)]
 use run_key::RunKey as Entry;
 
-const NIX_STORE: &str = "/nix/store";
-/// macOS runs a downloaded app that was never moved from a random path below a directory of
-/// this name, which is gone after a restart.
-const TRANSLOCATED: &str = "AppTranslocation";
-
 pub struct Autostart(Entry);
 
 impl Autostart {
     /// `None` when this program cannot start itself at login.
     pub fn new(program: &Path, given: &Given) -> Option<Autostart> {
-        // A store path names one build, which garbage collection deletes after an upgrade.
-        let target = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
-        if target.starts_with(NIX_STORE) || target.iter().any(|part| part == TRANSLOCATED) {
+        if short_lived(program).is_some() {
             return None;
         }
         Entry::new(&command(program, given)?).map(Autostart)
@@ -51,14 +44,9 @@ impl Autostart {
 
 /// This program with its paths, or `None` when one of them cannot be written to a text file.
 fn command(program: &Path, given: &Given) -> Option<Vec<String>> {
-    let text = |path: &Path| {
-        path.to_str()
-            .filter(|text| !text.contains(char::is_control))
-            .map(str::to_owned)
-    };
-    let mut command = vec![text(program)?];
-    for (flag, path) in crate::given_flags(given) {
-        command.extend([flag.to_owned(), text(path)?]);
+    let mut command = vec![path_text(program)?.to_owned()];
+    for (flag, path) in given.flags() {
+        command.extend([flag, path_text(path)?].map(str::to_owned));
     }
     Some(command)
 }

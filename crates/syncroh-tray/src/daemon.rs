@@ -5,7 +5,9 @@
 //! The thread that follows the daemon: it subscribes to its events, asks for the overview after
 //! each one, and connects again whenever the daemon went away.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +20,8 @@ use crate::model::Link;
 const COALESCE: Duration = Duration::from_millis(200);
 /// Asked this often without any event too, so that nothing shown can stay out of date.
 const REFRESH: Duration = Duration::from_secs(60);
+/// A daemon that takes longer hangs, and what is shown would go out of date without a word.
+const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
@@ -49,7 +53,7 @@ pub fn follow(socket: PathBuf, publish: impl Fn(Link) + Send + 'static) -> Refre
             publish,
             sender,
             wakes,
-            subscription: 0,
+            current: Arc::default(),
         };
         let mut retry = FIRST_RETRY;
         loop {
@@ -76,21 +80,24 @@ struct Follower<P> {
     publish: P,
     sender: Sender<Wake>,
     wakes: Receiver<Wake>,
-    subscription: u64,
+    /// The number of the latest subscription.
+    current: Arc<AtomicU64>,
 }
 
 impl<P: Fn(Link)> Follower<P> {
     /// Follows the daemon until it goes away, or until it cannot be asked: then the error comes
     /// with whether it had answered before.
     fn subscription(&mut self) -> Result<(), (bool, ClientError)> {
-        self.subscription += 1;
-        let number = self.subscription;
+        let number = self.current.fetch_add(1, Ordering::Relaxed) + 1;
         // Before the first question, so that no change falls between the two.
-        let mut events = api::subscribe(&self.socket).map_err(|error| (false, error))?;
+        let mut events = self.ask(api::subscribe).map_err(|error| (false, error))?;
         let sender = self.sender.clone();
+        let current = Arc::clone(&self.current);
         thread::spawn(move || {
             while let Ok(Some(_)) = events.next_event() {
-                if sender.send(Wake::Ask).is_err() {
+                // The next event ends the thread, and its connection, of a subscription that
+                // was given up.
+                if current.load(Ordering::Relaxed) != number || sender.send(Wake::Ask).is_err() {
                     return;
                 }
             }
@@ -123,8 +130,27 @@ impl<P: Fn(Link)> Follower<P> {
         self.wakes.try_iter().any(|wake| ended(&wake))
     }
 
+    /// Runs `question`, and says so when the daemon takes too long. It then waits on, since a
+    /// second question would only hang as well.
+    fn ask<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(&Path) -> Result<T, ClientError> + Send + 'static,
+    ) -> Result<T, ClientError> {
+        let socket = self.socket.clone();
+        let (sender, answer) = mpsc::channel();
+        thread::spawn(move || sender.send(question(&socket)));
+        let answer = answer.recv_timeout(ANSWER_LIMIT).or_else(|_| {
+            (self.publish)(Link::Failed("the daemon does not answer".to_owned()));
+            answer.recv()
+        });
+        answer.unwrap_or_else(|_| {
+            let error = ApiError::new("asking the daemon failed");
+            Err(ClientError::Daemon(error))
+        })
+    }
+
     fn overview(&self) -> Result<Overview, ClientError> {
-        match api::call(&self.socket, Command::Overview)? {
+        match self.ask(|socket| api::call(socket, Command::Overview))? {
             Reply::Overview(overview) => Ok(overview),
             other => Err(ClientError::Daemon(ApiError::new(format!(
                 "expected Overview, got {other:?}"

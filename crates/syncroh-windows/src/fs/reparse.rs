@@ -18,8 +18,9 @@ use windows_sys::Win32::System::SystemServices::{
     IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_SYMLINK,
 };
 
-use super::names::{from_wide, units_of};
+use super::names::from_wide;
 use super::{raw, status};
+use crate::text::units_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

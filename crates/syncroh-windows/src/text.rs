@@ -47,6 +47,12 @@ pub(crate) fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(prefix.encode_utf16().chain(rest.iter().copied()).collect())
 }
 
+/// The UTF-16 units in a buffer Windows filled.
+pub(crate) fn units_of(bytes: &[u8]) -> Vec<u16> {
+    let (units, _) = bytes.as_chunks::<2>();
+    units.iter().map(|unit| u16::from_le_bytes(*unit)).collect()
+}
+
 /// The text at `start` up to its NUL.
 ///
 /// # Safety

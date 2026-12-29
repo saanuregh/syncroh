@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use syncroh_windows::fs::{self as win, Access, Kind, Name, New, Reparse, Stat, Traits};
 
 use super::backend::{Backend, CopyError, FileRead, FileWrite, FsError, Rename, copy_into};
+use super::names::split;
 use super::{
     EntryKind, FolderHandle, FolderSettings, MARKER, Meta, Storage, StorageError, io_error,
 };
@@ -260,13 +261,6 @@ fn change_entry(
     })?
 }
 
-fn split(path: &[u8]) -> (&[u8], &[u8]) {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(slash) => (&path[..slash], &path[slash + 1..]),
-        None => (&path[..0], path),
-    }
-}
-
 /// Inside `.syncroh`, where storage owns every entry.
 fn is_metadata(path: &[u8]) -> bool {
     path.strip_prefix(MARKER)
@@ -471,6 +465,10 @@ impl Backend for LocalBackend {
         change_entry(&from_dir, &from_name, |file| {
             win::rename(file, &to_dir, &to_name, replace)
         })
+    }
+
+    fn may_exchange(&self) -> bool {
+        false
     }
 
     /// Read-only entries go only inside `.syncroh`, where they are old versions of the user's

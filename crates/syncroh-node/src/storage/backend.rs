@@ -114,6 +114,11 @@ pub(crate) trait Backend: Send + Sync {
     fn mkdir(&self, path: &[u8]) -> Result<(), FsError>;
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), FsError>;
     fn rename(&self, from: &[u8], to: &[u8], how: Rename) -> Result<(), FsError>;
+    /// False where [`Rename::Exchange`] is known to be [`FsError::Unsupported`], so that nothing
+    /// is staged for it.
+    fn may_exchange(&self) -> bool {
+        true
+    }
     /// Removes a file, a symlink or an empty directory.
     fn remove(&self, path: &[u8]) -> Result<(), FsError>;
     /// Sets the mtime of a file or directory.

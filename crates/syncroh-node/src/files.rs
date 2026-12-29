@@ -2,10 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! File helpers shared by the key, config and state-directory code: who owns a file, creating one
-//! for its owner alone, and syncing a directory after a create or rename in it.
+//! File helpers shared by the key, config and state-directory code, the CLI and the tray: who owns
+//! a file, creating one for its owner alone, and syncing a directory after a create or rename in it.
 
-#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -36,7 +35,7 @@ pub type UserId = syncroh_windows::security::Sid;
 
 /// Creates `path` for writing, for its owner alone; fails when it exists.
 #[cfg(unix)]
-pub(crate) fn create_owner_only(path: &Path) -> io::Result<fs::File> {
+pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)
@@ -46,7 +45,7 @@ pub(crate) fn create_owner_only(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-pub(crate) use syncroh_windows::security::create_file as create_owner_only;
+pub use syncroh_windows::security::create_file as create_owner_only;
 
 /// Creates `path` and every missing directory above it, for their owner alone. An existing one
 /// is left as it is.
@@ -61,6 +60,14 @@ pub fn create_dir_owner_only(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub use syncroh_windows::security::create_dir_all as create_dir_owner_only;
+
+/// Removes the file `path`; one that is not there is fine.
+pub fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
 
 /// This process's effective user id.
 #[cfg(unix)]

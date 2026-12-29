@@ -6,12 +6,13 @@
 //! folder permission prompts belong to.
 
 use std::fmt::Write;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
+use syncroh_node::paths::remove_if_exists;
+use syncroh_node::text::xml_escaped;
 
 use super::{Loaded, MARKER, Manager, path_text, tool, tool_failure, tool_output};
 
@@ -114,7 +115,7 @@ impl Manager for Launchd {
 
     fn unregister(&self) -> Result<()> {
         self.bootout()?;
-        fs::remove_file(&self.plist).with_context(|| format!("removing {}", self.plist.display()))
+        remove_if_exists(&self.plist).with_context(|| format!("removing {}", self.plist.display()))
     }
 
     fn start(&self) -> Result<()> {
@@ -153,6 +154,7 @@ fn parse_print(text: &str) -> Loaded {
         file: value("path").map(PathBuf::from),
         state: value("state").unwrap_or("unknown").to_owned(),
         pid: value("pid").and_then(|pid| pid.parse().ok()),
+        other_paths: false,
     }
 }
 
@@ -161,7 +163,7 @@ fn parse_print(text: &str) -> Loaded {
 fn plist_text(command: &[String]) -> String {
     let mut arguments = String::new();
     for arg in command {
-        let _ = writeln!(arguments, "\t\t<string>{}</string>", escape(arg));
+        let _ = writeln!(arguments, "\t\t<string>{}</string>", xml_escaped(arg));
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -189,12 +191,6 @@ fn plist_text(command: &[String]) -> String {
 </plist>
 "#
     )
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 #[cfg(test)]

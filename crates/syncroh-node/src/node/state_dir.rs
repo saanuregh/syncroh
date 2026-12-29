@@ -24,7 +24,8 @@ pub(super) fn open_state(
 }
 
 /// Creates the state directory with mode 0700 (on Windows, for this user and SYSTEM), or checks an
-/// existing one (see `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it before a node runs.
+/// existing one (see `check_state_dir`). [`Node::start`] does this too; `syncroh init` needs it
+/// before a node runs.
 pub fn create_state_dir(path: &std::path::Path) -> Result<(), NodeError> {
     let error = |source| NodeError::StateDir {
         path: path.to_owned(),

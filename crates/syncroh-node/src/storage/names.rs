@@ -170,7 +170,13 @@ pub(crate) fn ensure_parents(
 
 /// The directory part of a raw path; empty for the root.
 pub(crate) fn parent_of(raw: &[u8]) -> &[u8] {
-    raw.iter()
-        .rposition(|&b| b == b'/')
-        .map_or(&[][..], |slash| &raw[..slash])
+    split(raw).0
+}
+
+/// The directory part of a raw path, empty for the root, and the last component.
+pub(super) fn split(raw: &[u8]) -> (&[u8], &[u8]) {
+    match raw.iter().rposition(|&b| b == b'/') {
+        Some(slash) => (&raw[..slash], &raw[slash + 1..]),
+        None => (&raw[..0], raw),
+    }
 }

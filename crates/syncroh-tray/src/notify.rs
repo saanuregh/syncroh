@@ -39,7 +39,7 @@ pub fn show_and_wait(note: &Note) -> Result<(), notify_rust::error::Error> {
             .iter()
             .any(|capability| capability == "body-markup");
         let body = if markup {
-            escaped(&note.body)
+            syncroh_node::text::xml_escaped(&note.body)
         } else {
             note.body.clone()
         };
@@ -51,11 +51,4 @@ pub fn show_and_wait(note: &Note) -> Result<(), notify_rust::error::Error> {
     #[cfg(not(target_os = "linux"))]
     notification.body(&note.body);
     notification.show().map(drop)
-}
-
-#[cfg(target_os = "linux")]
-fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }

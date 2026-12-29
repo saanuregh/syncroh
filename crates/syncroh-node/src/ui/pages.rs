@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What every page loads ([`Snapshot`], from the API), the shell around a page, and the overview and folder
-//! pages.
+//! What every page loads ([`Snapshot`], from the API), the shell around a page, and the overview and
+//! folder pages.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -19,8 +19,9 @@ use super::layout::{Page, Shell, layout};
 use super::rows::{self, Cx};
 use super::{AppState, node, states};
 use crate::api::ApiError;
+pub(super) use crate::api::handle as ask;
 use crate::api::overview::{self, Need, NeedKind};
-pub(super) use crate::api::snapshot::{Snapshot, ask, unexpected};
+pub(super) use crate::api::snapshot::{Snapshot, unexpected};
 use crate::node::Node;
 
 /// Loads the node and the snapshot, or the error page.

@@ -204,11 +204,13 @@ pub(crate) fn finalize(
 }
 
 /// Settles entries a crash left unfinished: one whose `data` is missing or still holds the
-/// staged new entry is dropped; any other becomes a final entry describing its `data`.
+/// staged new entry is dropped, and a replace that never put the new entry in place is undone,
+/// since the empty path would read as this device's delete. Any other becomes a final entry
+/// describing its `data`.
 /// Entries it cannot settle are kept as they are.
 pub(crate) fn recover(folder: &FolderHandle) -> Result<(), StorageError> {
     for id in entry_ids(folder)? {
-        let Ok((_, Some(pending))) = read_any(folder, &id) else {
+        let Ok((entry, Some(pending))) = read_any(folder, &id) else {
             continue;
         };
         let data = folder
@@ -218,13 +220,36 @@ pub(crate) fn recover(folder: &FolderHandle) -> Result<(), StorageError> {
         let settled = match data {
             None => abandon(folder, &id),
             Some(meta) if pending.staged_ino == Some(meta.ino) => abandon(folder, &id),
-            Some(_) => finalize(folder, &id, None),
+            Some(_) => match entry.reason {
+                TrashReason::Replaced => put_back_if_empty(folder, &entry),
+                TrashReason::Deleted => finalize(folder, &id, None),
+            },
         };
         if let Err(error) = settled {
             tracing::warn!(%id, %error, "could not settle an unfinished trash entry");
         }
     }
     Ok(())
+}
+
+fn put_back_if_empty(folder: &FolderHandle, entry: &TrashEntry) -> Result<(), StorageError> {
+    let found = lookup(folder, &entry.path)?;
+    if found.meta.is_some() {
+        return finalize(folder, &entry.id, None);
+    }
+    ensure_parents(folder, &found, &entry.path)?;
+    match folder
+        .backend()
+        .rename(&data_path(&entry.id), &found.raw, Rename::NoReplace)
+    {
+        Ok(()) => {
+            tracing::info!(path = %entry.path, "undid a replace that was cut off");
+            folder.sync_dir(parent_of(&found.raw))?;
+            abandon(folder, &entry.id)
+        }
+        Err(FsError::Exists) => finalize(folder, &entry.id, None),
+        Err(error) => Err(error.into_storage("move back", entry.path.as_str())),
+    }
 }
 
 /// Removes an entry whose `data` was moved back out or never arrived.

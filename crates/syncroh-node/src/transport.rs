@@ -403,6 +403,11 @@ impl Transport {
             .await;
     }
 
+    /// How many streams send content to other devices now.
+    pub(crate) fn watch_serving(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.shared.watch_serving()
+    }
+
     /// Whether the device holds a membership log.
     pub fn is_enrolled(&self) -> bool {
         self.shared.enrolled()

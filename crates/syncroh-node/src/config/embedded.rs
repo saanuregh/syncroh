@@ -86,10 +86,7 @@ fn create(file: &ConfigFile, settings: &EmbeddedConfig) -> Result<Config, Config
         source,
     };
     let part = path.with_extension("toml.new");
-    match fs::remove_file(&part) {
-        Err(source) if source.kind() != io::ErrorKind::NotFound => return Err(error(source)),
-        _ => {}
-    }
+    crate::files::remove_if_exists(&part).map_err(error)?;
     let edit = new_file(&part, &doc)?;
     let config = edit.config().clone();
     edit.commit()?;

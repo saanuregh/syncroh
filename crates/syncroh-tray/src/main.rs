@@ -21,7 +21,7 @@ mod notify;
 mod render;
 
 use std::fs::{File, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use syncroh_node::news::{News, Note};
-use syncroh_node::paths::{Given, Paths};
+use syncroh_node::paths::{Given, Paths, create_dir_owner_only};
 use syncroh_node::text::capitalized;
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -158,8 +158,7 @@ fn lock(given: &Given) -> Result<Option<File>> {
     };
     let path = socket.with_file_name("tray.lock");
     if let Some(dir) = path.parent() {
-        syncroh_node::paths::create_dir_owner_only(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
+        create_dir_owner_only(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let file = File::options()
         .create(true)
@@ -174,17 +173,6 @@ fn lock(given: &Given) -> Result<Option<File>> {
             Err(error).with_context(|| format!("locking {}", path.display()))
         }
     }
-}
-
-/// The options that give a `syncroh` program the paths this one got.
-fn given_flags(given: &Given) -> impl Iterator<Item = (&'static str, &Path)> {
-    [
-        ("--config", &given.config),
-        ("--state-dir", &given.state_dir),
-        ("--socket", &given.socket),
-    ]
-    .into_iter()
-    .filter_map(|(flag, path)| Some((flag, path.as_deref()?)))
 }
 
 type Sender = Arc<dyn Fn(Message) + Send + Sync>;
@@ -282,11 +270,9 @@ impl App {
         let model = model::model(&self.link, autostart);
         match &mut self.renderer {
             Some(renderer) => renderer.show(&model),
-            None => {
-                self.renderer = Some(Renderer::new(&model)?);
-                Ok(())
-            }
+            None => self.renderer = Some(Renderer::new(&model)?),
         }
+        Ok(())
     }
 }
 

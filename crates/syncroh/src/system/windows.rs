@@ -7,7 +7,8 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use syncroh_windows::security::{create_file, exposure, open_dir};
+pub use syncroh_windows::console::{InputMode, enable_escape_codes};
+use syncroh_windows::security::{exposure, open_dir};
 use syncroh_windows::{console, shell};
 use tokio::signal::windows::{
     CtrlBreak, CtrlC, CtrlClose, CtrlLogoff, CtrlShutdown, ctrl_break, ctrl_c, ctrl_close,
@@ -16,11 +17,6 @@ use tokio::signal::windows::{
 use zeroize::Zeroize;
 
 use super::Signal;
-
-/// Creates `path` for this user alone; fails when it exists.
-pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    create_file(path)
-}
 
 /// Whether `dir` is a directory, not a link or junction, that nobody but this user, SYSTEM and
 /// administrators can open. The file made in it says nothing more here.
@@ -38,30 +34,6 @@ pub fn open_in_browser(file: &Path) -> Result<()> {
 /// The computer's name, or nothing. Windows sets the variable for every program.
 pub fn host_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default()
-}
-
-/// Makes the console act on escape codes instead of printing them.
-pub fn enable_escape_codes() -> io::Result<()> {
-    console::enable_escape_codes()
-}
-
-/// How the console on stdin treats what is typed.
-#[derive(Clone)]
-pub struct InputMode(console::InputMode);
-
-impl InputMode {
-    pub fn current() -> io::Result<InputMode> {
-        console::InputMode::current().map(InputMode)
-    }
-
-    /// This mode with echo, line editing and Ctrl-C handling off.
-    pub fn hidden(&self) -> InputMode {
-        InputMode(self.0.hidden())
-    }
-
-    pub fn set(&self) -> io::Result<()> {
-        self.0.set()
-    }
 }
 
 /// What is typed at the console, as UTF-8. The console gives UTF-16, where a character outside

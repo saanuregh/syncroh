@@ -20,6 +20,7 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
 use super::backend::{Backend, CopyError, FileRead, FileWrite, FsError, Rename};
+use super::names::split;
 use super::{EntryKind, FolderHandle, FolderSettings, Meta, Storage, StorageError};
 
 /// The local filesystem. [`LocalFs::without_exchange`] behaves as on a filesystem without
@@ -218,10 +219,7 @@ impl LocalBackend {
 
     /// The parent directory, opened, and the last component.
     fn parent<'a>(&self, path: &'a [u8]) -> Result<(OwnedFd, &'a [u8]), FsError> {
-        let (dir, leaf) = match path.iter().rposition(|&b| b == b'/') {
-            Some(slash) => (&path[..slash], &path[slash + 1..]),
-            None => (&path[..0], path),
-        };
+        let (dir, leaf) = split(path);
         check_component(leaf)?;
         let fd = self.open(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
         Ok((fd, leaf))

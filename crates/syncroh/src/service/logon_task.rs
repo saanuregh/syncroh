@@ -5,6 +5,7 @@
 //! The text of the Windows logon task: the XML the Task Scheduler reads, and the command line in
 //! it.
 
+use syncroh_node::text::xml_escaped;
 use syncroh_windows::command_line::join;
 
 use super::MARKER;
@@ -20,7 +21,7 @@ pub fn xml(sid: &str, command: &[String]) -> String {
     let (program, arguments) = command
         .split_first()
         .map_or(("", &[][..]), |(program, rest)| (program.as_str(), rest));
-    let (program, arguments) = (escape(program), escape(&join(arguments)));
+    let (program, arguments) = (xml_escaped(program), xml_escaped(&join(arguments)));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -77,18 +78,23 @@ pub fn file_bytes(xml: &str) -> Vec<u8> {
 }
 
 /// Whether the task that `schtasks /Query /XML` printed is one `syncroh service install` made.
-/// The tool prints it in the console's code page or in UTF-16, and [`MARKER`] is plain ASCII, so
-/// it is found in both by leaving out the zero bytes.
 pub fn is_ours(printed: &[u8]) -> bool {
-    let text: Vec<u8> = printed.iter().copied().filter(|byte| *byte != 0).collect();
-    text.windows(MARKER.len())
-        .any(|part| part == MARKER.as_bytes())
+    holds(printed, MARKER)
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Whether the printed task's command has the path `argument`. How characters outside ASCII are
+/// printed differs between systems, so a path with one counts as found.
+pub fn names(printed: &[u8], argument: &str) -> bool {
+    !argument.is_ascii() || holds(printed, &xml_escaped(argument))
+}
+
+/// The tool prints in the console's code page or in UTF-16, so ASCII text is found in both by
+/// leaving out the zero bytes.
+fn holds(printed: &[u8], text: &str) -> bool {
+    let printed: Vec<u8> = printed.iter().copied().filter(|byte| *byte != 0).collect();
+    printed
+        .windows(text.len())
+        .any(|part| part == text.as_bytes())
 }
 
 #[cfg(test)]
@@ -120,5 +126,7 @@ mod tests {
         assert!(is_ours(&file));
         assert!(is_ours(xml.as_bytes()));
         assert!(!is_ours(xml.replace(MARKER, "Mine").as_bytes()));
+        assert!(names(&file, r"D:\state") && !names(&file, r"D:\other"));
+        assert!(names(&file, r"C:\R&D <x>\ü.toml"));
     }
 }

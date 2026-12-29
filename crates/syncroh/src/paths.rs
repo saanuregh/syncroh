@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use syncroh_node::paths::{self, Given};
+use syncroh_node::paths;
 
 use crate::cli::PathOptions;
 
@@ -29,12 +29,7 @@ impl Paths {
                  example with `syncroh service install`"
             );
         }
-        let paths = paths::Paths::resolve(&Given {
-            config: options.config.clone(),
-            state_dir: options.state_dir.clone(),
-            socket: options.socket.clone(),
-            system: options.system,
-        })?;
+        let paths = paths::Paths::resolve(&options.given())?;
         Ok(Paths {
             config: paths.config,
             config_given: options.config.is_some(),

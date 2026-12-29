@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -16,15 +16,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::warn;
 
 use super::Signal;
-
-/// Creates `path` for this user alone; fails when it exists.
-pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
 
 /// Whether `dir` is a directory, not a link, that belongs to the user who made `file` in it and
 /// that nobody else can open.

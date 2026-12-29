@@ -17,9 +17,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::names::{from_wide, units_of};
+use super::names::from_wide;
 use super::status::{Error, check};
 use super::{Kind, Traits, raw, unix_ns};
+use crate::text::units_of;
 
 /// One directory entry. NTFS updates sizes and times here only when a file is closed, and only
 /// under the name it was opened by, so they can be older than [`super::stat`]'s.

@@ -12,6 +12,9 @@ use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use syncroh_node::paths::remove_if_exists;
+#[cfg(any(target_os = "macos", test))]
+use syncroh_node::text::xml_escaped;
 
 /// Never change it: files with the old text would stop counting as the tray's. It has no `--`,
 /// which XML forbids in a comment.
@@ -49,12 +52,7 @@ impl LoginFile {
             bail!("{file} was not written by this program; change it there");
         }
         if !on {
-            return match fs::remove_file(&self.file) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    Err(error).with_context(|| format!("removing {file}"))
-                }
-                _ => Ok(()),
-            };
+            return remove_if_exists(&self.file).with_context(|| format!("removing {file}"));
         }
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -119,14 +117,9 @@ fn desktop_quoted(arg: &str) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 fn launch_agent(command: &[String]) -> String {
-    let escaped = |text: &str| {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
     let arguments: String = command
         .iter()
-        .map(|arg| format!("\t\t<string>{}</string>\n", escaped(arg)))
+        .map(|arg| format!("\t\t<string>{}</string>\n", xml_escaped(arg)))
         .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

@@ -218,6 +218,7 @@ fn file_id(file: &Path) -> u64 {
 #[test]
 fn unfinished_trash_entries_are_settled_on_open() {
     let root = local_root();
+    write_local(root.path(), "a.txt", b"the exchanged new content", T1);
     open_local(LocalFs::new(), root.path());
     let trash = root.path().join(".syncroh/trash");
     let pending = |id: &str, data: &[u8], staged: bool| {
@@ -488,17 +489,14 @@ fn a_failed_rename_into_place_restores_the_old_file() {
         assert_eq!(source.kind(), wanted);
     };
 
-    // The new file cannot move into place, or the trash entry's details cannot be written.
-    for target in ["notes.txt", "/meta"] {
-        fs.fail_next_rename(root, target, std::io::ErrorKind::StorageFull);
-        failed_with(replace(), std::io::ErrorKind::StorageFull);
-        assert_eq!(
-            fs.user_read(root, "notes.txt").as_deref(),
-            Some(&b"old text"[..]),
-            "{target}"
-        );
-        assert!(folder.list_trash().unwrap().is_empty(), "{target}");
-    }
+    // The new file cannot move into place.
+    fs.fail_next_rename(root, "notes.txt", std::io::ErrorKind::StorageFull);
+    failed_with(replace(), std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        fs.user_read(root, "notes.txt").as_deref(),
+        Some(&b"old text"[..])
+    );
+    assert!(folder.list_trash().unwrap().is_empty());
     // Deleting a file goes through the same trash entry.
     fs.fail_next_rename(root, "/meta", std::io::ErrorKind::StorageFull);
     let deleted = folder.trash(&TrashPlan {
@@ -519,4 +517,71 @@ fn a_failed_rename_into_place_restores_the_old_file() {
     let trash = folder.list_trash().unwrap();
     assert_eq!(trash.len(), 1);
     assert_eq!(trash[0].content, Some(hash(b"old text")));
+}
+
+/// Without an atomic exchange a replace moves the old file to the trash first. A daemon killed
+/// then would find the path empty at its next start, and publish that as a delete.
+#[test]
+fn a_replace_cut_off_between_its_renames_is_undone_on_open() {
+    let root = local_root();
+    write_local(root.path(), "docs/a.txt", b"old text", T1);
+    write_local(root.path(), "b.txt", b"old b", T1);
+    open_local(LocalFs::new(), root.path());
+    let cut_off = |id: &str, name: &str, content: &[u8], reason: &str| {
+        let entry = root.path().join(".syncroh/trash").join(id);
+        fs::create_dir(&entry).unwrap();
+        let hex: String = hash(content).iter().map(|b| format!("{b:02x}")).collect();
+        let size = content.len();
+        let meta = format!(
+            "syncroh-trash 1\npath={name}\ntrashed_at_s=100\nreason={reason}\nkind=file\n\
+             size={size}\nmtime_ns={T1}\ncontent={hex}\nstate=pending\n"
+        );
+        fs::write(entry.join("meta"), meta).unwrap();
+        fs::rename(root.path().join(name), entry.join("data")).unwrap();
+    };
+    cut_off("100-1-1-1", "docs/a.txt", b"old text", "replaced");
+    cut_off("100-1-1-2", "b.txt", b"old b", "deleted");
+
+    let folder = open_local(LocalFs::new(), root.path());
+    let file = root.path().join("docs/a.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"old text");
+    assert_eq!(mtime_of(&file), T1);
+    // A delete was wanted, so it stays done.
+    let trash = folder.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].path, path("b.txt"));
+    assert!(!root.path().join("b.txt").exists());
+
+    // The new file had arrived: it stays, and the old one is in the trash.
+    cut_off("100-1-1-3", "docs/a.txt", b"old text", "replaced");
+    write_local(root.path(), "docs/a.txt", b"new text!", T2);
+    let folder = open_local(LocalFs::new(), root.path());
+    assert_eq!(fs::read(&file).unwrap(), b"new text!");
+    assert_eq!(folder.list_trash().unwrap().len(), 2);
+}
+
+/// One directory this user cannot read must not keep the rest of a batch of changes unseen.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_hides_only_its_own_paths() {
+    let root = local_root();
+    write_local(root.path(), "private/x.txt", b"x", T1);
+    write_local(root.path(), "open.txt", b"open", T1);
+    let folder = open_local(LocalFs::new(), root.path());
+    let private = root.path().join("private");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&private).is_ok() {
+        return; // root reads everything
+    }
+    let rules = IgnoreRules::new(&[]).unwrap();
+    let paths = ScanScope::Paths(vec![path("open.txt"), path("private/x.txt")]);
+    let report = scan(&folder, &paths, &ScanOptions::new(&rules));
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+    let report = report.unwrap();
+    assert!(found(&report, "open.txt").is_some());
+    assert!(
+        report.result.unknown.contains(&path("private/x.txt")),
+        "{:?}",
+        report.result
+    );
 }

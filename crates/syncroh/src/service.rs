@@ -25,6 +25,8 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 use syncroh_node::config::Config;
+use syncroh_node::paths::{NIX_STORE, ShortLived, short_lived};
+use syncroh_node::text;
 
 use crate::cli::{PathOptions, ServiceCommand};
 use crate::paths::Paths;
@@ -32,11 +34,6 @@ use crate::paths::Paths;
 /// The comment in every definition `install` writes. Never change it: files with the old text
 /// would stop counting as syncroh's. It has no `--`, which XML forbids in a comment.
 const MARKER: &str = "Written by `syncroh service install`, which overwrites changes made here.";
-
-const NIX_STORE: &str = "/nix/store";
-/// macOS runs a downloaded app that was never moved from a random path below a directory of
-/// this name, which is gone after a restart.
-const TRANSLOCATED: &str = "AppTranslocation";
 
 /// What an operating system's service manager does for us.
 trait Manager {
@@ -75,6 +72,8 @@ struct Loaded {
     state: String,
     /// The daemon's process, when it runs.
     pid: Option<u32>,
+    /// It is ours, but set up with other paths, so the daemon looked for here is not its own.
+    other_paths: bool,
 }
 
 enum Owner {
@@ -166,7 +165,9 @@ fn install(manager: &dyn Manager, options: &PathOptions, paths: &Paths) -> Resul
 }
 
 fn uninstall(manager: &dyn Manager) -> Result<()> {
-    match manager.owner(manager.loaded()?.as_ref())? {
+    let loaded = manager.loaded()?;
+    check_paths(loaded.as_ref())?;
+    match manager.owner(loaded.as_ref())? {
         Owner::Nobody => {
             out!("syncroh is not installed as a service; nothing to remove");
             return Ok(());
@@ -196,6 +197,7 @@ fn status(manager: &dyn Manager) -> Result<()> {
         ),
         Owner::Other(file) => out!("installed: yes, by {}", describe(&file)),
     }
+    check_paths(loaded.as_ref())?;
     match loaded {
         Some(Loaded { pid: Some(pid), .. }) => out!("running: yes (pid {pid})"),
         Some(Loaded { state, .. }) => out!("running: no ({state})"),
@@ -207,8 +209,19 @@ fn status(manager: &dyn Manager) -> Result<()> {
 /// `start`, `stop` and `restart` work on anyone's definition: who set the service up decides
 /// whether it exists, the user decides whether it runs.
 fn check_installed(manager: &dyn Manager) -> Result<()> {
-    if let Owner::Nobody = manager.owner(manager.loaded()?.as_ref())? {
+    let loaded = manager.loaded()?;
+    if let Owner::Nobody = manager.owner(loaded.as_ref())? {
         bail!("syncroh is not installed as a service; run `syncroh service install`");
+    }
+    check_paths(loaded.as_ref())
+}
+
+fn check_paths(loaded: Option<&Loaded>) -> Result<()> {
+    if loaded.is_some_and(|loaded| loaded.other_paths) {
+        bail!(
+            "the service was installed with another --state-dir; give this command the same \
+             --config, --state-dir and --socket as then"
+        );
     }
     Ok(())
 }
@@ -226,11 +239,12 @@ fn file_owner(definition: &Path, loaded: Option<&Loaded>) -> Result<Owner> {
             })
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // The manager may still hold our own definition after someone deleted the file.
-            let elsewhere = loaded
-                .and_then(|loaded| loaded.file.as_deref())
-                .filter(|file| *file != definition);
-            Ok(elsewhere.map_or(Owner::Nobody, |file| Owner::Other(file.to_owned())))
+            Ok(match loaded.map(|loaded| loaded.file.as_deref()) {
+                None => Owner::Nobody,
+                Some(Some(file)) if file != definition => Owner::Other(file.to_owned()),
+                // Someone deleted our file, and the manager still runs what it read there.
+                Some(_) => Owner::Syncroh,
+            })
         }
         Err(error) => Err(error).with_context(|| format!("reading {}", definition.display())),
     }
@@ -254,35 +268,26 @@ fn describe(file: &Path) -> String {
     }
 }
 
-/// A store path names one build; garbage collection deletes it after the next upgrade.
 fn check_program(program: &Path) -> Result<()> {
-    let target = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
-    if target.starts_with(NIX_STORE) {
-        bail!(
+    match short_lived(program) {
+        None => Ok(()),
+        Some(ShortLived::NixStore(target)) => bail!(
             "{} is in the Nix store, where garbage collection removes it after an upgrade; use \
              the Home Manager module (services.syncroh.enable = true) instead",
             target.display()
-        );
+        ),
+        Some(ShortLived::Translocated) => {
+            bail!("move Syncroh.app to the Applications folder and open it from there first")
+        }
     }
-    if target.iter().any(|part| part == TRANSLOCATED) {
-        bail!("move Syncroh.app to the Applications folder and open it from there first");
-    }
-    Ok(())
 }
 
 /// `syncroh run` with the paths the user gave, made absolute because the daemon starts in
 /// another directory.
 fn daemon_command(program: &Path, options: &PathOptions) -> Result<Vec<String>> {
     let mut command = vec![path_text(program)?, "run".to_owned()];
-    for (flag, path) in [
-        ("--config", &options.config),
-        ("--state-dir", &options.state_dir),
-        ("--socket", &options.socket),
-    ] {
-        if let Some(path) = path {
-            command.push(flag.to_owned());
-            command.push(path_text(path)?);
-        }
+    for (flag, path) in options.given().flags() {
+        command.extend([flag.to_owned(), path_text(path)?]);
     }
     Ok(command)
 }
@@ -290,9 +295,9 @@ fn daemon_command(program: &Path, options: &PathOptions) -> Result<Vec<String>> 
 /// `path`, absolute, as text a unit file and a plist can both hold.
 fn path_text(path: &Path) -> Result<String> {
     let path = std::path::absolute(path).with_context(|| format!("resolving {path:?}"))?;
-    match path.to_str() {
-        Some(text) if !text.contains(char::is_control) => Ok(text.to_owned()),
-        _ => bail!(
+    match text::path_text(&path) {
+        Some(text) => Ok(text.to_owned()),
+        None => bail!(
             "{path:?} cannot be written to a service file: it is not UTF-8 or has control \
              characters"
         ),

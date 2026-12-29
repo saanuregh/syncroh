@@ -550,6 +550,11 @@ impl Node {
         &self.network
     }
 
+    /// How many streams send content to other devices now.
+    pub fn serving(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.transport.watch_serving()
+    }
+
     pub(crate) fn config_file(&self) -> &ConfigFile {
         &self.config_file
     }

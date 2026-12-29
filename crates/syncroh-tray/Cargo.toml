@@ -23,6 +23,3 @@ winit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 syncroh-windows.workspace = true
-
-[dev-dependencies]
-syncroh-windows.workspace = true

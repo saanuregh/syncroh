@@ -232,7 +232,8 @@ fn unix_now_ns() -> i64 {
 }
 
 /// The entries a scope path names: every on-disk spelling of it, so twins are both seen.
-/// `None` when the path is on another filesystem or below a name with two spellings.
+/// `None` when the path is on another filesystem, below a name with two spellings, or in a
+/// directory that cannot be read.
 fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, StorageError> {
     let (dir, leaf) = match path.as_str().rsplit_once('/') {
         Some((dir, leaf)) => (Some(dir), leaf),
@@ -248,6 +249,7 @@ fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, St
                 Ok(Some(raw)) => raw,
                 Ok(None) => return Ok(Some(Vec::new())),
                 Err(StorageError::Refused { .. }) => return Ok(None),
+                Err(error @ StorageError::Io { .. }) => return Ok(unreachable_dir(&error)),
                 Err(error) => return Err(error),
             }
         }
@@ -264,7 +266,10 @@ fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, St
             return Ok(Some(Vec::new()));
         }
         Err(FsError::CrossesMount) => return Ok(None),
-        Err(error) => return Err(error.into_storage("list", &display(&dir_raw))),
+        Err(error) => {
+            let error = error.into_storage("list", &display(&dir_raw));
+            return Ok(unreachable_dir(&error));
+        }
     };
     Ok(Some(
         entries
@@ -272,6 +277,12 @@ fn roots(folder: &FolderHandle, path: &NfcPath) -> Result<Option<Vec<Entry>>, St
             .map(|(name, meta)| (join(&dir_raw, &name), meta))
             .collect(),
     ))
+}
+
+/// One directory this device cannot read must not keep the other paths of a scan from being seen.
+fn unreachable_dir(error: &StorageError) -> Option<Vec<Entry>> {
+    tracing::debug!(%error, "a changed path cannot be looked at");
+    None
 }
 
 struct Walk<'a> {

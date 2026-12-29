@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
 };
 
+use crate::security::check;
 use crate::text::wide;
 
 pub struct Event(OwnedHandle);
@@ -55,10 +56,8 @@ pub fn signal(name: &str) -> io::Result<bool> {
     // SAFETY: the handle was just made, and nothing else owns it.
     let event = unsafe { OwnedHandle::from_raw_handle(handle) };
     // SAFETY: the handle is open and was opened for this.
-    match unsafe { SetEvent(event.as_raw_handle()) } {
-        0 => Err(io::Error::last_os_error()),
-        _ => Ok(true),
-    }
+    check(unsafe { SetEvent(event.as_raw_handle()) })?;
+    Ok(true)
 }
 
 #[cfg(test)]

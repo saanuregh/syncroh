@@ -74,13 +74,20 @@ impl Renderer {
             actions: HashMap::new(),
             menus: 0,
         };
-        renderer.show(model)?;
+        renderer.show(model);
         Ok(renderer)
     }
 
     /// Changes only what differs from what is on display, and keeps an open menu open when just
-    /// its texts change.
-    pub fn show(&mut self, model: &TrayModel) -> Result<()> {
+    /// its texts change. The panel can be away for a moment, as when Windows starts its taskbar
+    /// again, so what fails now is drawn anew the next time.
+    pub fn show(&mut self, model: &TrayModel) {
+        if let Err(error) = self.draw(model) {
+            eprintln!("drawing the tray icon: {error:#}");
+        }
+    }
+
+    fn draw(&mut self, model: &TrayModel) -> Result<()> {
         let shown = self.shown.take();
         if shown.as_ref() == Some(model) {
             self.shown = shown;

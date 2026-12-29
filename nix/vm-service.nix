@@ -105,6 +105,17 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed(alice("ls -R ~/.config/systemd/user"))
         assert "syncroh" not in out, out
 
+    with subtest("a deleted unit file does not hide the daemon that still runs"):
+        for reload in ["true", "systemctl --user daemon-reload"]:
+            syncroh("service install")
+            pid = machine.succeed(alice("systemctl --user show --property=MainPID --value syncroh")).strip()
+            machine.succeed(f"rm {UNIT}", alice(reload))
+            out = syncroh("service status")
+            assert "installed: yes" in out and f"pid {pid}" in out, out
+            syncroh("service uninstall")
+            machine.fail(f"kill -0 {pid}")
+            assert "installed: no" in syncroh("service status")
+
     with subtest("paths are quoted for systemd"):
         # The program's own path may not hold quotes or backslashes; any other path may.
         machine.succeed(

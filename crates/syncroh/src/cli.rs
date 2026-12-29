@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use syncroh_node::paths::Given;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +46,17 @@ pub struct PathOptions {
     /// Use the system service's default paths
     #[arg(long, global = true)]
     pub system: bool,
+}
+
+impl PathOptions {
+    pub fn given(&self) -> Given {
+        Given {
+            config: self.config.clone(),
+            state_dir: self.state_dir.clone(),
+            socket: self.socket.clone(),
+            system: self.system,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

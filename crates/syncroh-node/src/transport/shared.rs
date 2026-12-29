@@ -18,7 +18,7 @@ use iroh::endpoint::{Endpoint, VarInt};
 use syncroh_core::crypto::{Fingerprint, PublicKey, SigningKey};
 use syncroh_core::log::{Accepted, Entry, Log, LogError, LogHash};
 use syncroh_core::policy::Authorizer;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
 use super::session::Link;
@@ -88,9 +88,29 @@ pub(crate) struct Shared {
     /// dialed; at most [`MAX_ENROLLMENT_SETUPS`] at once.
     pub(crate) enrollments: tokio::sync::Semaphore,
     events: mpsc::Sender<SessionEvent>,
+    /// How many streams send content to other devices now.
+    serving: watch::Sender<usize>,
+}
+
+/// Counts one stream of [`Shared::serving`] until it is dropped.
+pub(crate) struct ServingGuard<'a>(&'a watch::Sender<usize>);
+
+impl Drop for ServingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|streams| *streams -= 1);
+    }
 }
 
 impl Shared {
+    pub(crate) fn serving(&self) -> ServingGuard<'_> {
+        self.serving.send_modify(|streams| *streams += 1);
+        ServingGuard(&self.serving)
+    }
+
+    pub(crate) fn watch_serving(&self) -> watch::Receiver<usize> {
+        self.serving.subscribe()
+    }
+
     pub(crate) fn new(
         endpoint: Endpoint,
         identity: SigningKey,
@@ -152,6 +172,7 @@ impl Shared {
             next_link: AtomicU64::new(0),
             enrollments: tokio::sync::Semaphore::new(MAX_ENROLLMENT_SETUPS),
             events,
+            serving: watch::Sender::new(0),
         })
     }
 

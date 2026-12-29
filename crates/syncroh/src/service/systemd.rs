@@ -5,11 +5,11 @@
 //! Linux: a systemd user unit, with the settings of the Home Manager module
 //! (`nix/hm-module.nix`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
+use syncroh_node::paths::remove_if_exists;
 
 use super::{Loaded, MARKER, Manager, tool};
 
@@ -57,9 +57,16 @@ impl Manager for Systemd {
     }
 
     fn unregister(&self) -> Result<()> {
-        // Before the file goes: systemd reads its [Install] section to disable it.
-        systemctl(&["disable", "--now", UNIT])?;
-        fs::remove_file(&self.unit).with_context(|| format!("removing {}", self.unit.display()))?;
+        if self.unit.exists() {
+            // Before the file goes: systemd reads its [Install] section to disable it.
+            systemctl(&["disable", "--now", UNIT])?;
+        } else {
+            systemctl(&["stop", UNIT])?;
+            let wanted = self.unit.with_file_name("default.target.wants").join(UNIT);
+            remove_if_exists(&wanted).with_context(|| format!("removing {}", wanted.display()))?;
+        }
+        remove_if_exists(&self.unit)
+            .with_context(|| format!("removing {}", self.unit.display()))?;
         systemctl(&["daemon-reload"])?;
         Ok(())
     }
@@ -88,15 +95,18 @@ fn parse_show(text: &str) -> Option<Loaded> {
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
             .filter(|value| !value.is_empty())
     };
-    if value("LoadState") == Some("not-found") {
+    let pid = value("MainPID")
+        .and_then(|pid| pid.parse().ok())
+        .filter(|&pid| pid != 0);
+    // A daemon goes on running after its unit file is gone.
+    if value("LoadState") == Some("not-found") && pid.is_none() {
         return None;
     }
     Some(Loaded {
         file: value("FragmentPath").map(PathBuf::from),
         state: value("ActiveState").unwrap_or("unknown").to_owned(),
-        pid: value("MainPID")
-            .and_then(|pid| pid.parse().ok())
-            .filter(|&pid| pid != 0),
+        pid,
+        other_paths: false,
     })
 }
 

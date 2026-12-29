@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Text forms shared by the library, the API and the CLI.
+//! Text forms shared by the library, the API, the CLI and the apps.
+
+use std::path::Path;
 
 /// Lowercase hex, as `cluster.toml` writes an EndpointId and file names hold content hashes.
 pub fn hex(bytes: &[u8]) -> String {
@@ -56,6 +58,20 @@ pub(crate) fn names_or(names: &[String], fallback: &str) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// `text` made safe for the content of an XML or HTML element; quotes stay as they are.
+pub fn xml_escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// `path` as text a service or autostart file can hold; `None` when it is not UTF-8 or has
+/// control characters.
+pub fn path_text(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|text| !text.contains(char::is_control))
 }
 
 /// `text` with a capital first letter.

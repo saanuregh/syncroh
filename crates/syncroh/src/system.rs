@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! What Unix and Windows do differently, behind the same names: private files, the terminal's
-//! input, the signals that end a program, and what the daemon tells its service manager.
+//! What Unix and Windows do differently, behind the same names: private directories, the
+//! terminal's input, the signals that end a program, and what the daemon tells its service
+//! manager.
 
 #[cfg(unix)]
 mod unix;

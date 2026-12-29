@@ -59,12 +59,6 @@ impl Name {
     }
 }
 
-/// The UTF-16 units in a buffer Windows filled.
-pub(super) fn units_of(bytes: &[u8]) -> Vec<u16> {
-    let (units, _) = bytes.as_chunks::<2>();
-    units.iter().map(|unit| u16::from_le_bytes(*unit)).collect()
-}
-
 pub(super) fn from_wide(units: &[u16]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(units.len());
     for unit in char::decode_utf16(units.iter().copied()) {

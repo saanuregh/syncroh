@@ -330,12 +330,18 @@ pub(crate) fn replace(
         Some(prepared.ino),
     )?;
     let data = data_path(&id);
-    if let Err(error) = backend.rename(&prepared.raw, &data, Rename::NoReplace) {
+    let staged = backend.may_exchange();
+    if staged && let Err(error) = backend.rename(&prepared.raw, &data, Rename::NoReplace) {
         unprepare(folder, &prepared, &prepared.raw)?;
         trash::abandon(folder, &id)?;
         return Err(error.into_storage("stage in trash", path.as_str()));
     }
-    match backend.rename(&data, &found.raw, Rename::Exchange) {
+    let exchanged = if staged {
+        backend.rename(&data, &found.raw, Rename::Exchange)
+    } else {
+        Err(FsError::Unsupported)
+    };
+    match exchanged {
         Ok(()) => {
             if !verify(folder, &data, &plan.expected, whole_tree, true)? {
                 // Exchange back only while the path still holds the new entry; one saved
@@ -353,9 +359,11 @@ pub(crate) fn replace(
             trash::finalize(folder, &id, verified_content(&plan.expected))?;
         }
         Err(FsError::Unsupported) => {
-            backend
-                .rename(&data, &prepared.raw, Rename::Replace)
-                .map_err(|error| error.into_storage("unstage", path.as_str()))?;
+            if staged {
+                backend
+                    .rename(&data, &prepared.raw, Rename::Replace)
+                    .map_err(|error| error.into_storage("unstage", path.as_str()))?;
+            }
             let moved =
                 move_old_to_trash(folder, path, &found.raw, &plan.expected, whole_tree, &id);
             if let Err(error) = moved {
@@ -363,9 +371,17 @@ pub(crate) fn replace(
                 return Err(error);
             }
             match backend.rename(&prepared.raw, &found.raw, Rename::NoReplace) {
-                Ok(()) => {}
+                // Only now, so that a crash in between is undone when the folder opens. The step
+                // itself is done; opening the folder settles an entry that stays unfinished.
+                Ok(()) => {
+                    let content = verified_content(&plan.expected);
+                    if let Err(error) = trash::finalize(folder, &id, content) {
+                        tracing::warn!(%path, trash = %id, %error, "an unfinished trash entry");
+                    }
+                }
                 // The old entry stays in the trash; the rescan finds the new one at the path.
                 Err(FsError::Exists) => {
+                    trash::finalize(folder, &id, verified_content(&plan.expected))?;
                     unprepare(folder, &prepared, &prepared.raw)?;
                     return Err(concurrent(path));
                 }
@@ -426,7 +442,7 @@ fn put_back_after_error(folder: &FolderHandle, path: &NfcPath, raw: &[u8], id: &
 
 /// Moves the old entry at `raw` into trash entry `id` and verifies it there; moves it back
 /// when it differs from `expected` or that cannot be told, or keeps it in the trash when the
-/// path was taken.
+/// path was taken. The caller finalizes the entry.
 fn move_old_to_trash(
     folder: &FolderHandle,
     path: &NfcPath,
@@ -444,13 +460,7 @@ fn move_old_to_trash(
             error => error.into_storage("move to trash", path.as_str()),
         });
     }
-    let verified = verify(folder, &data, expected, whole_tree, true).and_then(|same| {
-        if same {
-            trash::finalize(folder, id, verified_content(expected))?;
-        }
-        Ok(same)
-    });
-    match verified {
+    match verify(folder, &data, expected, whole_tree, true) {
         Ok(true) => Ok(()),
         Ok(false) => {
             put_back(folder, path, raw, id)?;
@@ -557,6 +567,10 @@ pub(crate) fn trash(folder: &FolderHandle, plan: &TrashPlan) -> Result<StepOutco
     let copy = copy_target(folder, &plan.old)?;
     let id = trash::begin(folder, path, &plan.expected, TrashReason::Deleted, None)?;
     move_old_to_trash(folder, path, &found.raw, &plan.expected, false, &id)?;
+    if let Err(error) = trash::finalize(folder, &id, verified_content(&plan.expected)) {
+        put_back_after_error(folder, path, &found.raw, &id);
+        return Err(error);
+    }
     finish_old(folder, &found.raw, copy, id)
 }
 

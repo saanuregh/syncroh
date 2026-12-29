@@ -6,13 +6,13 @@
 //! pages show, and what [`super::overview`] sums up for the tray and the phone apps.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use syncroh_core::spec::ClusterSpec;
 
 use super::handlers::handle;
 use super::{ApiError, Command, DeviceRow, FolderRow, ProposalRow, Reply, StatusReply};
 use crate::node::Node;
+use crate::proposals::now_s;
 use crate::spec_text::{SpecChange, proposal_change_list};
 
 /// Everything the shell and most pages show, read through the API handlers.
@@ -26,38 +26,27 @@ pub(crate) struct Snapshot {
     pub(crate) now_s: u64,
 }
 
-pub(crate) fn now_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 pub(crate) fn unexpected(reply: Reply) -> ApiError {
     ApiError::new(format!("the node sent an unexpected answer: {reply:?}"))
 }
 
-/// Asks the node, as the CLI would over the socket.
-pub(crate) async fn ask(node: &Arc<Node>, command: Command) -> Result<Reply, ApiError> {
-    handle(node, command).await
-}
-
 impl Snapshot {
     pub(crate) async fn load(node: &Arc<Node>) -> Result<Snapshot, ApiError> {
-        let status = match ask(node, Command::Status).await? {
+        let status = match handle(node, Command::Status).await? {
             Reply::Status(status) => status,
             other => return Err(unexpected(other)),
         };
         let (mut devices, mut proposals, mut spec) = (Vec::new(), Vec::new(), None);
         if status.enrolled {
-            match ask(node, Command::DeviceList).await? {
+            match handle(node, Command::DeviceList).await? {
                 Reply::Devices(rows) => devices = rows,
                 other => return Err(unexpected(other)),
             }
-            match ask(node, Command::ProposalList).await? {
+            match handle(node, Command::ProposalList).await? {
                 Reply::Proposals(rows) => proposals = rows,
                 other => return Err(unexpected(other)),
             }
-            match ask(node, Command::ClusterExport { at: None }).await? {
+            match handle(node, Command::ClusterExport { at: None }).await? {
                 Reply::Spec(head) => spec = Some(head),
                 other => return Err(unexpected(other)),
             }

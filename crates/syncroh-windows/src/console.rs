@@ -19,7 +19,7 @@ use crate::security::check;
 
 /// How the console on stdin treats what is typed. Every program in the console shares it, so
 /// whoever changes it must put it back.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct InputMode(CONSOLE_MODE);
 
 impl InputMode {
@@ -31,7 +31,7 @@ impl InputMode {
 
     /// This mode, but each key is read as it is pressed and is not shown, and Ctrl-C is read as
     /// the character 3 instead of ending the program. Ctrl-Break still ends it.
-    pub fn hidden(self) -> InputMode {
+    pub fn hidden(&self) -> InputMode {
         InputMode(
             self.0
                 & !(ENABLE_ECHO_INPUT
@@ -42,7 +42,7 @@ impl InputMode {
     }
 
     /// Makes this the mode of the console on stdin.
-    pub fn set(self) -> io::Result<()> {
+    pub fn set(&self) -> io::Result<()> {
         // SAFETY: the call takes a handle and a number, and refuses a handle that is no console.
         check(unsafe { SetConsoleMode(io::stdin().as_raw_handle(), self.0) })
     }

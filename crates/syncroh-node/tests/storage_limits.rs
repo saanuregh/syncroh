@@ -251,6 +251,33 @@ fn folders_report_what_their_filesystem_cannot_store() {
     assert_eq!(left, ["case-probe"], "probes are removed");
 }
 
+/// A disk mounted read-only shows every file as executable where it has no exec bits. Taking it
+/// for one that has them would make them executable on every device.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_cannot_be_probed_keeps_its_last_answer() {
+    let root = local_root();
+    let no_exec_bit = open_local(LocalFs::new(), root.path()).target().no_exec_bit;
+    let limits = root.path().join(".syncroh/limits");
+    let kept = fs::read_to_string(&limits).unwrap();
+    assert_eq!(kept.starts_with("exec=no\n"), no_exec_bit, "{kept}");
+
+    let tmp = root.path().join(".syncroh/tmp");
+    let probed = |writable: bool| {
+        let mode = if writable { 0o700 } else { 0o500 };
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).unwrap();
+        open_local(LocalFs::new(), root.path()).target().no_exec_bit
+    };
+    assert_eq!(probed(false), no_exec_bit);
+    if fs::File::create(tmp.join("root-writes-anywhere")).is_ok() {
+        return;
+    }
+    fs::write(&limits, "exec=no\nlink=yes\n").unwrap();
+    assert!(probed(false));
+    assert!(!probed(true));
+    assert!(fs::read_to_string(&limits).unwrap().starts_with("exec=yes"));
+}
+
 /// A device whose filesystem has no exec bits holds the file, records the bit other devices
 /// set, and publishes it unchanged with its own edits; only a device that has the bit changes
 /// it.

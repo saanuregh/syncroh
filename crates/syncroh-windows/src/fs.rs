@@ -39,6 +39,7 @@ pub use names::{Name, NameError};
 pub use reparse::{Kind, Traits, read_link};
 pub use status::{Error, in_use};
 
+use crate::text::units_of;
 use status::{check, unsupported};
 
 /// What a handle is opened for. Each access also reads attributes.
@@ -409,9 +410,7 @@ pub fn filesystem_name(file: &File) -> Result<String, Error> {
     query_volume(file, wdk::FileFsAttributeInformation, &mut buffer)?;
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
     let end = NAME_AT + (buffer[2] as usize).min(bytes.len() - NAME_AT);
-    Ok(String::from_utf16_lossy(&names::units_of(
-        &bytes[NAME_AT..end],
-    )))
+    Ok(String::from_utf16_lossy(&units_of(&bytes[NAME_AT..end])))
 }
 
 /// Whether the file is on another computer.

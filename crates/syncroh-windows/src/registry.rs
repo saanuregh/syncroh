@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Registry::{
     RRF_NOEXPAND, RRF_RT_ANY, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 
-use crate::text::wide;
+use crate::text::{units_of, wide};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -63,12 +63,9 @@ pub fn read(key: &str, name: &str) -> io::Result<Option<Value>> {
 fn value(kind: REG_VALUE_TYPE, data: Vec<u8>) -> Value {
     match kind {
         REG_SZ | REG_EXPAND_SZ => {
-            let units: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-                .take_while(|unit| *unit != 0)
-                .collect();
-            Value::Text(String::from_utf16_lossy(&units))
+            let units = units_of(&data);
+            let text = units.split(|unit| *unit == 0).next().unwrap_or_default();
+            Value::Text(String::from_utf16_lossy(text))
         }
         REG_BINARY => Value::Binary(data),
         _ => Value::Other,

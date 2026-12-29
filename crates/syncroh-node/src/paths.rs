@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 
 use crate::api::SOCKET_FILE_NAME;
-pub use crate::files::create_dir_owner_only;
+pub use crate::files::{create_dir_owner_only, create_owner_only, remove_if_exists};
 
 /// The paths the user gave; the rest keep their defaults.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +34,45 @@ pub struct Given {
     pub socket: Option<PathBuf>,
     /// The system service's defaults instead of this user's.
     pub system: bool,
+}
+
+impl Given {
+    /// The options, besides `--system`, that give another syncroh program the same paths.
+    pub fn flags(&self) -> impl Iterator<Item = (&'static str, &Path)> {
+        [
+            ("--config", &self.config),
+            ("--state-dir", &self.state_dir),
+            ("--socket", &self.socket),
+        ]
+        .into_iter()
+        .filter_map(|(flag, path)| Some((flag, path.as_deref()?)))
+    }
+}
+
+pub const NIX_STORE: &str = "/nix/store";
+/// The directory name in the paths of [`ShortLived::Translocated`].
+const TRANSLOCATED: &str = "AppTranslocation";
+
+/// Why the system cannot start a program from its path at every login.
+#[derive(Debug)]
+pub enum ShortLived {
+    /// This store path names one build; garbage collection deletes it after an upgrade.
+    NixStore(PathBuf),
+    /// macOS runs a downloaded app that was never moved from a random path, which is gone after
+    /// a restart.
+    Translocated,
+}
+
+/// Whether the path of `program`, with its links followed, will not last.
+pub fn short_lived(program: &Path) -> Option<ShortLived> {
+    let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
+    if target.starts_with(NIX_STORE) {
+        return Some(ShortLived::NixStore(target));
+    }
+    target
+        .iter()
+        .any(|part| part == TRANSLOCATED)
+        .then_some(ShortLived::Translocated)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

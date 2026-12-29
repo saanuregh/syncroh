@@ -9,13 +9,13 @@
 //! codes and the task's XML are looked at. Whether the daemon runs is asked of the daemon itself.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use syncroh_node::api::{self, ClientError, Command};
 use syncroh_node::node::create_state_dir;
+use syncroh_node::paths::remove_if_exists;
 use syncroh_windows::pipe::ServerProcess;
 use syncroh_windows::security::Sid;
 
@@ -133,15 +133,18 @@ impl Manager for LogonTask {
             }
             return Ok(None);
         }
-        let file = if logon_task::is_ours(&output.stdout) {
+        let ours = logon_task::is_ours(&output.stdout);
+        let file = if ours {
             self.definition.clone()
         } else {
             PathBuf::from(format!(r"\{}", self.name))
         };
+        let log_dir = path_text(&self.log_dir())?;
         Ok(Some(Loaded {
             file: Some(file),
             state: "the daemon does not answer".to_owned(),
             pid: self.daemon()?.map(|process| process.id()),
+            other_paths: ours && !logon_task::names(&output.stdout, &log_dir),
         }))
     }
 
@@ -167,12 +170,8 @@ impl Manager for LogonTask {
     fn unregister(&self) -> Result<()> {
         self.stop()?;
         tool(TOOL, &["/Delete", "/TN", &self.name, "/F"])?;
-        match fs::remove_file(&self.definition) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                Err(error).with_context(|| format!("removing {}", self.definition.display()))
-            }
-            _ => Ok(()),
-        }
+        remove_if_exists(&self.definition)
+            .with_context(|| format!("removing {}", self.definition.display()))
     }
 
     /// `schtasks /Run` only passes the wish on, so this waits until the daemon answers.

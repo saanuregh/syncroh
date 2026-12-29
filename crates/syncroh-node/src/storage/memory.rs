@@ -285,6 +285,10 @@ impl Backend for MemBackend {
         self.tree().rename(from, to, how, !self.missing.exchange)
     }
 
+    fn may_exchange(&self) -> bool {
+        !self.missing.exchange
+    }
+
     fn remove(&self, path: &[u8]) -> Result<(), FsError> {
         let mut tree = self.tree();
         let node = tree.get(path)?;

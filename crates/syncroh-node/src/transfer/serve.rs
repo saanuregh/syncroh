@@ -125,14 +125,17 @@ pub(crate) async fn serve(
             folder,
             content,
             ranges,
-        })) => match stream_blocks(&shared, peer, &folder, content, &ranges, &mut send).await {
-            Err(ServeError::StillFetching(held)) => {
-                say_held(version, &folder, content, &held, &mut send)
-                    .await
-                    .and(Err(BlocksRefusal::Fetching.into()))
+        })) => {
+            let _serving = shared.serving();
+            match stream_blocks(&shared, peer, &folder, content, &ranges, &mut send).await {
+                Err(ServeError::StillFetching(held)) => {
+                    say_held(version, &folder, content, &held, &mut send)
+                        .await
+                        .and(Err(BlocksRefusal::Fetching.into()))
+                }
+                outcome => outcome,
             }
-            outcome => outcome,
-        },
+        }
         Ok(Some(Message::GetOutboard { folder, content })) if version.has_outboards() => {
             let answer = match outboard_answer(&shared, peer, &folder, content).await {
                 Ok(answer) => answer,

@@ -155,7 +155,7 @@ impl Cli {
     /// Runs `syncroh` with the paths this program got, and returns what it printed.
     fn run(&self, args: &[&str]) -> Result<String> {
         let mut command = Command::new(&self.program);
-        for (flag, path) in crate::given_flags(&self.given) {
+        for (flag, path) in self.given.flags() {
             command.arg(flag).arg(path);
         }
         command.args(args).stdin(Stdio::null());

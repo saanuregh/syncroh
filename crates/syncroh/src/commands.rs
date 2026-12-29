@@ -142,22 +142,18 @@ fn login_redirect_file(url: &str) -> Result<std::path::PathBuf> {
     use std::fs;
     use std::io::Write as _;
 
+    use syncroh_node::paths::{create_dir_owner_only, create_owner_only, remove_if_exists};
+
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("syncroh");
-    syncroh_node::paths::create_dir_owner_only(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+    create_dir_owner_only(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = dir.join("ui-login.html");
-    match fs::remove_file(&file) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("removing {}", file.display()));
-        }
-        _ => {}
-    }
-    let mut written = system::create_private_file(&file)
-        .with_context(|| format!("creating {}", file.display()))?;
+    remove_if_exists(&file).with_context(|| format!("removing {}", file.display()))?;
+    let mut written =
+        create_owner_only(&file).with_context(|| format!("creating {}", file.display()))?;
     let private = system::is_private_dir(&dir, &written)
         .with_context(|| format!("reading {}", dir.display()))?;
     if !private {
