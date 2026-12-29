@@ -12,6 +12,7 @@ those need a phone.
 """
 
 import argparse
+import datetime
 import json
 import pathlib
 import re
@@ -42,7 +43,11 @@ def simctl(*args: str) -> str:
     return done.stdout
 
 
-def eventually(what: str, look, limit: float = 60):
+# A slow computer shows the next app long after `simctl` returned, so times are those of the log.
+IN_BACKGROUND = datetime.timedelta(seconds=30)
+
+
+def eventually(what: str, look, limit: float = 120):
     deadline = time.monotonic() + limit
     while not (found := look()):
         if time.monotonic() > deadline:
@@ -82,8 +87,10 @@ class Phone:
         """The device that ran, for each start of the engine."""
         return re.findall(r"syncroh is running device=(\S+)", self.log())
 
-    def stops(self) -> int:
-        return self.log().count("syncroh_phone::app: stopping")
+    def times(self, message: str) -> list[datetime.datetime]:
+        """When the app logged `message`."""
+        return [datetime.datetime.fromisoformat(line.split()[0])
+                for line in self.log().splitlines() if line.endswith(f": {message}")]
 
     def picture(self, name: str) -> None:
         if self.out:
@@ -110,7 +117,11 @@ def test(phone: Phone) -> None:
     eventually("the engine starts", phone.devices)
     phone.picture("join")
     phone.leave()
-    eventually("the engine stops once the user left", phone.stops, 40)
+    [left] = eventually("iOS tells the app that the user left", lambda: phone.times("the user left syncroh"))
+    [stopped] = eventually("the engine stops", lambda: phone.times("stopping"))
+    print(f"the engine stopped {(stopped - left).total_seconds():.1f} s after the user left", flush=True)
+    if stopped - left > IN_BACKGROUND:
+        raise Failed("the engine ran longer than iOS lets it")
     if phone.open() != process:
         raise Failed("the app ended in the background")
     eventually("the engine starts again", lambda: len(phone.devices()) == 2)

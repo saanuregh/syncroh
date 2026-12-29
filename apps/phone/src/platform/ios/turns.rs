@@ -90,6 +90,7 @@ fn left(main: MainThreadMarker) {
     let (Some(turn), Ok(phone)) = (turn, phone()) else {
         return;
     };
+    info!("the user left syncroh");
     remind(phone);
     let over = Arc::new(Notify::new());
     let block = {

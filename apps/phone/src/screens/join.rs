@@ -169,7 +169,9 @@ fn explanation() -> View {
             .gap_4()
             .p_4()
             .child(
+                // On iOS the digits differ in width, and the words would not line up.
                 text(number)
+                    .min_w(px(14.0))
                     .text_size(px(22.0))
                     .text_color(move || theme().primary),
             )

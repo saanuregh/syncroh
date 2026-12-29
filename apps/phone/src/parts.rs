@@ -43,6 +43,8 @@ pub(crate) fn page(
                             .max_w(px(640.0))
                             .self_center()
                             .px_4()
+                            // The header is lower there, and has a line below it.
+                            .pt(px(if on_ios() { 16.0 } else { 0.0 }))
                             .pb_4()
                             .gap_3()
                             .child(content),
