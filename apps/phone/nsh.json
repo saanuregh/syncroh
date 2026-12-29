@@ -10,7 +10,8 @@
       "foreground": "../../target/phone/icon.png",
       "background": "#2a51c7",
       "monochrome": "../../target/phone/icon.png"
-    }
+    },
+    "ios": "../../target/phone/icon-ios.svg"
   },
   "capabilities": {
     "webview": { "runtimeOrigin": true },
@@ -21,6 +22,26 @@
     "targetSdk": 37,
     "allowBackup": false,
     "usesCleartextTraffic": true,
+    "launchScreen": { "background": { "light": "#f6f7f9", "dark": "#14161b" } }
+  },
+  "ios": {
+    "infoPlist": {
+      "BGTaskSchedulerPermittedIdentifiers": [
+        "io.github.saanuregh.syncroh.refresh",
+        "io.github.saanuregh.syncroh.processing",
+        "io.github.saanuregh.syncroh.sync-now"
+      ],
+      "UIBackgroundModes": ["fetch", "processing"],
+      "UIFileSharingEnabled": true,
+      "LSSupportsOpeningDocumentsInPlace": true,
+      "NSCameraUsageDescription": "To scan the code of an invite on another device.",
+      "NSLocalNetworkUsageDescription": "To sync directly with your devices on the same network, and not through a relay.",
+      "NSAppTransportSecurity": { "NSAllowsLocalNetworking": true }
+    },
+    "privacyManifest": {
+      "NSPrivacyTracking": false,
+      "NSPrivacyCollectedDataTypes": []
+    },
     "launchScreen": { "background": { "light": "#f6f7f9", "dark": "#14161b" } }
   }
 }

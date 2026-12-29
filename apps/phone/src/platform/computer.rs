@@ -53,6 +53,9 @@ impl System for Computer {
     fn watch_files(&self) -> bool {
         true
     }
+    fn suspends(&self) -> bool {
+        false
+    }
     fn allowed(&self) -> Allowed {
         Allowed {
             files: true,
@@ -92,11 +95,21 @@ pub(crate) async fn allow(_permission: Permission) -> bool {
     true
 }
 
-pub(crate) fn hear_notifications(_open: fn(&str)) {}
+pub(crate) fn prepare(_open: fn(&str)) {}
 pub(crate) fn open_battery_limits() {}
 pub(crate) fn never_fill_in() {}
 pub(crate) fn web_page_opened() {}
 pub(crate) fn web_page_closed() {}
+
+pub(crate) const CAN_CHOOSE_FOLDER: bool = true;
+
+pub(crate) async fn to_the_end<T>(work: impl Future<Output = T>) -> T {
+    work.await
+}
+
+pub(crate) fn files_at(folder: &str) -> PathBuf {
+    PathBuf::from(folder)
+}
 
 pub(crate) fn folder_for(id: &str) -> String {
     let files = dir().unwrap_or_default().join("files");

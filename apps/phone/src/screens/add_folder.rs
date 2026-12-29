@@ -12,8 +12,8 @@ use nsh_core::element::{AutoCapitalize, NavPage};
 use nsh_core::prelude::*;
 use syncroh_phone::phone::Phone;
 
-use crate::parts::{main_button, outline_button, page, quiet, token};
-use crate::platform::{choose_folder, folder_for, refusal};
+use crate::parts::{main_button, on_ios, outline_button, page, quiet, token};
+use crate::platform::{CAN_CHOOSE_FOLDER, choose_folder, files_at, folder_for, refusal};
 use crate::root::Route;
 
 pub(crate) fn screen(
@@ -46,12 +46,17 @@ pub(crate) fn screen(
             }
         });
     };
+    let label = if on_ios() {
+        "Folder in the Files app, below syncroh"
+    } else {
+        "Folder on this phone"
+    };
     let content = view()
         .gap_2()
-        .child(quiet("Folder on this phone").px_1())
+        .child(quiet(label).px_1())
         .child(
             input()
-                .label("Folder on this phone")
+                .label(label)
                 .h(px(56.0))
                 .px_4()
                 .rounded(px(12.0))
@@ -80,7 +85,7 @@ pub(crate) fn screen(
                 theme().muted_foreground
             }
         }))
-        .child(outline_button("Choose a folder").on_press(choose));
+        .children(CAN_CHOOSE_FOLDER.then(|| outline_button("Choose a folder").on_press(choose)));
     let title = format!("Add {id}");
     let button = main_button("Add folder")
         .disabled(move || refused.with(Option::is_some))
@@ -98,7 +103,7 @@ pub(crate) fn screen(
 
 /// Whether a folder has files of the user already.
 fn has_files(path: &str) -> bool {
-    fs::read_dir(path).is_ok_and(|entries| {
+    fs::read_dir(files_at(path)).is_ok_and(|entries| {
         entries
             .flatten()
             .any(|entry| entry.file_name() != ".syncroh")

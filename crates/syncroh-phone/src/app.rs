@@ -107,6 +107,8 @@ pub struct SyncApp {
     device_name: String,
     folder_base: Option<PathBuf>,
     stopping: watch::Sender<bool>,
+    /// Whether the node is gone with its lock and its files.
+    released: watch::Sender<bool>,
     /// `None` once stopped. Calls hold it for reading while they use the node.
     running: Arc<RwLock<Option<Running>>>,
 }
@@ -236,7 +238,17 @@ impl SyncApp {
     /// fine; any other call afterwards fails with [`AppError::Stopped`].
     pub async fn stop(&self) -> Result<(), AppError> {
         self.stopping.send_replace(true);
-        on_engine(stop(self.running.clone())).await
+        on_engine(stop(self.running.clone(), self.released.clone())).await
+    }
+
+    /// Waits until every file and lock is released, which a [`SyncApp::stop`] that failed leaves for
+    /// later: a large file is put in place to the end.
+    pub(crate) async fn released(&self) {
+        let _ = self
+            .released
+            .subscribe()
+            .wait_for(|released| *released)
+            .await;
     }
 }
 
@@ -256,6 +268,7 @@ impl SyncApp {
                 device_name: running.node.device_name().to_owned(),
                 folder_base,
                 stopping: watch::Sender::new(false),
+                released: watch::Sender::new(false),
                 running: Arc::new(RwLock::new(Some(running))),
             }))
         })
@@ -312,7 +325,7 @@ impl Drop for SyncApp {
             return;
         }
         if let Ok(runtime) = &*RUNTIME {
-            runtime.spawn(stop(self.running.clone()));
+            runtime.spawn(stop(self.running.clone(), self.released.clone()));
         }
     }
 }
@@ -419,7 +432,10 @@ async fn sent_all(node: &Node) {
 
 /// Takes the node out once every call let go of it, and stops it. A second call waits for the
 /// first and finds nothing.
-async fn stop(running: Arc<RwLock<Option<Running>>>) -> Result<(), AppError> {
+async fn stop(
+    running: Arc<RwLock<Option<Running>>>,
+    released: watch::Sender<bool>,
+) -> Result<(), AppError> {
     let mut running = running.write().await;
     let Some(Running {
         mut node,
@@ -445,6 +461,7 @@ async fn stop(running: Arc<RwLock<Option<Running>>>) -> Result<(), AppError> {
         };
         let stopped = node.stop().await;
         drop(lock);
+        released.send_replace(true);
         stopped
     });
     match tokio::time::timeout(RELEASE_LIMIT, finish).await {

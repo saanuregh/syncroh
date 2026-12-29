@@ -23,6 +23,21 @@ tracing.workspace = true
 ndk-context.workspace = true
 nsh-platform-android.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { workspace = true, features = ["protected"] }
+block2.workspace = true
+dispatch2.workspace = true
+keyring-core.workspace = true
+nsh-platform-apple.workspace = true
+nsh-platform-ios.workspace = true
+objc2.workspace = true
+objc2-av-foundation.workspace = true
+objc2-background-tasks.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+objc2-ui-kit.workspace = true
+objc2-user-notifications.workspace = true
+
 [dev-dependencies]
 blake3.workspace = true
 iroh.workspace = true

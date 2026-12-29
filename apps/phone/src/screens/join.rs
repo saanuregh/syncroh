@@ -11,7 +11,9 @@ use nsh_core::element::{AutoCapitalize, AutoFill, NavPage, View};
 use nsh_core::prelude::*;
 use syncroh_phone::phone::{JoinState, Phone};
 
-use crate::parts::{block, body, main_button, outline_button, page, problem, quiet, text_button};
+use crate::parts::{
+    block, body, main_button, on_ios, outline_button, page, problem, quiet, text_button,
+};
 use crate::platform::{Permission, allow, never_fill_in};
 use crate::screens::SCANNER;
 
@@ -268,7 +270,12 @@ fn typed(
                 .auto_correct(false)
                 // Shown, but typed like a password: keyboards do not learn it. `never_fill_in`
                 // keeps password managers away.
-                .auto_fill(AutoFill::Password)
+                .auto_fill(if on_ios() {
+                    // There it offers the user's passwords, and learns nothing anyway.
+                    AutoFill::Off
+                } else {
+                    AutoFill::Password
+                })
                 .value(move || words.get())
                 .on_change(move |value: &str| words.set(value.to_owned())),
         )

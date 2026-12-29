@@ -11,7 +11,9 @@ use nsh_core::prelude::*;
 use syncroh_phone::RunSettings;
 use syncroh_phone::phone::{Allowed, Choices, Phone, capitalized};
 
-use crate::parts::{block, forward, heading, line, opening, page, pressed, quiet, switch_line};
+use crate::parts::{
+    block, forward, heading, line, on_ios, opening, page, pressed, quiet, switch_line,
+};
 use crate::platform::{open_battery_limits, save_log};
 use crate::root::Route;
 
@@ -44,18 +46,36 @@ pub(crate) fn screen(
             }
         });
     };
+    let ios = on_ios();
+    let (limits, unlimited, limited) = if ios {
+        (
+            "Background App Refresh",
+            "iOS gives syncroh some time while it is closed",
+            "iOS gives syncroh no time while it is closed; tap to allow it",
+        )
+    } else {
+        (
+            "Battery limits",
+            "Android lets syncroh sync while the phone sleeps",
+            "Android stops syncroh while the phone sleeps; tap to allow it",
+        )
+    };
     let battery = move || {
         if allowed.get().battery {
-            "Android lets syncroh sync while the phone sleeps"
+            unlimited
         } else {
-            "Android stops syncroh while the phone sleeps; tap to allow it"
+            limited
         }
     };
     let content = view()
         .gap_1()
         .child(block().child(switch_line(
             "Sync in the background",
-            Some("Off: only while you use “Sync now”"),
+            Some(if ios {
+                "Now and then, when iOS allows it. Off: only while syncroh is open"
+            } else {
+                "Off: only while you use “Sync now”"
+            }),
             on,
             || true,
             move |value| {
@@ -68,13 +88,20 @@ pub(crate) fn screen(
             block()
                 .child(run(
                     "Only on Wi-Fi",
-                    Some("Mobile data costs about 1.4 GB a month even when nothing changes"),
+                    // On iOS nothing runs all day.
+                    (!ios).then_some(
+                        "Mobile data costs about 1.4 GB a month even when nothing changes",
+                    ),
                     |run| run.only_wifi,
                     |run, value| run.only_wifi = value,
                 ))
                 .child(run(
                     "Also on metered networks",
-                    Some("Such as another phone’s hotspot, and most mobile data"),
+                    Some(if ios {
+                        "Such as another phone’s hotspot, mobile data, and Low Data Mode"
+                    } else {
+                        "Such as another phone’s hotspot, and most mobile data"
+                    }),
                     |run| run.allow_metered,
                     |run, value| run.allow_metered = value,
                 ))
@@ -85,19 +112,18 @@ pub(crate) fn screen(
                     |run, value| run.only_charging = value,
                 ))
                 .child(run(
-                    "Stop in battery saver",
+                    if ios {
+                        "Stop in Low Power Mode"
+                    } else {
+                        "Stop in battery saver"
+                    },
                     None,
                     |run| run.stop_in_battery_saver,
                     |run, value| run.stop_in_battery_saver = value,
                 ))
                 .child(pressed(
-                    line(
-                        None,
-                        "Battery limits",
-                        Some(quiet(battery)),
-                        Some(forward()),
-                    ),
-                    move || format!("Battery limits. {}", battery()),
+                    line(None, limits, Some(quiet(battery)), Some(forward())),
+                    move || format!("{limits}. {}", battery()),
                     open_battery_limits,
                 )),
         )

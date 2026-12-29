@@ -262,6 +262,11 @@ on Unix: they can take over any file.
   loopback page and can allow it only for every address, so nothing but the code keeps other plain
   HTTP out: iroh and the engine use none for the content or the keys of a cluster.
 - An invite link pasted from the clipboard is removed from it.
+- On iOS the key is in the Keychain, readable from the first unlock after a restart on, because the app
+  also syncs while the phone is locked, and never in a backup or on another device. iOS keeps it when the
+  app is deleted; a new installation removes it and joins as another device. The index is kept out of
+  backups. Synced folders lie in the app's own directory, which the Files app shows and other apps do
+  not see unless the user opens a file with them; they are part of the phone's backups.
 
 ### New devices joining
 

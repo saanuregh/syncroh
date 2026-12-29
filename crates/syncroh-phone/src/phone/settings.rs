@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -48,18 +49,40 @@ impl Choices {
 pub(crate) struct Settings {
     file: PathBuf,
     current: watch::Sender<Choices>,
+    /// Whether the file could not be read. iOS gives none before the phone is unlocked once. What
+    /// is in it stays.
+    unread: AtomicBool,
 }
 
 impl Settings {
     pub(crate) fn open(file: PathBuf) -> Settings {
-        let choices = read(&file).unwrap_or_else(|error| {
-            error!(%error, "cannot read the app's settings; using the defaults");
-            Choices::default()
-        });
-        Settings {
+        let settings = Settings {
             file,
-            current: watch::Sender::new(choices),
+            current: watch::Sender::new(Choices::default()),
+            unread: AtomicBool::new(true),
+        };
+        settings.read_again();
+        settings
+    }
+
+    /// Reads the file if that has not worked yet.
+    pub(crate) fn read_again(&self) {
+        if !self.unread.load(Ordering::Relaxed) {
+            return;
         }
+        match read(&self.file) {
+            Ok(choices) => {
+                self.current.send_replace(choices);
+            }
+            Err(error) => {
+                error!(%error, "cannot read the app's settings; using the defaults");
+                // With other words in it than settings, it is not worth keeping.
+                if error.kind() != io::ErrorKind::InvalidData {
+                    return;
+                }
+            }
+        }
+        self.unread.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn watch(&self) -> watch::Receiver<Choices> {
@@ -68,6 +91,7 @@ impl Settings {
 
     /// Changes the choices. They count at once, also when they cannot be saved.
     pub(crate) fn change(&self, change: impl FnOnce(&mut Choices)) {
+        self.read_again();
         self.current.send_if_modified(|current| {
             let mut new = *current;
             change(&mut new);
@@ -75,6 +99,9 @@ impl Settings {
                 return false;
             }
             *current = new;
+            if self.unread.load(Ordering::Relaxed) {
+                return true;
+            }
             if let Err(error) = write(&self.file, &new) {
                 error!(%error, "cannot save the app's settings");
             }
@@ -85,7 +112,9 @@ impl Settings {
 
 fn read(file: &Path) -> io::Result<Choices> {
     match fs::read_to_string(file) {
-        Ok(text) => toml::from_str(&text).map_err(io::Error::other),
+        Ok(text) => {
+            toml::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Choices::default()),
         Err(error) => Err(error),
     }
@@ -99,4 +128,31 @@ fn write(file: &Path, choices: &Choices) -> io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.sync_all()?;
     fs::rename(new, file)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_read_yet_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        fs::write(&file, "set_up = true\n").unwrap();
+        let lock = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o000);
+        let settings = Settings::open(file.clone());
+        settings.change(|choices| choices.switched_on = false);
+        assert!(!settings.watch().borrow().set_up);
+        lock(0o600);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "set_up = true\n");
+        settings.read_again();
+        assert!(settings.watch().borrow().set_up);
+
+        fs::write(&file, "nonsense").unwrap();
+        Settings::open(file.clone()).change(|choices| choices.set_up = true);
+        assert!(Settings::open(file).watch().borrow().set_up);
+    }
 }

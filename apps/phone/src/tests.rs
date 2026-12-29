@@ -9,16 +9,16 @@ use std::time::{Duration, Instant};
 
 use nsh_base::nav_stack;
 use nsh_core::JsonValue;
-use nsh_core::element::Component;
+use nsh_core::element::{Component, Os};
 use nsh_core::prelude::*;
-use nsh_engine::{EngineConfig, Root};
+use nsh_engine::{EngineConfig, Environment, Root};
 use nsh_testing::Headless;
-use syncroh_phone::phone::{Allowed, JoinState, Look, Phone, Status};
+use syncroh_phone::phone::{Allowed, Choices, JoinState, Look, Phone, Status};
 use syncroh_phone::{FolderOverview, Health, Need, NeedKind, Overview, State};
 
 use crate::platform::phone;
 use crate::root::{Route, Shown};
-use crate::screens::{home, join, setup};
+use crate::screens::{home, join, settings, setup};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -35,8 +35,21 @@ fn a_phone() -> &'static Arc<Phone> {
 }
 
 fn start<C: Component<Props: Default>>() -> Headless {
+    start_on::<C>(Os::Android)
+}
+
+/// Acts as a phone with `os` for what the screens say. The system behind them is the computer's.
+fn start_on<C: Component<Props: Default>>(os: Os) -> Headless {
     a_phone();
-    Headless::start(EngineConfig::new(Root::of::<C>())).unwrap()
+    let environment = Environment {
+        os,
+        ..Environment::default()
+    };
+    Headless::start(EngineConfig {
+        environment,
+        ..EngineConfig::new(Root::of::<C>())
+    })
+    .unwrap()
 }
 
 fn see(app: &mut Headless, what: &str) {
@@ -170,6 +183,67 @@ fn nothing_goes_on_without_access_to_files() {
                 .enabled(&format!("role:button[Allow {what}]"))
                 .unwrap()
         );
+    }
+}
+
+#[component]
+fn SetupOnIos() -> impl IntoElement {
+    let allowed = Allowed {
+        files: true,
+        ..Allowed::default()
+    };
+    nav_stack()
+        .flex_1()
+        .child(setup::screen(a_phone(), signal(allowed)))
+}
+
+#[test]
+fn an_iphone_asks_only_for_what_ios_has() {
+    let mut app = start_on::<SetupOnIos>(Os::Ios);
+    see(&mut app, "role:button[Continue]");
+    let screen = app.screen();
+    for (what, there) in [
+        ("notifications", 1),
+        ("background app refresh", 1),
+        ("files", 0),
+        ("your local network", 0),
+    ] {
+        let button = format!("role:button[Allow {what}]");
+        assert_eq!(screen.count(&button).unwrap(), there, "{what}");
+    }
+}
+
+#[component]
+fn SettingsScreen() -> impl IntoElement {
+    nav_stack().flex_1().child(settings::screen(
+        a_phone(),
+        signal(Choices::default()),
+        signal(Allowed::default()),
+        |_| {},
+    ))
+}
+
+#[test]
+fn the_settings_use_the_words_of_the_system() {
+    let ios = [
+        "Background App Refresh",
+        "Stop in Low Power Mode",
+        "Now and then, when iOS allows it. Off: only while syncroh is open",
+    ];
+    let android = [
+        "Battery limits",
+        "Stop in battery saver",
+        "Off: only while you use “Sync now”",
+    ];
+    for (os, own, others) in [(Os::Ios, ios, android), (Os::Android, android, ios)] {
+        let mut app = start_on::<SettingsScreen>(os);
+        see(&mut app, "When to sync");
+        for text in own {
+            assert!(app.screen().shows(text), "{text}");
+        }
+        for text in others {
+            assert!(!app.screen().shows(text), "{text}");
+        }
     }
 }
 

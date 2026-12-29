@@ -4,6 +4,7 @@
 
 //! The folders of the phone.
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use nsh::activity::ActivityError;
@@ -12,6 +13,8 @@ use super::java::java;
 use super::picker::pick;
 use super::storage_paths::{path_of_document, refusal_of};
 use super::{INTENT, STRING};
+
+pub(crate) const CAN_CHOOSE_FOLDER: bool = true;
 
 fn storage() -> &'static str {
     static STORAGE: LazyLock<String> = LazyLock::new(|| {
@@ -28,6 +31,10 @@ fn storage() -> &'static str {
 
 pub(crate) fn folder_for(id: &str) -> String {
     format!("{}/{id}", storage())
+}
+
+pub(crate) fn files_at(folder: &str) -> PathBuf {
+    PathBuf::from(folder)
 }
 
 pub(crate) fn refusal(path: &str) -> Option<String> {

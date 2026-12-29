@@ -72,6 +72,9 @@ impl WaitReason {
     pub(crate) fn text(self) -> &'static str {
         match self {
             WaitReason::SwitchedOff => "Syncing is switched off",
+            WaitReason::BatterySaver if cfg!(target_os = "ios") => {
+                "Waiting until Low Power Mode is off"
+            }
             WaitReason::BatterySaver => "Waiting until battery saver is off",
             WaitReason::NotCharging => "Waiting for a charger",
             WaitReason::NoNetwork => "Waiting for a network",

@@ -73,8 +73,20 @@ nsh-base = { version = "=0.11.1", default-features = false }
 nsh-core = "=0.11.1"
 nsh-engine = { version = "=0.11.1", default-features = false }
 nsh-platform-android = { version = "=0.11.1", default-features = false, features = ["svg"] }
+nsh-platform-apple = { version = "=0.11.1", default-features = false }
+nsh-platform-ios = { version = "=0.11.1", default-features = false, features = ["svg"] }
 nsh-testing = { version = "=0.11.1", default-features = false }
 ndk-context = "=0.1.1"
+# Apple's frameworks, in the versions NSH uses.
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+objc2 = "=0.6.5"
+objc2-av-foundation = "=0.3.2"
+objc2-background-tasks = "=0.3.2"
+objc2-foundation = "=0.3.2"
+objc2-quartz-core = "=0.3.2"
+objc2-ui-kit = "=0.3.2"
+objc2-user-notifications = "=0.3.2"
 windows-sys = "=0.101.0"
 
 [workspace.lints.rust]

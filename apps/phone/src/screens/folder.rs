@@ -4,6 +4,7 @@
 
 //! One folder on this phone.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use nsh_base::alert_dialog;
@@ -12,7 +13,8 @@ use nsh_core::prelude::*;
 use syncroh_phone::phone::{Look, Phone, capitalized};
 use syncroh_phone::{FolderOverview, Overview};
 
-use crate::parts::{block, danger_button, line, opening, page, quiet, state_icon};
+use crate::parts::{block, danger_button, line, on_ios, opening, page, quiet, state_icon};
+use crate::platform::short_path;
 use crate::root::Route;
 
 pub(crate) fn screen(
@@ -58,8 +60,12 @@ pub(crate) fn screen(
         )))
         .child(block().child(line(
             None,
-            "Folder on this phone",
-            Some(quiet(read(|folder| folder.path.display().to_string()))),
+            if on_ios() {
+                "Folder in the Files app"
+            } else {
+                "Folder on this phone"
+            },
+            Some(quiet(read(|folder| whole_path(&folder.path)))),
             None,
         )))
         .child(block().child(opening(
@@ -72,6 +78,16 @@ pub(crate) fn screen(
             move || ask_to_remove(phone, id.clone())
         }));
     page(id, content, view())
+}
+
+/// Where the user finds `path`: iOS shows the app's folder under its name, and not the real path.
+fn whole_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if on_ios() {
+        format!("syncroh/{}", short_path(&path))
+    } else {
+        path.into_owned()
+    }
 }
 
 fn ask_to_remove(phone: &'static Arc<Phone>, id: String) {

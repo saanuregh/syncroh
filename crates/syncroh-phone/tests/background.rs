@@ -41,6 +41,7 @@ struct TestSystem {
     /// What the app last asked for.
     background: watch::Sender<bool>,
     shown: watch::Sender<Option<Status>>,
+    suspends: bool,
 }
 
 const ON_WIFI: Conditions = Conditions {
@@ -64,6 +65,9 @@ impl System for TestSystem {
     }
     fn watch_files(&self) -> bool {
         true
+    }
+    fn suspends(&self) -> bool {
+        self.suspends
     }
     fn allowed(&self) -> Allowed {
         *self.allowed.lock().unwrap()
@@ -90,6 +94,11 @@ struct Setup {
 }
 
 fn setup(conditions: Conditions) -> Setup {
+    setup_as(conditions, false)
+}
+
+/// With `suspends`, on a system that gives the app turns.
+fn setup_as(conditions: Conditions, suspends: bool) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let engine = dir.path().join("syncroh");
     fs::create_dir(&engine).unwrap();
@@ -109,6 +118,7 @@ fn setup(conditions: Conditions) -> Setup {
         conditions: watch::Sender::new(conditions),
         background: watch::Sender::new(false),
         shown: watch::Sender::new(None),
+        suspends,
     });
     Setup {
         phone: Phone::start(system.clone()).unwrap(),
@@ -271,4 +281,119 @@ async fn a_bad_invite_is_told_and_can_be_tried_again() {
     state.await.expect("the join fails").unwrap();
     setup.phone.cancel_join();
     assert_eq!(*setup.phone.joining().borrow(), JoinState::Idle(None));
+}
+
+/// Whether another engine could start, which this one's lock would prevent.
+fn is_released(setup: &Setup) -> bool {
+    syncroh_node::api::lock_state_dir(&setup.system.home.join("syncroh")).is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_runs_only_in_the_turns_the_system_gives() {
+    const SUSPENDED: &str = "Syncs while syncroh is open";
+    let setup = setup_as(ON_WIFI, true);
+    let phone = &setup.phone;
+    phone.change(|choices| choices.set_up = true);
+    setup.waits(SUSPENDED).await;
+    // Nothing else is worth being ended by the system for.
+    let needed = phone.needed();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    setup.waits(SUSPENDED).await;
+    drop(needed);
+
+    let on_screen = phone.turn();
+    setup.runs().await;
+    assert!(!is_released(&setup));
+
+    // The user leaves: the turn ends once this phone synced, without the wait for a network that
+    // comes back.
+    let left = std::time::Instant::now();
+    assert!(phone.sync_and_end(on_screen, std::future::pending()).await);
+    assert!(is_released(&setup));
+    assert!(left.elapsed() < Duration::from_secs(20));
+    setup.waits(SUSPENDED).await;
+
+    // The system wakes the app, and wants it back at once.
+    let over = tokio::time::sleep(Duration::from_millis(500));
+    assert!(!phone.sync_and_end(phone.turn(), over).await);
+    assert!(is_released(&setup));
+
+    // The user comes back meanwhile: the engine goes on.
+    let woken = phone.turn();
+    setup.runs().await;
+    let on_screen = phone.turn();
+    phone.sync_and_end(woken, std::future::ready(())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    setup.runs().await;
+    drop(on_screen);
+    setup.waits(SUSPENDED).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_without_a_screen_follows_the_users_rules() {
+    let setup = setup_as(ON_WIFI, true);
+    let phone = &setup.phone;
+    phone.change(|choices| {
+        choices.set_up = true;
+        choices.switched_on = false;
+    });
+    let forever = std::future::pending;
+    // The switch is about the time without a screen.
+    let on_screen = phone.turn();
+    setup.runs().await;
+    assert!(!phone.sync_and_end(on_screen, forever()).await);
+    assert!(is_released(&setup));
+    phone.change(|choices| choices.switched_on = true);
+    setup.system.conditions.send_replace(Conditions {
+        network: NetworkKind::Cellular,
+        metered: true,
+        ..ON_WIFI
+    });
+    assert!(!phone.sync_and_end(phone.turn(), forever()).await);
+    assert!(is_released(&setup));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_lets_what_the_user_started_come_to_its_end() {
+    let setup = setup_as(ON_WIFI, true);
+    let phone = &setup.phone;
+    phone.change(|choices| {
+        choices.set_up = true;
+        choices.switched_on = false;
+    });
+    let on_screen = phone.turn();
+    setup.runs().await;
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut messages = phone.messages();
+    let tell = done.clone();
+    phone.act(move |_| async move {
+        let _ = finished.await;
+        tell.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let leaving = phone.sync_and_end(on_screen, std::future::pending());
+    let later = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!is_released(&setup), "it goes on without the screen");
+        finish.send(()).unwrap();
+    };
+    tokio::join!(leaving, later);
+    assert!(done.load(std::sync::atomic::Ordering::Relaxed) && is_released(&setup));
+
+    // Time runs out: what is cut off is no failure to tell.
+    let on_screen = phone.turn();
+    setup.runs().await;
+    phone.act(|app| async move {
+        loop {
+            app.overview().await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let over = tokio::time::sleep(Duration::from_millis(500));
+    phone.sync_and_end(on_screen, over).await;
+    assert!(is_released(&setup));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(messages.try_recv().is_err());
 }

@@ -15,8 +15,8 @@ for a in "$@"; do
     continue
   fi
   case "$a" in
-    -arch | -target) skip=1 ;;
-    -mmacosx-version-min=* | --target=*) ;;
+    -arch | -target | -isysroot) skip=1 ;;
+    -mmacosx-version-min=* | -miphoneos-version-min=* | --target=*) ;;
     *) args+=("$a") ;;
   esac
 done

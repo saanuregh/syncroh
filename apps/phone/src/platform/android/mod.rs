@@ -17,12 +17,19 @@ mod system;
 mod vault;
 mod views;
 
-pub(crate) use folders::{choose_folder, folder_for, refusal, short_path};
+pub(crate) use folders::{
+    CAN_CHOOSE_FOLDER, choose_folder, files_at, folder_for, refusal, short_path,
+};
 pub(crate) use log_file::save_log;
-pub(crate) use notifications::hear_notifications;
+pub(crate) use notifications::prepare;
 pub(crate) use permissions::{allow, open_battery_limits};
 pub(super) use system::start;
 pub(crate) use views::{never_fill_in, web_page_closed, web_page_opened};
+
+/// The service keeps the app running.
+pub(crate) async fn to_the_end<T>(work: impl Future<Output = T>) -> T {
+    work.await
+}
 
 const STRING: &str = "Ljava/lang/String;";
 const CONTEXT: &str = "Landroid/content/Context;";

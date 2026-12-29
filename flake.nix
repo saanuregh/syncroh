@@ -68,6 +68,7 @@
                 targets = [
                   "aarch64-apple-darwin"
                   "x86_64-apple-darwin"
+                  "aarch64-apple-ios"
                   "x86_64-pc-windows-gnu"
                 ];
               };
@@ -75,11 +76,15 @@
               zigTargets = {
                 "aarch64-apple-darwin" = "aarch64-macos";
                 "x86_64-apple-darwin" = "x86_64-macos";
+                # zig has no headers for iOS, and those for macOS are enough to check.
+                "aarch64-apple-ios" = "aarch64-macos";
                 "x86_64-pc-windows-gnu" = "x86_64-windows-gnu";
               };
               # Objective-C needs Apple's SDK, which zig does not have. The shell only checks and
               # never links, so an empty file stands in for the one a notification crate compiles.
               emptySource = pkgs.writeText "empty.c" "";
+              # Asked where that SDK is when C code is built for iOS; `zig-cc.sh` drops the answer.
+              xcrun = pkgs.writeShellScriptBin "xcrun" "echo /no-sdk";
               wrapper =
                 mode: rustTarget:
                 pkgs.writeShellScript "zig-${mode}-${rustTarget}" ''
@@ -114,6 +119,7 @@
                   packages = [
                     crossToolchain
                     pkgs.zig
+                    xcrun
                   ];
                 }
               );
@@ -241,6 +247,10 @@
             inherit ((pkgs.lib.importTOML ./Cargo.toml).workspace.package) version;
           };
           default = s.syncroh;
+        }
+        # Builds the phone app for iOS; for Android the shell `android` has it.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          nsh = pkgs.callPackage ./nix/nsh.nix { };
         }
       );
 

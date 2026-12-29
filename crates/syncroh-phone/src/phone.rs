@@ -10,6 +10,7 @@ mod joining;
 mod settings;
 mod status;
 mod system;
+mod turn;
 
 use std::fs;
 use std::future::Future;
@@ -24,6 +25,7 @@ pub use joining::JoinState;
 pub use settings::Choices;
 pub use status::{Look, Status, capitalized};
 pub use system::{AWAKE_LIMIT, Allowed, Conditions, System};
+pub use turn::Turn;
 
 use crate::app::{StartOptions, SyncApp, runtime, suggested_device_name};
 use crate::error::AppError;
@@ -32,6 +34,7 @@ use crate::run_conditions::{DeviceConditions, wait_reason};
 use joining::Joining;
 use settings::Settings;
 use syncroh_node::api::{Health, Overview};
+use turn::SUSPENDED;
 
 /// Wi-Fi often comes back at once, as when the phone changes access points.
 const BEFORE_STOP: Duration = Duration::from_secs(5);
@@ -57,9 +60,13 @@ pub enum EngineState {
 /// What the engine should do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Wish {
-    Run { local_network: bool },
+    Run {
+        local_network: bool,
+    },
     Wait(&'static str),
     NoFilesAccess,
+    /// No time is left before the system suspends the app.
+    Suspend,
 }
 
 /// The app. There is one in the process, whether a screen is open or not.
@@ -72,6 +79,10 @@ pub struct Phone {
     allowed: watch::Sender<Allowed>,
     /// How many screens and actions need the engine whatever the conditions are.
     needs: watch::Sender<usize>,
+    /// How many turns the system gives the app now, if it suspends the app outside of them.
+    turns: watch::Sender<usize>,
+    /// Whether the engine holds no file and no lock.
+    released: watch::Sender<bool>,
     /// Keeps one, so that it counts also when it comes just before the wait for it.
     retry: Notify,
     /// Whether files move now, to or from this phone.
@@ -94,6 +105,8 @@ impl Phone {
             overview: watch::Sender::new(None),
             allowed: watch::Sender::new(system.allowed()),
             needs: watch::Sender::new(0),
+            turns: watch::Sender::new(0),
+            released: watch::Sender::new(true),
             retry: Notify::new(),
             busy: watch::Sender::new(false),
             joining: Joining::default(),
@@ -147,6 +160,7 @@ impl Phone {
     /// Looks again at what the user allows, and that the system still runs the app in the
     /// background. Call it whenever the app comes to the screen or the system wakes it.
     pub fn check(&self) {
+        self.settings.read_again();
         let allowed = self.system.allowed();
         self.allowed.send_if_modified(|old| {
             let changed = *old != allowed;
@@ -208,14 +222,18 @@ impl Phone {
     {
         let phone = self.clone();
         self.spawn(async move {
-            if let Err(error) = phone.with_engine(work).await {
+            match phone.with_engine(work).await {
+                Ok(()) => {}
+                // The user left meanwhile, and sees the state when they come back.
+                Err(AppError::Stopped) if phone.system.suspends() => {}
                 // Without a screen nobody waits for it.
-                let _ = phone.messages.send(capitalized(&error.to_string()));
+                Err(error) => drop(phone.messages.send(capitalized(&error.to_string()))),
             }
         });
     }
 
-    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+    /// Runs `work` on the app's own threads.
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
         match runtime() {
             Ok(runtime) => drop(runtime.spawn(work)),
             Err(error) => error!(%error, "the app cannot work"),
@@ -229,6 +247,9 @@ impl Phone {
         if !allowed.files {
             return Wish::NoFilesAccess;
         }
+        if self.system.suspends() && *self.turns.borrow() == 0 {
+            return Wish::Suspend;
+        }
         let now = *self.system.conditions().borrow();
         let choices = *self.settings.watch().borrow();
         let conditions = DeviceConditions {
@@ -236,7 +257,8 @@ impl Phone {
             metered: now.metered,
             charging: now.charging,
             battery_saver: now.battery_saver,
-            switched_on: choices.background(),
+            // Where the system gives turns, this is about those without a screen: see `turn`.
+            switched_on: choices.background() || (self.system.suspends() && choices.set_up),
             needed_now: *self.needs.borrow() > 0,
         };
         match wait_reason(conditions, choices.run) {
@@ -252,12 +274,14 @@ impl Phone {
         let mut choices = self.settings.watch();
         let mut allowed = self.allowed.subscribe();
         let mut needs = self.needs.subscribe();
+        let mut turns = self.turns.subscribe();
         loop {
             // Marked as seen first, so that a change while it is read is not lost.
             conditions.mark_unchanged();
             choices.mark_unchanged();
             allowed.mark_unchanged();
             needs.mark_unchanged();
+            turns.mark_unchanged();
             let wish = self.wish();
             wishes.send_if_modified(|old| {
                 let changed = *old != wish;
@@ -269,6 +293,7 @@ impl Phone {
                 changed = choices.changed() => changed,
                 changed = allowed.changed() => changed,
                 changed = needs.changed() => changed,
+                changed = turns.changed() => changed,
             };
             if changed.is_err() {
                 warn!("the system no longer reports the phone's conditions");
@@ -321,12 +346,19 @@ impl Phone {
                 }
             }
             Wish::NoFilesAccess => self.stop_engine(EngineState::NoFilesAccess).await,
+            Wish::Suspend => {
+                self.stop_engine(EngineState::Waiting(SUSPENDED)).await;
+                self.joining.forget_unconfirmed();
+            }
         }
         true
     }
 
     async fn start_engine(self: &Arc<Self>, local_network: bool) -> bool {
         self.engine.send_replace(EngineState::Starting);
+        let mut released = self.released.subscribe();
+        let _ = timeout(RETRY_EVERY, released.wait_for(|released| *released)).await;
+        self.released.send_replace(false);
         if local_network {
             self.system.hear_local_network(true);
         }
@@ -348,6 +380,7 @@ impl Phone {
             Err(error) => {
                 error!(%error, "the engine did not start");
                 self.system.hear_local_network(false);
+                self.released.send_replace(true);
                 self.engine
                     .send_replace(EngineState::Failed(capitalized(&error.to_string())));
                 false
@@ -363,6 +396,11 @@ impl Phone {
         if let Err(error) = app.stop().await {
             error!(%error, "the engine did not stop cleanly");
         }
+        let released = self.released.clone();
+        self.spawn(async move {
+            app.released().await;
+            released.send_replace(true);
+        });
         self.system.hear_local_network(false);
         self.busy.send_replace(false);
     }

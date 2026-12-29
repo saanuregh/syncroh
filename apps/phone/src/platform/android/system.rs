@@ -78,6 +78,10 @@ impl System for Android {
         true
     }
 
+    fn suspends(&self) -> bool {
+        false
+    }
+
     fn allowed(&self) -> Allowed {
         Allowed {
             files: is("files"),

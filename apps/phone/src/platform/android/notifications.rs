@@ -6,8 +6,8 @@
 
 use nsh::notifications::{ForeignNotification, ForeignNotificationHandler, set_foreign_handler};
 
-/// Tells which screen a pressed notification asks for.
-pub(crate) fn hear_notifications(open: fn(&str)) {
+/// Tells `open` which screen a pressed notification asks for.
+pub(crate) fn prepare(open: fn(&str)) {
     struct Pressed(fn(&str));
     impl ForeignNotificationHandler for Pressed {
         fn pressed(&self, pressed: &ForeignNotification) {

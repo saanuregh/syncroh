@@ -9,6 +9,11 @@ use nsh_core::element::{ImageSrc, NavPage, Svg, Text, View};
 use nsh_core::prelude::*;
 use syncroh_phone::phone::Look;
 
+/// Whether the words for iOS fit, also in a test that acts as an iPhone.
+pub(crate) fn on_ios() -> bool {
+    os() == nsh_core::element::Os::Ios
+}
+
 /// A colour of `theme.json` that NSH has no name for.
 pub(crate) fn token(name: &'static str) -> impl Fn() -> AdaptiveColor + Copy + 'static {
     move || {

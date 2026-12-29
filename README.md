@@ -71,6 +71,8 @@ sudo ln -s /Applications/Syncroh.app/Contents/MacOS/syncroh /usr/local/bin/syncr
 **Android** (11 or later, 64-bit ARM). Install the APK from the releases page, or let
 [Obtainium](https://obtainium.imranr.dev) keep it up to date. See [Android](#android) below.
 
+**iOS**: written, but not released, and not run on an iPhone yet. See [iOS](#ios) below.
+
 ## Quick start (two machines, CLI)
 
 On the first machine:
@@ -176,6 +178,19 @@ folders shared with it:
 - Android's shared storage has no exec bits and no symlinks. Exec bits stay as the other devices set
   them; symlinks are listed, not created, so you cannot delete one from the phone.
 - It is new and was tried only on emulators so far.
+
+### iOS
+
+The same app, with the limits iOS sets. It has been compiled, and has not run on a phone yet.
+
+- iOS lets an app work while it is open, for some seconds after you leave it, and now and then while it
+  is closed, at times iOS picks. So changes can arrive hours late, and nothing syncs after you swipe the
+  app away until you open it again. Keep another device always on.
+- Folders are in the Files app, below `On My iPhone › syncroh`. Folders of other apps cannot be synced.
+- `Sync now` goes on after you leave the app, on iOS 26 or later.
+- After a day without a sync it tells you, if you allow notifications.
+- It finds your other devices through iroh's discovery, not on the local network, which needs a
+  permission from Apple. On one network they still connect directly.
 
 ### Without an invite
 
@@ -425,16 +440,21 @@ nix build .#checks.x86_64-linux.syncroh-home-macos  # what the Home Manager modu
 nix build .#checks.x86_64-linux.syncroh-service     # `syncroh service` with the real systemd
 nix build .#checks.x86_64-linux.syncroh-tray        # the tray icon in a headless desktop
 nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links: two holders beat one, two receivers share
-# cargo check for macOS and Windows; zig compiles the C code in build scripts
+# cargo check for macOS and Windows, and of the phone app for iOS; zig compiles the C code in build scripts
 for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
   RUSTFLAGS='-D warnings' nix develop .#cross -c cargo check --locked --workspace --all-targets --target $t
 done
+nix develop .#cross -c cargo check --locked -p syncroh-phone-app --target aarch64-apple-ios
 # the phone app for Android (`apps/phone/.nsh/out/syncroh.apk`)
 nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a
 # its tests on an emulator that is gone afterwards (needs /dev/kvm); also -30, -36
 nix develop .#android -c apps/phone/build.py package --target android --abi x86_64
 nix develop .#android -c apps/phone/android/test/test_programs.py target/phone/programs
 nix develop .#android-emulator-37 -c apps/phone/android/test/emulator.py apps/phone/android/test/device_test.py --apk apps/phone/.nsh/out/syncroh.apk --programs target/phone/programs
+# the phone app for iOS, on a Mac with Xcode, and its test in a simulator
+nix build .#nsh --out-link target/nsh
+PATH="$PWD/target/nsh/bin:$PATH" apps/phone/build.py package --target ios-simulator
+apps/phone/ios/test/simulator_test.py apps/phone/.nsh/out/syncroh.app
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
 

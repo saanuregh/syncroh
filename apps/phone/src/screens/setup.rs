@@ -10,7 +10,7 @@ use nsh_core::element::NavPage;
 use nsh_core::prelude::*;
 use syncroh_phone::phone::{Allowed, Look, Phone};
 
-use crate::parts::{block, line, main_button, outline_button, page, quiet, state_icon};
+use crate::parts::{block, line, main_button, on_ios, outline_button, page, quiet, state_icon};
 use crate::platform::{Permission, allow};
 
 pub(crate) fn screen(phone: &'static Arc<Phone>, allowed: Signal<Allowed>) -> NavPage {
@@ -41,32 +41,60 @@ pub(crate) fn screen(phone: &'static Arc<Phone>, allowed: Signal<Allowed>) -> Na
             ));
         line(None, title, Some(quiet(why)), Some(end.into_element()))
     };
-    let content = block()
-        .child(row(
-            "Files",
-            "Needed. To sync the folders you choose, and nothing else.",
-            Permission::Files,
-            |allowed| allowed.files,
-        ))
-        .child(row(
-            "Notifications",
-            "To show what syncs, and to tell you when something needs a decision.",
-            Permission::Notifications,
-            |allowed| allowed.notifications,
-        ))
-        .child(row(
-            "Your local network",
-            "To sync directly with devices on the same Wi-Fi. Without it everything goes the long \
-             way, through a relay.",
-            Permission::LocalNetwork,
-            |allowed| allowed.local_network,
-        ))
-        .child(row(
-            "No battery limits",
-            "To sync while the phone sleeps. By default syncroh runs on Wi-Fi only.",
-            Permission::Battery,
-            |allowed| allowed.battery,
-        ));
+    let content = if on_ios() {
+        view()
+            .gap_4()
+            .child(
+                quiet(
+                    "iOS lets syncroh sync while it is open, for some seconds after you leave it, \
+                     and now and then while it is closed. Keep one of your other devices on, and \
+                     open syncroh when you need the newest files.",
+                )
+                .px_1(),
+            )
+            .child(
+                block()
+                    .child(row(
+                        "Notifications",
+                        "To tell you when something needs a decision, or did not sync for a day.",
+                        Permission::Notifications,
+                        |allowed| allowed.notifications,
+                    ))
+                    .child(row(
+                        "Background App Refresh",
+                        "To sync while syncroh is closed. By default it does so on Wi-Fi only.",
+                        Permission::Battery,
+                        |allowed| allowed.battery,
+                    )),
+            )
+    } else {
+        block()
+            .child(row(
+                "Files",
+                "Needed. To sync the folders you choose, and nothing else.",
+                Permission::Files,
+                |allowed| allowed.files,
+            ))
+            .child(row(
+                "Notifications",
+                "To show what syncs, and to tell you when something needs a decision.",
+                Permission::Notifications,
+                |allowed| allowed.notifications,
+            ))
+            .child(row(
+                "Your local network",
+                "To sync directly with devices on the same Wi-Fi. Without it everything goes the \
+                 long way, through a relay.",
+                Permission::LocalNetwork,
+                |allowed| allowed.local_network,
+            ))
+            .child(row(
+                "No battery limits",
+                "To sync while the phone sleeps. By default syncroh runs on Wi-Fi only.",
+                Permission::Battery,
+                |allowed| allowed.battery,
+            ))
+    };
     let ready = computed(move || allowed.get().files);
     let button = main_button(move || {
         if ready.get() {

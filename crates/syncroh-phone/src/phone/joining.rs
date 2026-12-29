@@ -37,6 +37,18 @@ impl Joining {
     pub(super) fn watch(&self) -> watch::Receiver<JoinState> {
         self.0.subscribe()
     }
+
+    /// The engine has stopped, which knows what the user should confirm.
+    pub(super) fn forget_unconfirmed(&self) {
+        self.0.send_if_modified(|state| {
+            let waits = matches!(state, JoinState::Confirm { .. });
+            if waits {
+                let why = "Joining ended because syncroh was closed. Try again.";
+                *state = JoinState::Idle(Some(why.to_owned()));
+            }
+            waits
+        });
+    }
 }
 
 impl Phone {

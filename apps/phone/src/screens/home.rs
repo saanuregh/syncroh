@@ -16,7 +16,7 @@ use crate::parts::{
     block, body, forward, heading, line, main_button, outline_button, page, pressed, quiet,
     settings_icon, state_icon, text_button, token,
 };
-use crate::platform::short_path;
+use crate::platform::{short_path, to_the_end};
 use crate::root::{Route, Shown};
 
 pub(crate) fn screen(
@@ -65,7 +65,7 @@ pub(crate) fn screen(
     let buttons = view()
         .gap_1()
         .child(main_button("Sync now").disabled(paused).on_press(move || {
-            phone.act(|app| async move { app.sync_once().await });
+            phone.act(|app| to_the_end(async move { app.sync_once().await }));
         }))
         .child(
             text_button(move || {

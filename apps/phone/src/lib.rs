@@ -20,12 +20,18 @@ pub use root::App;
 #[native_module("syncroh/native")]
 fn native(registry: &mut Registry) {
     // Here and not in `Registry::setup`, which runs off the UI thread.
-    platform::hear_notifications(root::open_from_notification);
+    platform::prepare(root::open_from_notification);
     registry.register::<App>();
 }
 
 #[cfg(target_os = "android")]
 #[native_components(android)]
 fn components(components: &nsh::Components) {
+    platform::scanner::register(components);
+}
+
+#[cfg(target_os = "ios")]
+#[native_components(ios)]
+fn components(components: &nsh_platform_ios::Components) {
     platform::scanner::register(components);
 }

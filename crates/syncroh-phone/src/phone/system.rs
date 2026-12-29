@@ -30,6 +30,10 @@ pub trait System: Send + Sync + 'static {
     /// See `StartOptions::watch_files`.
     fn watch_files(&self) -> bool;
 
+    /// Whether the system stops the app's threads soon after it leaves the screen. The engine then
+    /// runs only during a [`Turn`](crate::phone::Turn), which the system's part of the app takes.
+    fn suspends(&self) -> bool;
+
     /// What the user allows now. No system tells when that changes, so it is asked often.
     fn allowed(&self) -> Allowed;
 

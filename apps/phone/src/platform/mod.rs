@@ -12,23 +12,31 @@ use tracing::error;
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod computer;
-// Its rules are only text, so their tests run on a computer too.
+#[cfg(target_os = "ios")]
+mod ios;
+// Their rules are only text, so the tests run on a computer.
+#[cfg(all(test, not(target_os = "ios")))]
+#[path = "ios/folder_names.rs"]
+mod folder_names;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "android/storage_paths.rs"]
 mod storage_paths;
 
 #[cfg(target_os = "android")]
 use android as system;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use computer as system;
+#[cfg(target_os = "ios")]
+use ios as system;
 
-#[cfg(target_os = "android")]
-pub(crate) use android::scanner;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) use system::scanner;
 pub(crate) use system::{
-    allow, choose_folder, folder_for, hear_notifications, never_fill_in, open_battery_limits,
-    refusal, save_log, short_path, web_page_closed, web_page_opened,
+    CAN_CHOOSE_FOLDER, allow, choose_folder, files_at, folder_for, never_fill_in,
+    open_battery_limits, prepare, refusal, save_log, short_path, to_the_end, web_page_closed,
+    web_page_opened,
 };
 
 /// Something the app asks the user to allow.
