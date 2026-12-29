@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use nsh_core::element::NavPage;
 use nsh_core::prelude::*;
-use syncroh_mobile::RunSettings;
-use syncroh_mobile::phone::{Allowed, Choices, Phone, capitalized};
+use syncroh_phone::RunSettings;
+use syncroh_phone::phone::{Allowed, Choices, Phone, capitalized};
 
 use crate::parts::{block, forward, heading, line, opening, page, pressed, quiet, switch_line};
 use crate::platform::{open_battery_limits, save_log};

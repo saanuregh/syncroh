@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use syncroh_mobile::phone::*;
-use syncroh_mobile::{KeyVault, NetworkKind, VaultError};
+use syncroh_phone::phone::*;
+use syncroh_phone::{KeyVault, NetworkKind, VaultError};
 use tokio::sync::watch;
 use tokio::time::timeout;
 

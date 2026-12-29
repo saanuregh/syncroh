@@ -9,8 +9,8 @@ use std::sync::Arc;
 use nsh_base::alert_dialog;
 use nsh_core::element::NavPage;
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::{Look, Phone, capitalized};
-use syncroh_mobile::{FolderOverview, Overview};
+use syncroh_phone::phone::{Look, Phone, capitalized};
+use syncroh_phone::{FolderOverview, Overview};
 
 use crate::parts::{block, danger_button, line, opening, page, quiet, state_icon};
 use crate::root::Route;

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use nsh_base::{input, theme};
 use nsh_core::element::{AutoCapitalize, NavPage};
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::Phone;
+use syncroh_phone::phone::Phone;
 
 use crate::parts::{main_button, outline_button, page, quiet, token};
 use crate::platform::{choose_folder, folder_for, refusal};

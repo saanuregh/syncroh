@@ -4,9 +4,9 @@ members = [
   "crates/syncroh-core",
   "crates/syncroh-node",
   "crates/syncroh",
-  "crates/syncroh-tray",
+  "apps/tray",
   "apps/phone",
-  "crates/syncroh-mobile",
+  "crates/syncroh-phone",
   "crates/syncroh-windows",
 ]
 
@@ -20,7 +20,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 syncroh-core = { path = "crates/syncroh-core" }
 syncroh-node = { path = "crates/syncroh-node" }
-syncroh-mobile = { path = "crates/syncroh-mobile" }
+syncroh-phone = { path = "crates/syncroh-phone" }
 syncroh-windows = { path = "crates/syncroh-windows" }
 
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "metrics", "portmapper"] }
@@ -75,7 +75,6 @@ nsh-engine = { version = "=0.11.1", default-features = false }
 nsh-platform-android = { version = "=0.11.1", default-features = false, features = ["svg"] }
 nsh-testing = { version = "=0.11.1", default-features = false }
 ndk-context = "=0.1.1"
-serde_json = "=1.0.154"
 windows-sys = "=0.101.0"
 
 [workspace.lints.rust]

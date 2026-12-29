@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Endpoint, RelayMode, presets::Empty};
 use node_support::*;
 use pairing_support::{admin, eventually, invite};
-use syncroh_mobile::*;
 use syncroh_node::protocol::Version;
 use syncroh_node::transport::{BindEndpointError, crypto_provider, quic_transport_config};
+use syncroh_phone::*;
 
 /// The app's key storage: a secret in memory, which can be broken.
 #[derive(Default)]

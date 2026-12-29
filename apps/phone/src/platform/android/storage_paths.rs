@@ -4,9 +4,6 @@
 
 //! Which folders of an Android phone may be synced, and their paths.
 
-// Used on Android only, and tested everywhere.
-#![cfg_attr(not(target_os = "android"), allow(dead_code))]
-
 /// The path of a folder picked in the system's picker, from its document id in the provider of
 /// the phone's own storage: `primary:DCIM/Camera`, or `1A2B-3C4D:Music` on a memory card.
 pub(super) fn path_of_document(id: &str, primary: &str) -> Option<String> {

@@ -433,8 +433,8 @@ done
 nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a
 # its tests on an emulator that is gone afterwards (needs /dev/kvm); also -30, -36
 nix develop .#android -c apps/phone/build.py package --target android --abi x86_64
-nix develop .#android -c apps/phone/android/test_programs.py target/phone/programs
-nix develop .#android-emulator-37 -c apps/phone/android/emulator.py apps/phone/android/device_test.py --apk apps/phone/.nsh/out/syncroh.apk --programs target/phone/programs
+nix develop .#android -c apps/phone/android/test/test_programs.py target/phone/programs
+nix develop .#android-emulator-37 -c apps/phone/android/test/emulator.py apps/phone/android/test/device_test.py --apk apps/phone/.nsh/out/syncroh.apk --programs target/phone/programs
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
 

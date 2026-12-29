@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use nsh::jni::JNIEnv;
 use nsh::jni::errors::{Error, Result};
 use nsh::jni::objects::{GlobalRef, JClass, JObject, JString, JThrowable, JValue, JValueOwned};
+use tracing::error;
 
 const PACKAGE: &str = "io.github.saanuregh.syncroh";
 
@@ -30,6 +31,13 @@ pub(super) fn java<T>(
         })
     })
     .unwrap_or_else(|error| Err(error.to_string()))
+}
+
+/// Calls Java for something whose failure the app can live with.
+pub(super) fn attempt(what: &str, work: impl FnOnce(&mut Java<'_, '_>) -> Result<()>) {
+    if let Err(error) = java(work) {
+        error!(%error, "{what}");
+    }
 }
 
 /// The message of the exception under way, which ends.

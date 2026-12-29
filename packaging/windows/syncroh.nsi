@@ -28,7 +28,7 @@ ${Using:StrFunc} UnStrStr
 
 !define APP_ID "io.github.saanuregh.syncroh"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
-; The same value as `crates/syncroh-tray/src/autostart/run_key.rs`.
+; The same value as `apps/tray/src/autostart/run_key.rs`.
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 !define RUN_VALUE "${APP_ID}.tray"

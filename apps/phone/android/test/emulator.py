@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Runs a command against a throwaway, headless Android emulator.
 
-    nix develop .#android-emulator-37 -c apps/phone/android/emulator.py COMMAND
+    nix develop .#android-emulator-37 -c apps/phone/android/test/emulator.py COMMAND
 
 The shell decides which Android it is.
 

@@ -7,13 +7,16 @@
 
 use std::sync::{Arc, OnceLock};
 
-use syncroh_mobile::phone::{Phone, System};
+use syncroh_phone::phone::{Phone, System};
 use tracing::error;
 
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(not(target_os = "android"))]
 mod computer;
+// Its rules are only text, so their tests run on a computer too.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/storage_paths.rs"]
 mod storage_paths;
 
 #[cfg(target_os = "android")]
@@ -24,8 +27,8 @@ use computer as system;
 #[cfg(target_os = "android")]
 pub(crate) use android::scanner;
 pub(crate) use system::{
-    allow, choose_folder, folder_for, never_fill_in, open_battery_limits, refusal, save_log,
-    short_path, web_page_closed, web_page_opened,
+    allow, choose_folder, folder_for, hear_notifications, never_fill_in, open_battery_limits,
+    refusal, save_log, short_path, web_page_closed, web_page_opened,
 };
 
 /// Something the app asks the user to allow.
@@ -45,7 +48,7 @@ pub(crate) fn phone() -> Result<&'static Arc<Phone>, &'static str> {
         .get_or_init(|| {
             let system: Arc<dyn System> = system::start()?;
             let logs = system.home().join("logs");
-            if let Err(error) = syncroh_mobile::init_logging(logs) {
+            if let Err(error) = syncroh_phone::init_logging(logs) {
                 error!(%error, "no log files");
             }
             Phone::start(system).map_err(|error| error.to_string())

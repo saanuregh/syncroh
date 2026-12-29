@@ -9,8 +9,8 @@ use std::sync::Arc;
 use nsh_base::{nav_stack, theme};
 use nsh_core::element::{Lifecycle, NavPage, View};
 use nsh_core::prelude::*;
-use syncroh_mobile::Overview;
-use syncroh_mobile::phone::{EngineState, JoinState, Needed, Phone, Status};
+use syncroh_phone::Overview;
+use syncroh_phone::phone::{EngineState, JoinState, Needed, Phone, Status};
 use tokio::sync::watch;
 
 use crate::parts::{body, page, problem};
@@ -30,17 +30,11 @@ pub(crate) enum Route {
 static ASKED: std::sync::LazyLock<watch::Sender<Option<Route>>> =
     std::sync::LazyLock::new(|| watch::Sender::new(None));
 
-#[cfg(target_os = "android")]
-pub(crate) fn hear_notifications() {
-    struct Pressed;
-    impl nsh::notifications::ForeignNotificationHandler for Pressed {
-        fn pressed(&self, pressed: &nsh::notifications::ForeignNotification) {
-            if pressed.extras["screen"] == "manage" {
-                ASKED.send_replace(Some(Route::Manage));
-            }
-        }
+/// Opens the screen that a pressed notification names.
+pub(crate) fn open_from_notification(screen: &str) {
+    if screen == "manage" {
+        ASKED.send_replace(Some(Route::Manage));
     }
-    nsh::notifications::set_foreign_handler(Pressed);
 }
 
 /// A signal that follows what the app's logic tells.

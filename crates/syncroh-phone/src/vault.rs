@@ -44,7 +44,7 @@ pub(crate) struct VaultStore(pub(crate) Arc<dyn KeyVault>);
 
 impl CredentialStoreApi for VaultStore {
     fn vendor(&self) -> String {
-        "syncroh-mobile".to_owned()
+        "syncroh-phone".to_owned()
     }
 
     fn id(&self) -> String {

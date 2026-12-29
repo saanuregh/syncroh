@@ -9,8 +9,8 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::element::{NavPage, View};
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::{Look, Phone};
-use syncroh_mobile::{FolderOverview, Need, Overview};
+use syncroh_phone::phone::{Look, Phone};
+use syncroh_phone::{FolderOverview, Need, Overview};
 
 use crate::parts::{
     block, body, forward, heading, line, main_button, outline_button, page, pressed, quiet,

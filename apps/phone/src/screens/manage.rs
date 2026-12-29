@@ -9,8 +9,8 @@ use std::sync::Arc;
 use nsh_base::theme;
 use nsh_core::element::{Lifecycle, NavPage, WebNavigation};
 use nsh_core::prelude::*;
-use syncroh_mobile::SyncApp;
-use syncroh_mobile::phone::{Phone, capitalized};
+use syncroh_phone::SyncApp;
+use syncroh_phone::phone::{Phone, capitalized};
 
 use crate::parts::{header, problem, text_button};
 use crate::platform::{web_page_closed, web_page_opened};

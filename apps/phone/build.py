@@ -95,7 +95,7 @@ def check_versions() -> None:
             for package in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
     [workspace] = [path.parent for path in (HERE / ".nsh").glob("rust*/Cargo.lock")]
     tree = subprocess.run(
-        ["cargo", "tree", "--locked", "--package", "nsh-app-syncroh-phone-rust-android", "--edges", "normal,build",
+        ["cargo", "tree", "--locked", "--package", "nsh-app-syncroh-phone-app-rust-android", "--edges", "normal,build",
          "--target", "aarch64-linux-android", "--prefix", "none", "--format", "{p}"],
         cwd=workspace, check=True, capture_output=True, text=True,
     ).stdout

@@ -13,8 +13,8 @@ use nsh_core::element::Component;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
-use syncroh_mobile::phone::{Allowed, JoinState, Look, Phone, Status};
-use syncroh_mobile::{FolderOverview, Health, Need, NeedKind, Overview, State};
+use syncroh_phone::phone::{Allowed, JoinState, Look, Phone, Status};
+use syncroh_phone::{FolderOverview, Health, Need, NeedKind, Overview, State};
 
 use crate::platform::phone;
 use crate::root::{Route, Shown};

@@ -11,8 +11,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use syncroh_mobile::phone::{Allowed, Conditions, Status, System};
-use syncroh_mobile::{KeyVault, NetworkKind, VaultError};
+use syncroh_phone::phone::{Allowed, Conditions, Status, System};
+use syncroh_phone::{KeyVault, NetworkKind, VaultError};
 use tokio::sync::watch;
 
 use crate::platform::Permission;
@@ -92,6 +92,7 @@ pub(crate) async fn allow(_permission: Permission) -> bool {
     true
 }
 
+pub(crate) fn hear_notifications(_open: fn(&str)) {}
 pub(crate) fn open_battery_limits() {}
 pub(crate) fn never_fill_in() {}
 pub(crate) fn web_page_opened() {}

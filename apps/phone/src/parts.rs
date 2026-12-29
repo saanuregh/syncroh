@@ -7,7 +7,7 @@
 use nsh_base::{ButtonElement, button, switch, theme};
 use nsh_core::element::{ImageSrc, NavPage, Svg, Text, View};
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::Look;
+use syncroh_phone::phone::Look;
 
 /// A colour of `theme.json` that NSH has no name for.
 pub(crate) fn token(name: &'static str) -> impl Fn() -> AdaptiveColor + Copy + 'static {

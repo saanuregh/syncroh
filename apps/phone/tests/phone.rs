@@ -61,7 +61,7 @@ fn a_new_phone_joins_syncs_a_folder_and_stops_again() {
     let link = runtime.block_on(invite(&node, "phone", &["docs"])).link;
     computer.write("docs", "hello.txt", b"hello phone");
 
-    let root = Root::of::<syncroh_phone::App>();
+    let root = Root::of::<syncroh_phone_app::App>();
     let mut app = Headless::start(EngineConfig::new(root)).unwrap();
     see(&mut app, "Welcome to syncroh");
     app.press("role:button[Continue]").unwrap();

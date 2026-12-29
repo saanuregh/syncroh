@@ -1,5 +1,5 @@
 # The tray icon against a real daemon under the real systemd, in alice's session. A script
-# plays the panel and the notification server (`crates/syncroh-tray/tests/tray_host.py`), and a
+# plays the panel and the notification server (`apps/tray/tests/tray_host.py`), and a
 # fake `xdg-open` writes down what it was asked to open.
 {
   pkgs,

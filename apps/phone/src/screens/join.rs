@@ -9,7 +9,7 @@ use std::sync::Arc;
 use nsh_base::{input, progress, theme};
 use nsh_core::element::{AutoCapitalize, AutoFill, NavPage, View};
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::{JoinState, Phone};
+use syncroh_phone::phone::{JoinState, Phone};
 
 use crate::parts::{block, body, main_button, outline_button, page, problem, quiet, text_button};
 use crate::platform::{Permission, allow, never_fill_in};

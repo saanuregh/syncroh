@@ -6502,24 +6502,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syncroh-mobile"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "iroh",
- "keyring-core",
- "serde",
- "syncroh-node",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
 name = "syncroh-node"
 version = "0.1.0"
 dependencies = [
@@ -6567,15 +6549,32 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "iroh",
+ "keyring-core",
+ "serde",
+ "syncroh-node",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "syncroh-phone-app"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "iroh",
  "ndk-context",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
  "nsh-platform-android",
  "nsh-testing",
- "serde_json",
- "syncroh-mobile",
  "syncroh-node",
+ "syncroh-phone",
  "tempfile",
  "tokio",
  "tracing",

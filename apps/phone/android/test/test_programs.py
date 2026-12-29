@@ -5,7 +5,7 @@
 """Builds what `device_test.py` runs beside the app on an emulator: the engine's own storage
 tests, and the `syncroh` command, which is another device of the cluster.
 
-    nix develop .#android -c apps/phone/android/test_programs.py target/phone/programs
+    nix develop .#android -c apps/phone/android/test/test_programs.py target/phone/programs
 """
 
 import json
@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parents[3]
+ROOT = pathlib.Path(__file__).resolve().parents[4]
 STORAGE_TESTS = ["storage", "storage_limits", "storage_regressions"]
 # Emulators on CI and on most computers.
 ABI, TARGET, MIN_SDK = "x86_64", "x86_64-linux-android", "30"

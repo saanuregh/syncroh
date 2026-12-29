@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The app for Android and iOS. `syncroh_mobile::phone` decides everything; this crate shows it
+//! The app for Android and iOS. `syncroh_phone::phone` decides everything; this crate shows it
 //! with NSH and asks each system for what only that can do (`platform`).
 
 mod parts;
@@ -20,8 +20,7 @@ pub use root::App;
 #[native_module("syncroh/native")]
 fn native(registry: &mut Registry) {
     // Here and not in `Registry::setup`, which runs off the UI thread.
-    #[cfg(target_os = "android")]
-    root::hear_notifications();
+    platform::hear_notifications(root::open_from_notification);
     registry.register::<App>();
 }
 

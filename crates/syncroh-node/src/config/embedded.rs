@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `syncroh.toml` of an app that runs the node in its own process (`syncroh-mobile`). The
+//! The `syncroh.toml` of an app that runs the node in its own process (`syncroh-phone`). The
 //! app writes it, since its user never sees the file.
 
 use std::fs;

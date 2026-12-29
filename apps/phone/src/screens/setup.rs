@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use nsh_core::element::NavPage;
 use nsh_core::prelude::*;
-use syncroh_mobile::phone::{Allowed, Look, Phone};
+use syncroh_phone::phone::{Allowed, Look, Phone};
 
 use crate::parts::{block, line, main_button, outline_button, page, quiet, state_icon};
 use crate::platform::{Permission, allow};
