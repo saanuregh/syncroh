@@ -58,6 +58,8 @@ impl OverviewListener for Listener {
     fn changed(&self, overview: Overview) {
         self.0.lock().unwrap().push((Instant::now(), overview));
     }
+
+    fn needs_you(&self, _title: String, _text: String) {}
 }
 
 impl Listener {

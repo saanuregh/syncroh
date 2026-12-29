@@ -5,7 +5,7 @@
 //! The text of the Windows logon task: the XML the Task Scheduler reads, and the command line in
 //! it.
 
-use std::fmt::Write;
+use syncroh_windows::command_line::join;
 
 use super::MARKER;
 
@@ -20,7 +20,7 @@ pub fn xml(sid: &str, command: &[String]) -> String {
     let (program, arguments) = command
         .split_first()
         .map_or(("", &[][..]), |(program, rest)| (program.as_str(), rest));
-    let (program, arguments) = (escape(program), escape(&command_line(arguments)));
+    let (program, arguments) = (escape(program), escape(&join(arguments)));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -85,33 +85,6 @@ pub fn is_ours(printed: &[u8]) -> bool {
         .any(|part| part == MARKER.as_bytes())
 }
 
-/// `arguments` as one text that a program splits into the same arguments again. Backslashes count
-/// only before a quote, where each must be doubled.
-fn command_line(arguments: &[String]) -> String {
-    let mut line = String::new();
-    for argument in arguments {
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push('"');
-        let mut backslashes = 0;
-        for character in argument.chars() {
-            match character {
-                '\\' => backslashes += 1,
-                '"' => {
-                    let _ = write!(line, "{}", "\\".repeat(backslashes + 1));
-                    backslashes = 0;
-                }
-                _ => backslashes = 0,
-            }
-            line.push(character);
-        }
-        line.push_str(&"\\".repeat(backslashes));
-        line.push('"');
-    }
-    line
-}
-
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -147,11 +120,5 @@ mod tests {
         assert!(is_ours(&file));
         assert!(is_ours(xml.as_bytes()));
         assert!(!is_ours(xml.replace(MARKER, "Mine").as_bytes()));
-    }
-
-    #[test]
-    fn quotes_and_the_backslashes_before_them_are_escaped() {
-        let line = command_line(&[r#"a\"b\\c"#.to_owned(), String::new()]);
-        assert_eq!(line, r#""a\\\"b\\c" """#);
     }
 }

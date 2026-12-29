@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use syncroh_node::api::{FolderOverview, Health, Overview};
+use syncroh_node::text::{capitalized, one_line};
 
 /// More folders than this go into a submenu, so the actions stay close to the icon.
 const MAX_FOLDER_LINES: usize = 8;
@@ -239,13 +240,6 @@ fn line(label: &str, action: Action) -> Item {
     }
 }
 
-pub fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// At most `max` characters, with the middle left out: names often differ only at the end.
 fn shortened(name: &str, max: usize) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -257,17 +251,6 @@ fn shortened(name: &str, max: usize) -> String {
     let mut short: String = chars[..head].iter().collect();
     short.push('…');
     short.extend(&chars[chars.len() - tail..]);
-    short
-}
-
-/// `text` on one line of at most `max` characters.
-pub fn one_line(text: &str, max: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
-        return line;
-    }
-    let mut short: String = line.chars().take(max - 1).collect();
-    short.push('…');
     short
 }
 

@@ -34,6 +34,9 @@ use crate::paths::Paths;
 const MARKER: &str = "Written by `syncroh service install`, which overwrites changes made here.";
 
 const NIX_STORE: &str = "/nix/store";
+/// macOS runs a downloaded app that was never moved from a random path below a directory of
+/// this name, which is gone after a restart.
+const TRANSLOCATED: &str = "AppTranslocation";
 
 /// What an operating system's service manager does for us.
 trait Manager {
@@ -261,6 +264,9 @@ fn check_program(program: &Path) -> Result<()> {
             target.display()
         );
     }
+    if target.iter().any(|part| part == TRANSLOCATED) {
+        bail!("move Syncroh.app to the Applications folder and open it from there first");
+    }
     Ok(())
 }
 
@@ -338,11 +344,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_program_in_the_nix_store_is_refused() {
+    fn a_program_whose_path_will_not_last_is_refused() {
         let error = check_program(Path::new("/nix/store/abc-syncroh-0.1.0/bin/syncroh"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("Home Manager module"), "{error}");
+        check_program(Path::new("/x/AppTranslocation/1-2/d/Syncroh.app/syncroh")).unwrap_err();
         check_program(Path::new("/home/a/.local/bin/syncroh")).unwrap();
     }
 

@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use syncroh_node::news::{News, Note};
 use syncroh_node::paths::{Given, Paths};
+use syncroh_node::text::capitalized;
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
@@ -45,6 +47,9 @@ const APP_ID: &str = "io.github.saanuregh.syncroh";
 const FIRST_ANSWER: Duration = Duration::from_millis(300);
 /// Two clicks within this time are a double click, which opens the web UI once.
 const DOUBLE_CLICK: Duration = Duration::from_millis(600);
+/// The event that asks the tray of this login session to quit.
+#[cfg(windows)]
+const QUIT_EVENT: &str = "io.github.saanuregh.syncroh.tray.quit";
 
 /// Show syncroh's state in the system tray, with a menu to pause it and open its folders
 #[derive(Debug, Parser)]
@@ -53,6 +58,10 @@ struct Args {
     /// Open the web UI and exit, without a tray icon
     #[arg(long)]
     open: bool,
+    /// Ask the running tray icon to quit and exit, as the installer does before an update
+    #[cfg(windows)]
+    #[arg(long, conflicts_with = "open")]
+    quit: bool,
     /// The daemon's syncroh.toml, when it is not the default one
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -68,6 +77,8 @@ enum Message {
     Link(Link),
     Menu(MenuId),
     LeftClick,
+    #[cfg(windows)]
+    Quit,
 }
 
 fn main() -> ExitCode {
@@ -81,6 +92,11 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<()> {
+    #[cfg(windows)]
+    if args.quit {
+        syncroh_windows::event::signal(QUIT_EVENT).context("asking the tray icon to quit")?;
+        return Ok(());
+    }
     // Asked for once and early: on Linux the answer is wrong after an update replaced the file.
     let program = std::env::current_exe().context("finding this program")?;
     let absolute = |path: Option<PathBuf>| path.map(std::path::absolute).transpose();
@@ -105,12 +121,14 @@ fn run(args: Args) -> Result<()> {
             let send = Arc::clone(&send);
             move |link| send(Message::Link(link))
         });
+        #[cfg(windows)]
+        quit_when_asked(Arc::clone(&send));
         send_events(send);
         App {
             renderer: None,
             link: Link::Connecting,
             autostart,
-            told: notify::Told::default(),
+            news: News::default(),
             actions: Actions::new(cli, socket, refresh),
             clicked: None,
         }
@@ -121,9 +139,9 @@ fn run(args: Args) -> Result<()> {
 /// output there, so a failure is a notification as well.
 fn open(cli: &Cli) -> Result<()> {
     cli.open_ui().inspect_err(|error| {
-        let note = notify::Note {
+        let note = Note {
             title: "Could not open syncroh".to_owned(),
-            body: model::capitalized(&format!("{error:#}")),
+            body: capitalized(&format!("{error:#}")),
         };
         if let Err(error) = notify::show_and_wait(&note) {
             eprintln!("showing a notification: {error}");
@@ -171,6 +189,19 @@ fn given_flags(given: &Given) -> impl Iterator<Item = (&'static str, &Path)> {
 
 type Sender = Arc<dyn Fn(Message) + Send + Sync>;
 
+/// Without this the installer could only end the process, and a dead icon would stay behind.
+#[cfg(windows)]
+fn quit_when_asked(send: Sender) {
+    std::thread::spawn(move || {
+        let asked =
+            syncroh_windows::event::Event::create(QUIT_EVENT).and_then(|event| event.wait());
+        match asked {
+            Ok(()) => send(Message::Quit),
+            Err(error) => eprintln!("waiting to be asked to quit: {error}"),
+        }
+    });
+}
+
 fn send_events(send: Sender) {
     let menu = Arc::clone(&send);
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
@@ -194,7 +225,7 @@ struct App {
     renderer: Option<Renderer>,
     link: Link,
     autostart: Option<Autostart>,
-    told: notify::Told,
+    news: News,
     actions: Actions,
     clicked: Option<Instant>,
 }
@@ -205,7 +236,7 @@ impl App {
         match message {
             Message::Link(link) => {
                 if let Link::Up(overview) = &link
-                    && let Some(note) = self.told.news(&overview.needs, Instant::now())
+                    && let Some(note) = self.news.next(&overview.needs, Instant::now())
                 {
                     notify::show(note);
                 }
@@ -227,6 +258,8 @@ impl App {
                     None => {}
                 }
             }
+            #[cfg(windows)]
+            Message::Quit => return Ok(false),
         }
         self.show()?;
         Ok(true)

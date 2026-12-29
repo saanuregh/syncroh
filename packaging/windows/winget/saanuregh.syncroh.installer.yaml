@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: saanuregh.syncroh
+PackageVersion: "@VERSION@"
+MinimumOSVersion: 10.0.17763.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+Commands:
+  - syncroh
+ProductCode: io.github.saanuregh.syncroh
+# PATH and the start at login are choices: `winget install saanuregh.syncroh --custom "/PATH /LOGIN"`.
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /S
+ExpectedReturnCodes:
+  - InstallerReturnCode: 2
+    ReturnResponse: packageInUse
+  - InstallerReturnCode: 3
+    ReturnResponse: systemNotSupported
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/saanuregh/syncroh/releases/download/v@VERSION@/syncroh-@VERSION@-x86_64-setup.exe
+    InstallerSha256: "@SHA256:syncroh-@VERSION@-x86_64-setup.exe@"
+ManifestType: installer
+ManifestVersion: 1.10.0

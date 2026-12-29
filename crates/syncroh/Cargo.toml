@@ -40,4 +40,5 @@ sd-notify.workspace = true
 syncroh-windows.workspace = true
 
 [dev-dependencies]
+syncroh-windows.workspace = true
 tempfile.workspace = true

@@ -5737,6 +5737,7 @@ dependencies = [
  "directories",
  "notify-rust",
  "syncroh-node",
+ "syncroh-windows",
  "tray-icon",
  "winit",
 ]

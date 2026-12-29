@@ -26,6 +26,9 @@ pub struct DeviceConditions {
     pub battery_saver: bool,
     /// The user's own switch for syncing in the app.
     pub switched_on: bool,
+    /// Whether a screen is open that works only while syncing runs, such as joining a cluster or
+    /// the web UI. The user asked for that, so nothing else counts then.
+    pub needed_now: bool,
 }
 
 /// What the user allows. `defaultRunSettings` has the values for a new installation.
@@ -99,8 +102,11 @@ pub fn run_decision(conditions: DeviceConditions, settings: RunSettings) -> RunD
     }
 }
 
-/// The first reason to wait: what the user chose, then the battery, then the network.
+/// The first reason to wait, unless the app is needed now: what the user chose, then the battery, then the network.
 fn wait_reason(conditions: DeviceConditions, settings: RunSettings) -> Option<WaitReason> {
+    if conditions.needed_now {
+        return None;
+    }
     if !conditions.switched_on {
         return Some(WaitReason::SwitchedOff);
     }
@@ -136,6 +142,7 @@ mod tests {
         charging: false,
         battery_saver: false,
         switched_on: true,
+        needed_now: false,
     };
 
     #[test]
@@ -178,6 +185,10 @@ mod tests {
             charging: true,
             ..GOOD
         };
+        let needed = DeviceConditions {
+            needed_now: true,
+            ..off
+        };
         let cases = [
             (GOOD, default, None),
             (on(Net::Ethernet, false), default, None),
@@ -199,6 +210,7 @@ mod tests {
             (on(Net::NoNetwork, false), everything, Some(Why::NoNetwork)),
             (GOOD, charging_only, Some(Why::NotCharging)),
             (plugged_in, charging_only, None),
+            (needed, charging_only, None),
         ];
         for (conditions, settings, expected) in cases {
             let expected = expected.map_or(RunDecision::Run, |reason| RunDecision::Wait {

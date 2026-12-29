@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: saanuregh.syncroh
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: saanuregh
+PackageName: syncroh
+PackageUrl: https://github.com/saanuregh/syncroh
+License: MPL-2.0
+LicenseUrl: https://github.com/saanuregh/syncroh/blob/v@VERSION@/LICENSE
+ShortDescription: Post-quantum peer-to-peer folder sync
+Tags:
+  - file-sync
+  - p2p
+  - sync
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

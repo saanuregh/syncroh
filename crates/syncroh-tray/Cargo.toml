@@ -20,3 +20,9 @@ tray-icon = { workspace = true, features = ["ksni"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 winit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+syncroh-windows.workspace = true
+
+[dev-dependencies]
+syncroh-windows.workspace = true
