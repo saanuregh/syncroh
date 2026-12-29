@@ -14,6 +14,7 @@ those need a phone.
 import argparse
 import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -90,13 +91,36 @@ class Phone:
     def times(self, message: str) -> list[datetime.datetime]:
         """When the app logged `message`."""
         return [datetime.datetime.fromisoformat(line.split()[0])
-                for line in self.log().splitlines() if line.endswith(f": {message}")]
+                for line in self.log().splitlines() if f": {message}" in line]
 
     def picture(self, name: str) -> None:
         if self.out:
             # The system shows a frame a little after the app has drawn it.
             time.sleep(2)
             simctl("io", self.simulator, "screenshot", str(self.out / f"{name}.png"))
+
+
+def leave_and_return(phone: Phone, process: str, times: int) -> datetime.timedelta:
+    """How long the engine held its files after the user left for the `times`th time."""
+    phone.leave()
+    left = eventually("iOS tells the app that the user left", lambda: phone.times("the user left syncroh")[times - 1 :])
+    load = []
+
+    def ended():
+        if len(load) < 40:
+            # Whether the app waits for its turn on the processor, or for a timer.
+            state = subprocess.run(["ps", "-o", "pri=,stat=,time=", "-p", process], check=False, capture_output=True,
+                                   text=True).stdout
+            load.append(f"{os.getloadavg()[0]:.0f}/{' '.join(state.split())}")
+        return phone.times("the turn has ended")[times - 1 :]
+
+    held = eventually("the engine has let go of its files", ended)[0] - left[0]
+    print(f"the engine held its files for {held.total_seconds():.1f} s after the user left", flush=True)
+    print(f"load of {os.cpu_count()} processors / priority, state and time of the app: {', '.join(load[::4])}")
+    if phone.open() != process:
+        raise Failed("the app ended in the background")
+    eventually("the engine starts again", lambda: len(phone.devices()) == times + 1)
+    return held
 
 
 def test(phone: Phone) -> None:
@@ -116,18 +140,14 @@ def test(phone: Phone) -> None:
     process = phone.open()
     eventually("the engine starts", phone.devices)
     phone.picture("join")
-    phone.leave()
-    [left] = eventually("iOS tells the app that the user left", lambda: phone.times("the user left syncroh"))
-    [stopped] = eventually("the engine stops", lambda: phone.times("stopping"))
-    print(f"the engine stopped {(stopped - left).total_seconds():.1f} s after the user left", flush=True)
-    if stopped - left > IN_BACKGROUND:
-        raise Failed("the engine ran longer than iOS lets it")
-    if phone.open() != process:
-        raise Failed("the app ended in the background")
-    eventually("the engine starts again", lambda: len(phone.devices()) == 2)
+    slow = []
+    for times in (1, 2):
+        slow.append(leave_and_return(phone, process, times))
     phone.end()
     phone.open()
-    eventually("the engine starts in a new process", lambda: len(phone.devices()) == 3)
+    eventually("the engine starts in a new process", lambda: len(phone.devices()) == 4)
+    if max(slow) > IN_BACKGROUND:
+        raise Failed("the engine held its files longer than iOS lets it")
     if len(set(phone.devices())) != 1:
         raise Failed(f"the phone did not keep its key: {phone.devices()}")
     if errors := re.findall(r"^.* ERROR .*$", phone.log(), re.MULTILINE):

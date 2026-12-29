@@ -108,11 +108,12 @@ fn left(main: MainThreadMarker) {
 async fn sync_in(phone: &Arc<Phone>, turn: Turn, limit: Duration, over: &Notify) -> bool {
     let over = async {
         tokio::select! {
-            () = sleep(limit) => {}
+            () = sleep(limit) => info!("the time for this turn is over"),
             () = over.notified() => info!("iOS wants the phone back"),
         }
     };
     let synced = phone.sync_and_end(turn, over).await;
+    info!(synced, "the turn has ended");
     if synced {
         remind(phone);
     }
