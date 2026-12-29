@@ -201,6 +201,17 @@ pub fn create(dir: &File, name: &Name, new: New) -> Result<File, Error> {
     })
 }
 
+/// `options` with those that every open has.
+fn all_options(options: u32) -> u32 {
+    let mut options =
+        options | wdk::FILE_SYNCHRONOUS_IO_NONALERT | wdk::FILE_OPEN_FOR_BACKUP_INTENT;
+    // Windows refuses this for a directory, which has no content to recall. Wine does not.
+    if options & wdk::FILE_DIRECTORY_FILE == 0 {
+        options |= wdk::FILE_OPEN_NO_RECALL;
+    }
+    options
+}
+
 fn nt_create(
     dir: &File,
     name: &[u16],
@@ -225,10 +236,6 @@ fn nt_create(
         SecurityDescriptor: ptr::null(),
         SecurityQualityOfService: ptr::null(),
     };
-    let options = options
-        | wdk::FILE_SYNCHRONOUS_IO_NONALERT
-        | wdk::FILE_OPEN_FOR_BACKUP_INTENT
-        | wdk::FILE_OPEN_NO_RECALL;
     let mut handle: HANDLE = INVALID_HANDLE_VALUE;
     let mut io = IO_STATUS_BLOCK::default();
     // SAFETY: `object` points at `object_name`, which points at `name`; they, `handle` and `io`
@@ -244,7 +251,7 @@ fn nt_create(
             attributes,
             SHARE_ALL,
             disposition,
-            options,
+            all_options(options),
             ptr::null(),
             0,
         )
@@ -479,6 +486,17 @@ mod tests {
         assert_eq!(unix_ns(ticks(199)), 100);
         assert_eq!(ticks(i64::MIN), UNIX_EPOCH_TICKS + i64::MIN.div_euclid(100));
         assert_eq!(unix_ns(i64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn only_a_file_is_opened_without_a_recall() {
+        let recalls = |options| all_options(options) & wdk::FILE_OPEN_NO_RECALL == 0;
+        assert!(recalls(wdk::FILE_DIRECTORY_FILE));
+        assert!(recalls(
+            wdk::FILE_DIRECTORY_FILE | wdk::FILE_OPEN_REPARSE_POINT
+        ));
+        assert!(!recalls(wdk::FILE_NON_DIRECTORY_FILE));
+        assert!(!recalls(wdk::FILE_OPEN_REPARSE_POINT));
     }
 
     #[test]
