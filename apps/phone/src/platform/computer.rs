@@ -93,6 +93,7 @@ pub(crate) async fn allow(_permission: Permission) -> bool {
 }
 
 pub(crate) fn open_battery_limits() {}
+pub(crate) fn never_fill_in() {}
 pub(crate) fn web_page_opened() {}
 pub(crate) fn web_page_closed() {}
 

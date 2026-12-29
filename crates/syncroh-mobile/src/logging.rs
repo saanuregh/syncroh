@@ -17,8 +17,8 @@ static LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Writes the engine's log to daily files `syncroh.log.<date>` in the directory `dir`, which is
 /// created if needed, and deletes files older than a week. Call it once, before
-/// [`SyncApp::start`](crate::SyncApp::start); later calls in the same process do nothing. The log names the user's
-/// files, so keep the directory private to the app.
+/// [`SyncApp::start`](crate::SyncApp::start); later calls in the same process do nothing. The log
+/// names the user's files, so keep the directory private to the app.
 pub fn init_logging(dir: PathBuf) -> Result<(), AppError> {
     let mut log_dir = LOG_DIR.lock().unwrap_or_else(PoisonError::into_inner);
     if log_dir.is_some() {

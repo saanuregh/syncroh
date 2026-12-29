@@ -13,7 +13,7 @@ mod system;
 
 use std::fs;
 use std::future::Future;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, broadcast, watch};
@@ -78,6 +78,7 @@ pub struct Phone {
     busy: watch::Sender<bool>,
     joining: Joining,
     messages: broadcast::Sender<String>,
+    background: Mutex<()>,
 }
 
 impl Phone {
@@ -97,6 +98,7 @@ impl Phone {
             busy: watch::Sender::new(false),
             joining: Joining::default(),
             messages: broadcast::Sender::new(MESSAGES),
+            background: Mutex::default(),
             system,
         });
         let runtime = runtime()?;
@@ -151,9 +153,18 @@ impl Phone {
             *old = allowed;
             changed
         });
-        if self.settings.watch().borrow().background() {
-            self.system.run_in_background(true);
-        }
+        self.follow_background();
+    }
+
+    /// Runs the app in the background, or no longer, as the user wants it now. The lock keeps two
+    /// threads from leaving it as it was before the last change.
+    fn follow_background(&self) {
+        let _one = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let on = self.settings.watch().borrow().background();
+        self.system.run_in_background(on);
     }
 
     /// Keeps the engine running, whatever the conditions are, until the answer is dropped.
@@ -412,10 +423,10 @@ impl Phone {
                     Some(status) => {
                         self.system.show_status(status);
                         if shown.is_none() {
-                            self.system.run_in_background(true);
+                            self.follow_background();
                         }
                     }
-                    None => self.system.run_in_background(false),
+                    None => self.follow_background(),
                 }
                 shown = status;
             }

@@ -236,32 +236,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Build and sign the APK
+      - run: nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a
+      # Only this step has the key: the one before runs the build scripts of every dependency.
+      - name: Sign the APK
         env:
           KEYSTORE_BASE64: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-          NSH_KEYSTORE_PASSWORD: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEYSTORE: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ needs.version.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          KEYSTORE: ${{ runner.temp }}/release.keystore
           PUBLISH: ${{ needs.version.outputs.publish }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            base64 -d <<<"$KEYSTORE_BASE64" >"$ANDROID_KEYSTORE"
+            base64 -d <<<"$KEYSTORE_BASE64" >"$KEYSTORE"
           elif [ "$PUBLISH" = true ]; then
             echo "::warning::no signing key, so this release has no APK"
             exit 0
           else
-            export NSH_KEYSTORE_PASSWORD=throwaway
-            nix develop .#android -c keytool -genkeypair -keystore "$ANDROID_KEYSTORE" -storepass throwaway \
+            export KEYSTORE_PASSWORD=throwaway
+            nix develop .#android -c keytool -genkeypair -keystore "$KEYSTORE" -storepass:env KEYSTORE_PASSWORD \
               -alias syncroh -keyalg RSA -keysize 3072 -validity 1 -dname CN=throwaway
           fi
-          nix develop .#android -c apps/phone/build.py package --target android --abi arm64-v8a \
-            --keystore "$ANDROID_KEYSTORE" --key-alias syncroh
           mkdir dist
-          apk="dist/syncroh-$VERSION-android-arm64.apk"
-          cp apps/phone/.nsh/out/syncroh.apk "$apk"
-          # shellcheck disable=SC2016 # the inner shell expands it
-          nix develop .#android -c sh -c '"$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$1" &&
-            "$ANDROID_HOME"/build-tools/*/zipalign -c -P 16 4 "$1"' - "$apk"
+          nix develop .#android -c apps/phone/android/sign.sh apps/phone/.nsh/out/syncroh.apk \
+            "dist/syncroh-$VERSION-android-arm64.apk"
+          rm "$KEYSTORE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-android

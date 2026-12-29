@@ -27,13 +27,17 @@ final class Notes {
 
     private Notes() {}
 
-    private static NotificationManager manager() {
+    private static boolean channelsMade;
+
+    private static synchronized NotificationManager manager() {
         NotificationManager manager = App.context.getSystemService(NotificationManager.class);
+        if (channelsMade) return manager;
         NotificationChannel status =
                 new NotificationChannel(STATUS, "Syncing in the background", NotificationManager.IMPORTANCE_LOW);
         status.setShowBadge(false);
         manager.createNotificationChannels(List.of(
                 status, new NotificationChannel(NEEDS, "Something needs you", NotificationManager.IMPORTANCE_DEFAULT)));
+        channelsMade = true;
         return manager;
     }
 
@@ -95,7 +99,10 @@ final class Notes {
     /** Opens the app at `screen`, which the app reads as the pressed notification's payload. */
     private static PendingIntent open(String screen) {
         Intent intent = App.context.getPackageManager().getLaunchIntentForPackage(App.context.getPackageName());
-        intent.setAction("io.github.saanuregh.syncroh.OPEN").putExtra("screen", screen);
+        // The one that is open comes to the front, and not a second one on top of it.
+        intent.setAction("io.github.saanuregh.syncroh.OPEN")
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("screen", screen);
         return PendingIntent.getActivity(
                 App.context, screen.hashCode(), intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }

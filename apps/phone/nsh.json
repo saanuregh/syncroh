@@ -13,7 +13,7 @@
     }
   },
   "capabilities": {
-    "webview": { "hosts": ["127.0.0.1"] },
+    "webview": { "runtimeOrigin": true },
     "clipboard": true
   },
   "android": {

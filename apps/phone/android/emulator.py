@@ -10,7 +10,8 @@ The shell decides which Android it is.
 
 The emulator, its disk and its adb server are the command's own: they use a temporary directory
 and free ports, and are gone when the command ends. `ANDROID_SERIAL` and
-`ANDROID_ADB_SERVER_PORT` in the command's environment name them. Needs /dev/kvm.
+`ANDROID_ADB_SERVER_PORT` in the command's environment name them, and `EMULATOR_CAMERA` the PNG file
+its camera sees, for the command to write before it opens the camera. Needs /dev/kvm.
 """
 
 import argparse
@@ -76,6 +77,7 @@ def main() -> int:
             "ANDROID_AVD_HOME": str(home / "avd"),
             "ANDROID_ADB_SERVER_PORT": str(free_ports(1)),
             "ANDROID_SERIAL": f"emulator-{port}",
+            "EMULATOR_CAMERA": str(home / "camera.png"),
         }
         (home / "avd").mkdir()
         image = f"system-images;android-{os.environ['EMULATOR_API']};default;x86_64"
@@ -93,7 +95,8 @@ def main() -> int:
             emulator = subprocess.Popen(
                 ["emulator", "-avd", "test", "-port", str(port), "-no-window", "-no-audio",
                  "-no-boot-anim", "-no-snapshot", "-no-metrics", "-gpu", "swiftshader_indirect",
-                 "-memory", "3072", "-cores", "4", "-partition-size", "6144"],
+                 "-memory", "3072", "-cores", "4", "-partition-size", "6144",
+                 "-camera-back", f"imagefile:{env['EMULATOR_CAMERA']}"],
                 env=env,
                 stdout=output,
                 stderr=subprocess.STDOUT,

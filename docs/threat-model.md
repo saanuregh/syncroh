@@ -258,6 +258,9 @@ on Unix: they can take over any file.
   Android hides files from the app, which would look deleted, so the engine does not run then.
 - The web UI listens on a random loopback port. Other apps can reach the port but cannot sign in; the
   app's own web view gets a one-use login link and opens no other address.
+- Android refuses an app unencrypted HTTP unless its manifest allows it. The app needs it for that
+  loopback page and can allow it only for every address, so nothing but the code keeps other plain
+  HTTP out: iroh and the engine use none for the content or the keys of a cluster.
 - An invite link pasted from the clipboard is removed from it.
 
 ### New devices joining

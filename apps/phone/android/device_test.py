@@ -12,13 +12,16 @@ pictures of the screens and the log.
 """
 
 import argparse
+import os
 import pathlib
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 APP = "io.github.saanuregh.syncroh"
 HOME = f"/data/data/{APP}/no_backup"
@@ -117,8 +120,37 @@ class Computer:
         return shell(f"cat {COMPUTER}/docs/{name}", check=False)
 
     def invite(self, name: str) -> str:
-        made = self.run("device", "invite", name, "--folder", "docs")
-        return re.search(r"^link:\s*(\S+)", made, re.MULTILINE)[1]
+        """All that the terminal shows of a new invite."""
+        return self.run("device", "invite", name, "--folder", "docs")
+
+
+def link_of(invite: str) -> str:
+    return re.search(r"^link:\s*(\S+)", invite, re.MULTILINE)[1]
+
+
+def show_code(invite: str) -> None:
+    """Holds the terminal with the invite's QR code in front of the camera."""
+    halves = {" ": (0, 0), "▀": (1, 0), "▄": (0, 1), "█": (1, 1)}
+    lines = [line for line in invite.splitlines() if set(line) & set("▀▄█")]
+    width = max(map(len, lines))
+    dots = [[halves[sign][half] for sign in line.ljust(width)] for line in lines for half in (0, 1)]
+    # Black around the code. Of a 4:3 image the app gets the left part, upright and 9:16.
+    high = width * 5 // 2
+    wide = high * 4 // 3
+    left, top = high * 9 // 32 - width // 2, (high - len(dots)) // 2
+    rows = [[0] * wide for _ in range(high)]
+    for y, row in enumerate(dots):
+        rows[top + y][left : left + width] = row
+    size = 8
+    pixels = b"".join((b"\0" + bytes(255 * dot for dot in row for _ in range(size))) * size for row in rows)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", wide * size, high * size, 8, 0, 0, 0, 0)
+    pathlib.Path(os.environ["EMULATOR_CAMERA"]).write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+    )
 
 
 class Phone:
@@ -239,7 +271,7 @@ def join_and_sync(phone: Phone, computer: Computer) -> None:
     computer.write("hello.txt", "hello phone")
     phone.press("Type the 12 words")
     phone.press("The 12 words of the invite")
-    shell(f"input text {shlex.quote(computer.invite("phone"))}")
+    shell(f"input text {shlex.quote(link_of(computer.invite("phone")))}")
     phone.press("Join")
     phone.see("Shared with this phone")
     phone.picture("offered")
@@ -316,6 +348,54 @@ def web_page(phone: Phone, _computer: Computer) -> None:
     eventually("the service is back", phone.service)
 
 
+def notification(phone: Phone, _computer: Computer) -> None:
+    """The service's notification opens the app that is open already, and switches syncing off."""
+    for _ in range(2):
+        phone.leave()
+        shell("cmd statusbar expand-notifications")
+        phone.press("All synced")
+        phone.see("docs, synced")
+    activities = shell(f"dumpsys activity activities | grep -c 'Hist .*{APP}/'", check=False).strip()
+    if activities != "1":
+        raise Failed(f"the app is open {activities} times")
+    shell("cmd statusbar expand-notifications")
+    if not phone.find("Switch off"):
+        phone.press("Expand")
+    phone.press("Switch off")
+    eventually("the service ends", lambda: not phone.service())
+    shell("cmd statusbar collapse")
+
+
+def tile(phone: Phone, _computer: Computer) -> None:
+    """The tile switches syncing on and off."""
+    name = f"{APP}/{APP}.SyncTile"
+    shell(f"cmd statusbar add-tile {name}; cmd statusbar expand-settings")
+    time.sleep(2)
+    shell(f"cmd statusbar click-tile {name}")
+    eventually("the service starts", phone.service)
+    phone.expect_title("All synced")
+    phone.picture("tile")
+    shell(f"cmd statusbar click-tile {name}")
+    eventually("the service ends", lambda: not phone.service())
+    shell(f"cmd statusbar click-tile {name}")
+    eventually("the service is back", phone.service)
+    shell(f"cmd statusbar collapse; cmd statusbar remove-tile {name}")
+    phone.expect_title("All synced")
+
+
+def ended_by_android(phone: Phone, _computer: Computer) -> None:
+    """Android ends the app without a screen and starts the service again, or not: it does not crash."""
+    phone.leave()
+    # After a while without a screen Android refuses to start services from there.
+    time.sleep(15)
+    shell(f"kill -9 {phone.running()}")
+    eventually("it syncs again or says that it does not",
+               lambda: phone.service() or "syncroh is not running" in shell("dumpsys notification --noredact"), 90)
+    phone.open()
+    eventually("the service is back", phone.service)
+    phone.see("docs, synced")
+
+
 def conditions(phone: Phone, _computer: Computer) -> None:
     """The engine waits while the user's rules say so, and goes on by itself."""
     phone.leave()
@@ -351,8 +431,9 @@ def same_device(phone: Phone, computer: Computer) -> None:
 
 def access_revoked(phone: Phone, _computer: Computer) -> None:
     """Without access to files the engine does not run: Android would show it no files."""
-    before = phone.starts()
+    before, process = phone.starts(), phone.running()
     allow_files(False)
+    eventually("Android ends the app", lambda: phone.running() != process)
     phone.open()
     phone.see("Allow files to continue")
     if phone.starts() != before:
@@ -384,9 +465,43 @@ def reboot(phone: Phone, computer: Computer) -> None:
         raise Failed("opening the app ended the one in the background")
 
 
+def scan(phone: Phone, computer: Computer) -> None:
+    """A new phone joins with the code in the computer's terminal, and syncs a folder it picks."""
+    allow_files(False)
+    shell(f"pm clear {APP}")
+    configure()
+    first_start(phone, computer)
+    show_code(computer.invite("camera"))
+    phone.press("Scan the code")
+    phone.press("While using the app")
+    phone.see("Shared with this phone")
+    phone.press("Add docs")
+    phone.press("Choose a folder")
+    # A new one: the folders in the list do not answer `input tap` on API 30.
+    phone.press("Create new folder")
+    phone.see("OK")
+    shell("input text picked")
+    phone.press("OK")
+    eventually("the folder opens", lambda: not phone.find("DCIM"))
+    phone.press("Use this folder")
+    phone.press("Allow")
+    phone.see("/storage/emulated/0/picked")
+    phone.press("Add folder")
+    phone.see("All synced")
+    eventually("the files arrive", lambda: shell("cat /sdcard/picked/hello.txt", check=False) == "hello phone")
+
+
 TESTS = [
-    storage, first_start, join_and_sync, screens, save_log, web_page, conditions, same_device, access_revoked, reboot,
+    storage, first_start, join_and_sync, screens, save_log, web_page, notification, tile,
+    ended_by_android, conditions, same_device, access_revoked, reboot, scan,
 ]
+
+
+def configure() -> None:
+    # Both devices are on this phone: no relay and no discovery, only the invite's addresses.
+    owner = shell(f"stat -c %u:%g /data/data/{APP}").strip()
+    shell(f"mkdir -p {HOME}/syncroh; cat > {HOME}/syncroh/syncroh.toml", input=CONFIG.format(name="phone", keys="keychain"))
+    shell(f"chown -R {owner} {HOME}; restorecon -R {HOME}")
 
 
 def install(apk: pathlib.Path, programs: pathlib.Path) -> None:
@@ -394,16 +509,16 @@ def install(apk: pathlib.Path, programs: pathlib.Path) -> None:
     become_root()
     # A slow emulator says that its own apps hang, over the app. The log below tells about ours.
     shell("settings put global hide_error_dialogs 1")
+    # One from the start of Android may be there already.
+    if Phone(None).find("System UI isn't responding"):
+        Phone(None).press("Wait")
     adb("uninstall", APP, check=False)
     adb("install", str(apk))
-    shell(f"rm -rf {PROGRAMS} /sdcard/docs; mkdir {PROGRAMS}")
+    shell(f"rm -rf {PROGRAMS} /sdcard/docs /sdcard/picked; mkdir {PROGRAMS}")
     for program in programs.iterdir():
         adb("push", str(program), f"{PROGRAMS}/{program.name}")
     shell(f"chmod 755 {PROGRAMS}/*")
-    # Both devices are on this phone: no relay and no discovery, only the invite's addresses.
-    owner = shell(f"stat -c %u:%g /data/data/{APP}").strip()
-    shell(f"mkdir -p {HOME}/syncroh; cat > {HOME}/syncroh/syncroh.toml", input=CONFIG.format(name="phone", keys="keychain"))
-    shell(f"chown -R {owner} {HOME}; restorecon -R {HOME}")
+    configure()
     adb("logcat", "-c")
 
 

@@ -24,8 +24,8 @@ use computer as system;
 #[cfg(target_os = "android")]
 pub(crate) use android::scanner;
 pub(crate) use system::{
-    allow, choose_folder, folder_for, open_battery_limits, refusal, save_log, short_path,
-    web_page_closed, web_page_opened,
+    allow, choose_folder, folder_for, never_fill_in, open_battery_limits, refusal, save_log,
+    short_path, web_page_closed, web_page_opened,
 };
 
 /// Something the app asks the user to allow.

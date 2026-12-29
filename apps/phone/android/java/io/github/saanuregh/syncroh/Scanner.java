@@ -7,6 +7,7 @@ package io.github.saanuregh.syncroh;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -40,11 +41,8 @@ import java.util.Map;
 @SuppressLint("ViewConstructor") // Only the app's Rust code makes one.
 final class Scanner extends TextureView implements TextureView.SurfaceTextureListener {
     private final long id;
-    private HandlerThread thread;
-    private Handler handler;
-    private CameraDevice camera;
-    private ImageReader images;
-    private Size size;
+    /** The camera while it is open or being opened. Main thread only. */
+    private Session session;
 
     Scanner(Context context, long id) {
         super(context);
@@ -54,15 +52,15 @@ final class Scanner extends TextureView implements TextureView.SurfaceTextureLis
 
     @Override
     public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
-        thread = new HandlerThread("syncroh-scanner");
-        thread.start();
-        handler = new Handler(thread.getLooper());
-        try {
-            open(texture);
-            fill(width, height);
-        } catch (CameraAccessException | RuntimeException error) {
-            failed(error.getMessage());
-        }
+        if (getWindowVisibility() == VISIBLE) open();
+    }
+
+    /** Android takes the camera from an app that is not on the screen. */
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility != VISIBLE) close();
+        else if (isAvailable()) open();
     }
 
     @Override
@@ -79,61 +77,173 @@ final class Scanner extends TextureView implements TextureView.SurfaceTextureLis
     @Override
     public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
 
-    void close() {
-        if (handler == null) return;
-        // On the camera's own thread, which may be opening it now.
-        handler.post(() -> {
-            if (camera != null) camera.close();
-            if (images != null) images.close();
-            camera = null;
-            images = null;
-        });
-        thread.quitSafely();
-        handler = null;
+    private void open() {
+        if (session != null) return;
+        try {
+            session = new Session(getContext().getSystemService(CameraManager.class), getSurfaceTexture());
+            fill(getWidth(), getHeight());
+        } catch (CameraAccessException | RuntimeException error) {
+            failed(error.getMessage());
+        }
     }
 
-    @SuppressLint("MissingPermission") // The app asks before it shows this.
-    private void open(SurfaceTexture texture) throws CameraAccessException {
-        CameraManager manager = getContext().getSystemService(CameraManager.class);
-        String[] cameras = manager.getCameraIdList();
-        if (cameras.length == 0) throw new IllegalStateException("this phone has none");
-        String chosen = cameras[0];
-        for (String one : cameras) {
-            Integer facing = manager.getCameraCharacteristics(one).get(CameraCharacteristics.LENS_FACING);
-            if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
-                chosen = one;
-                break;
+    private void close() {
+        if (session != null) session.close();
+        session = null;
+    }
+
+    /**
+     * Fills the view with the picture, upright and not stretched. The system stretches it to the
+     * view, turned as for an upright phone, whose sensor lies on its side.
+     */
+    private void fill(int width, int height) {
+        if (session == null || width == 0 || height == 0) return;
+        Size size = session.size;
+        int turned = getDisplay().getRotation();
+        boolean onItsSide = turned == Surface.ROTATION_90 || turned == Surface.ROTATION_270;
+        RectF view = new RectF(0, 0, width, height);
+        RectF picture = new RectF(0, 0, size.getHeight(), size.getWidth());
+        picture.offset(view.centerX() - picture.centerX(), view.centerY() - picture.centerY());
+        float scale = onItsSide
+                ? Math.max((float) height / size.getHeight(), (float) width / size.getWidth())
+                : Math.max((float) width / size.getHeight(), (float) height / size.getWidth());
+        Matrix matrix = new Matrix();
+        matrix.setRectToRect(view, picture, Matrix.ScaleToFit.FILL);
+        matrix.postScale(scale, scale, view.centerX(), view.centerY());
+        matrix.postRotate(-90 * turned, view.centerX(), view.centerY());
+        setTransform(matrix);
+    }
+
+    private void failed(String why) {
+        nativeFailed(id, why == null ? "it does not answer" : why);
+    }
+
+    /** One opened camera with a thread of its own, on which all but its start and end happens. */
+    private final class Session extends CameraDevice.StateCallback {
+        final Size size;
+        private final HandlerThread thread = new HandlerThread("syncroh-scanner");
+        private final Handler handler;
+        private final Surface preview;
+        private final ImageReader images;
+        private CameraDevice camera;
+        private volatile boolean closed;
+
+        @SuppressLint("MissingPermission") // The app asks before it shows this.
+        Session(CameraManager manager, SurfaceTexture texture) throws CameraAccessException {
+            String chosen = backCamera(manager);
+            size = sizeOf(manager.getCameraCharacteristics(chosen));
+            texture.setDefaultBufferSize(size.getWidth(), size.getHeight());
+            preview = new Surface(texture);
+            images = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
+            thread.start();
+            handler = new Handler(thread.getLooper());
+            images.setOnImageAvailableListener(this::read, handler);
+            try {
+                manager.openCamera(chosen, this, handler);
+            } catch (CameraAccessException | RuntimeException error) {
+                close();
+                throw error;
             }
         }
-        size = sizeOf(manager.getCameraCharacteristics(chosen));
-        texture.setDefaultBufferSize(size.getWidth(), size.getHeight());
-        Surface preview = new Surface(texture);
-        images = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
-        images.setOnImageAvailableListener(this::read, handler);
-        Surface codes = images.getSurface();
-        manager.openCamera(chosen, new CameraDevice.StateCallback() {
-            @Override
-            public void onOpened(CameraDevice opened) {
-                camera = opened;
-                try {
-                    show(opened, preview, codes);
-                } catch (CameraAccessException | RuntimeException error) {
-                    failed(error.getMessage());
-                }
-            }
 
-            @Override
-            public void onDisconnected(CameraDevice lost) {
-                lost.close();
-                camera = null;
-            }
+        void close() {
+            closed = true;
+            // On the camera's own thread, which may be opening it now.
+            handler.post(this::release);
+            thread.quitSafely();
+        }
 
-            @Override
-            public void onError(CameraDevice broken, int code) {
-                onDisconnected(broken);
-                failed("error " + code);
+        private void release() {
+            if (camera != null) camera.close();
+            camera = null;
+            images.close();
+            preview.release();
+        }
+
+        @Override
+        public void onOpened(CameraDevice opened) {
+            if (closed) {
+                opened.close();
+                return;
             }
-        }, handler);
+            camera = opened;
+            try {
+                show();
+            } catch (CameraAccessException | RuntimeException error) {
+                broken(error.getMessage());
+            }
+        }
+
+        @Override
+        public void onDisconnected(CameraDevice lost) {
+            lost.close();
+            broken("another app took it");
+        }
+
+        @Override
+        public void onError(CameraDevice failing, int code) {
+            failing.close();
+            broken("error " + code);
+        }
+
+        /** Closed by the app meanwhile, it is not missed. */
+        private void broken(String why) {
+            if (!closed) failed(why);
+        }
+
+        private void show() throws CameraAccessException {
+            CaptureRequest.Builder request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            request.addTarget(preview);
+            request.addTarget(images.getSurface());
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            camera.createCaptureSession(new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    List.of(new OutputConfiguration(preview), new OutputConfiguration(images.getSurface())),
+                    handler::post,
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            try {
+                                session.setRepeatingRequest(request.build(), null, handler);
+                            } catch (CameraAccessException | IllegalStateException error) {
+                                broken(error.getMessage());
+                            }
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {
+                            broken("it does not support this size");
+                        }
+                    }));
+        }
+
+        private void read(ImageReader reader) {
+            try (Image image = reader.acquireLatestImage()) {
+                if (image == null) return;
+                Image.Plane brightness = image.getPlanes()[0];
+                ByteBuffer buffer = brightness.getBuffer();
+                byte[] bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                int stride = brightness.getRowStride();
+                LuminanceSource source = new PlanarYUVLuminanceSource(
+                        bytes, stride, image.getHeight(), 0, 0,
+                        Math.min(image.getWidth(), stride), image.getHeight(), false);
+                String text = decode(source);
+                // Also light codes on a dark ground, as a terminal prints them.
+                if (text == null) text = decode(source.invert());
+                if (text != null) nativeFound(id, text);
+            }
+        }
+    }
+
+    private static String backCamera(CameraManager manager) throws CameraAccessException {
+        String[] cameras = manager.getCameraIdList();
+        if (cameras.length == 0) throw new IllegalStateException("this phone has none");
+        for (String one : cameras) {
+            Integer facing = manager.getCameraCharacteristics(one).get(CameraCharacteristics.LENS_FACING);
+            if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) return one;
+        }
+        return cameras[0];
     }
 
     /** The size nearest to 1280 x 720, which is enough for a code and quick to read. */
@@ -148,66 +258,6 @@ final class Scanner extends TextureView implements TextureView.SurfaceTextureLis
         return best;
     }
 
-    private void show(CameraDevice opened, Surface preview, Surface codes) throws CameraAccessException {
-        CaptureRequest.Builder request = opened.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-        request.addTarget(preview);
-        request.addTarget(codes);
-        request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-        opened.createCaptureSession(new SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
-                List.of(new OutputConfiguration(preview), new OutputConfiguration(codes)),
-                handler::post,
-                new CameraCaptureSession.StateCallback() {
-                    @Override
-                    public void onConfigured(CameraCaptureSession session) {
-                        try {
-                            session.setRepeatingRequest(request.build(), null, handler);
-                        } catch (CameraAccessException | IllegalStateException error) {
-                            // The screen closed meanwhile.
-                            if (camera != null) failed(error.getMessage());
-                        }
-                    }
-
-                    @Override
-                    public void onConfigureFailed(CameraCaptureSession session) {
-                        failed("it does not support this size");
-                    }
-                }));
-    }
-
-    /** Fills the view with the picture, which the system stretches to it, without stretching it. */
-    private void fill(int width, int height) {
-        if (size == null || width == 0 || height == 0) return;
-        // The sensor is turned by 90 degrees to an upright phone.
-        boolean upright = height >= width || getResources().getConfiguration().orientation == 1;
-        float picture = upright
-                ? (float) size.getHeight() / size.getWidth()
-                : (float) size.getWidth() / size.getHeight();
-        float view = (float) width / height;
-        Matrix matrix = new Matrix();
-        if (picture < view) matrix.setScale(1, view / picture, width / 2f, height / 2f);
-        else matrix.setScale(picture / view, 1, width / 2f, height / 2f);
-        setTransform(matrix);
-    }
-
-    private void read(ImageReader reader) {
-        try (Image image = reader.acquireLatestImage()) {
-            if (image == null) return;
-            Image.Plane brightness = image.getPlanes()[0];
-            ByteBuffer buffer = brightness.getBuffer();
-            byte[] bytes = new byte[buffer.remaining()];
-            buffer.get(bytes);
-            int stride = brightness.getRowStride();
-            LuminanceSource source = new PlanarYUVLuminanceSource(
-                    bytes, stride, image.getHeight(), 0, 0,
-                    Math.min(image.getWidth(), stride), image.getHeight(), false);
-            String text = decode(source);
-            // Also light codes on a dark ground, as a terminal prints them.
-            if (text == null) text = decode(source.invert());
-            if (text != null) nativeFound(id, text);
-        }
-    }
-
     private static String decode(LuminanceSource source) {
         Map<DecodeHintType, Object> hints = Map.of(
                 DecodeHintType.POSSIBLE_FORMATS, List.of(BarcodeFormat.QR_CODE), DecodeHintType.TRY_HARDER, true);
@@ -216,10 +266,6 @@ final class Scanner extends TextureView implements TextureView.SurfaceTextureLis
         } catch (ReaderException error) {
             return null;
         }
-    }
-
-    private void failed(String why) {
-        nativeFailed(id, why == null ? "it does not answer" : why);
     }
 
     private static native void nativeFound(long id, String text);

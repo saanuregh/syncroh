@@ -145,7 +145,9 @@ fn shell(phone: &'static Arc<Phone>) -> View {
     let above = move |route: ReadSignal<Route>, at: ReadSignal<usize>| -> NavPage {
         let page = match route.get_untracked() {
             Route::Settings => settings::screen(phone, choices, allowed, open),
-            Route::Manage => manage::screen(phone),
+            Route::Manage => manage::screen(phone, move || {
+                routes.update(|routes| routes.truncate(at.get_untracked()));
+            }),
             Route::Folder(id) => folder::screen(phone, id, overview, routes, open),
             Route::AddFolder(id) => add_folder::screen(phone, id, routes),
         };

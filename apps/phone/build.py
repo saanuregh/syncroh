@@ -89,6 +89,22 @@ def forget_old_versions() -> None:
         lock.unlink()
 
 
+def check_versions() -> None:
+    """`nsh` does not say when its workspace has other versions than ours, so this looks."""
+    ours = {(package["name"], package["version"])
+            for package in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
+    [workspace] = [path.parent for path in (HERE / ".nsh").glob("rust*/Cargo.lock")]
+    tree = subprocess.run(
+        ["cargo", "tree", "--locked", "--package", "nsh-app-syncroh-phone-rust-android", "--edges", "normal,build",
+         "--target", "aarch64-linux-android", "--prefix", "none", "--format", "{p}"],
+        cwd=workspace, check=True, capture_output=True, text=True,
+    ).stdout
+    built = {(name, version.removeprefix("v")) for name, version, *_ in map(str.split, filter(None, tree.splitlines()))}
+    others = sorted(f"{name} {version}" for name, version in built - ours if not name.startswith("nsh-app-"))
+    if others:
+        sys.exit(f"not the versions of Cargo.lock: {', '.join(others)}")
+
+
 def version() -> list[str]:
     """The version of `Cargo.toml`, and a number that grows with it, which Android compares."""
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
@@ -106,7 +122,10 @@ def main() -> int:
     env = dict(os.environ)
     # The pinned compiler itself: a wrapper around Cargo may not know Android's linker.
     env["PATH"] = os.pathsep.join([env["RUST_BIN"], env["PATH"]])
-    return subprocess.run(["nsh", *arguments], cwd=HERE, env=env, check=False).returncode
+    done = subprocess.run(["nsh", *arguments], cwd=HERE, env=env, check=False).returncode
+    if done == 0 and arguments[:1] == ["package"]:
+        check_versions()
+    return done
 
 
 if __name__ == "__main__":

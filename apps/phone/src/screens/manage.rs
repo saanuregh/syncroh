@@ -12,11 +12,11 @@ use nsh_core::prelude::*;
 use syncroh_mobile::SyncApp;
 use syncroh_mobile::phone::{Phone, capitalized};
 
-use crate::parts::{header, problem};
+use crate::parts::{header, problem, text_button};
 use crate::platform::{web_page_closed, web_page_opened};
 use crate::root::keep_engine;
 
-pub(crate) fn screen(phone: &'static Arc<Phone>) -> NavPage {
+pub(crate) fn screen(phone: &'static Arc<Phone>, close: impl Fn() + 'static) -> NavPage {
     // A page works until its engine stops.
     let engine = stored(None::<Arc<SyncApp>>);
     let url = signal(None::<String>);
@@ -27,7 +27,10 @@ pub(crate) fn screen(phone: &'static Arc<Phone>) -> NavPage {
     // the app with it open.
     keep_engine(phone, || true);
     let on_screen = computed(|| lifecycle() != Lifecycle::Background);
+    // The system may take the memory of a page that is not on the screen.
+    let lost = signal(0);
     effect(move || {
+        lost.get();
         if !on_screen.get() {
             return;
         }
@@ -66,6 +69,7 @@ pub(crate) fn screen(phone: &'static Arc<Phone>) -> NavPage {
     header("Manage")
         .pop_on_back(move || !can_go_back.get())
         .on_back_press(move || web.go_back())
+        .header_right(text_button("Done").on_press(close))
         .child(
             view()
                 .flex_1()
@@ -86,9 +90,15 @@ pub(crate) fn screen(phone: &'static Arc<Phone>) -> NavPage {
                     move || url.get().into_iter().collect::<Vec<_>>(),
                     Clone::clone,
                     move |link, _| {
-                        web_view(link.get_untracked())
+                        let link = link.get_untracked();
+                        web_view(link.clone())
                             .incognito(true)
-                            .allow_navigation(["127.0.0.1"])
+                            // This phone's engine, and no other port or host.
+                            .allow_origin(origin_of(&link).to_owned())
+                            .on_process_terminated(move |_: &str| {
+                                engine.replace(None);
+                                lost.update(|lost| *lost += 1);
+                            })
                             .element_ref(&web)
                             .on_navigation_state_change(move |now: &WebNavigation| {
                                 can_go_back.set(now.can_go_back);
@@ -98,4 +108,11 @@ pub(crate) fn screen(phone: &'static Arc<Phone>) -> NavPage {
                     },
                 )),
         )
+}
+
+/// `http://127.0.0.1:1234` of `http://127.0.0.1:1234/login?t=...`.
+fn origin_of(link: &str) -> &str {
+    let host = link.find("://").map_or(0, |at| at + 3);
+    let end = link[host..].find('/').map_or(link.len(), |at| host + at);
+    &link[..end]
 }

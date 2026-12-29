@@ -5,8 +5,8 @@
 //! [`SyncApp`]: one running node for the app.
 //!
 //! The engine runs on this crate's own tokio runtime, since the threads that call in belong to the
-//! app's screens and its system. Every public method is one task there, so giving up on a call never
-//! leaves the engine half-way through it, and a panic becomes an [`AppError`].
+//! app's screens and its system. Every public method is one task there, so giving up on a call
+//! never leaves the engine half-way through it, and a panic becomes an [`AppError`].
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -95,13 +95,14 @@ pub enum JoinStep {
     /// `waiting_for_approvals` other admins must approve it first.
     Joined { waiting_for_approvals: bool },
     /// Nothing is saved yet. Show both fingerprints (`sha384:...`) and ask the user to compare
-    /// `root` with the inviting device's screen, then call [`SyncApp::confirm_root`] within 2 minutes.
+    /// `root` with the inviting device's screen, then call [`SyncApp::confirm_root`] within 2
+    /// minutes.
     ConfirmRoot { root: String, inviter: String },
 }
 
-/// This phone as a syncing device. `start` runs it and `stop` ends it; in between it syncs on
-/// its own. There is one at a time per state directory. Methods may be called from any thread. One that is closed or let go of without
-/// `stop` stops itself, some time later.
+/// This phone as a syncing device. `start` runs it and `stop` ends it; in between it syncs on its
+/// own. There is one at a time per state directory. Methods may be called from any thread. One that
+/// is closed or let go of without `stop` stops itself, some time later.
 pub struct SyncApp {
     device_name: String,
     folder_base: Option<PathBuf>,
@@ -146,8 +147,9 @@ impl SyncApp {
         .await
     }
 
-    /// Joins a cluster with an invite made on another device: its link (`syncroh://...`, also
-    /// what the QR code holds) or its 12 words. A link joins at once; words need [`SyncApp::confirm_root`].
+    /// Joins a cluster with an invite made on another device: its link (`syncroh://...`, also what
+    /// the QR code holds) or its 12 words. A link joins at once; words need
+    /// [`SyncApp::confirm_root`].
     pub async fn join(&self, link_or_words: String) -> Result<JoinStep, AppError> {
         self.ask(Command::DeviceJoin { link_or_words }, join_step)
             .await
@@ -160,8 +162,8 @@ impl SyncApp {
     }
 
     /// Syncs the folder `id` into the directory `path`, which is created if needed. `path` is
-    /// absolute, or relative to [`StartOptions::folder_base`] when there is one. Files already there are
-    /// merged with the cluster's.
+    /// absolute, or relative to [`StartOptions::folder_base`] when there is one. Files already
+    /// there are merged with the cluster's.
     pub async fn add_folder(&self, id: String, path: String) -> Result<(), AppError> {
         // The command wants an absolute path; joining keeps one that is. The node checks that it
         // is below the base.

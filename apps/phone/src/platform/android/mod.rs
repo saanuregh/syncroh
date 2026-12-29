@@ -17,7 +17,7 @@ use nsh::jni::objects::{GlobalRef, JByteArray, JObject, JString};
 use nsh::permissions;
 use syncroh_mobile::phone::{AWAKE_LIMIT, Allowed, Conditions, Look, Status, System};
 use syncroh_mobile::{KeyVault, NetworkKind, VaultError, log_dir};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::error;
 
 use crate::platform::Permission;
@@ -244,13 +244,20 @@ fn open(page: &str) {
 /// To be called once the web page is on the screen.
 pub(crate) fn web_page_opened() {
     attempt("cannot show the web page", |java| {
-        java.run("WebPage", "makeVisible", "", &[])
+        java.run("Views", "showWebPage", "", &[])
     });
 }
 
 pub(crate) fn web_page_closed() {
     attempt("cannot sign the web page out", |java| {
-        java.run("WebPage", "forget", "", &[])
+        java.run("Views", "forgetWebPage", "", &[])
+    });
+}
+
+/// To be called when a field for a secret is on the screen.
+pub(crate) fn never_fill_in() {
+    attempt("cannot switch off autofill", |java| {
+        java.run("Views", "neverFillIn", "", &[])
     });
 }
 
@@ -329,15 +336,20 @@ pub(crate) async fn save_log() -> Result<bool, String> {
         return Ok(false);
     };
     let logs = log_dir().unwrap_or_default();
-    java(|java| {
-        let logs = java.string(&logs.to_string_lossy())?;
-        java.run(
-            "Access",
-            "saveLog",
-            &format!("{INTENT}{STRING}"),
-            &[picked.as_obj().into(), (&logs).into()],
-        )
-    })?;
+    // Not on this thread, which draws the screens: the place may be slow, such as in a cloud.
+    let (done, saved) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(java(|java| {
+            let logs = java.string(&logs.to_string_lossy())?;
+            java.run(
+                "Access",
+                "saveLog",
+                &format!("{INTENT}{STRING}"),
+                &[picked.as_obj().into(), (&logs).into()],
+            )
+        }));
+    });
+    saved.await.map_err(|error| error.to_string())??;
     Ok(true)
 }
 

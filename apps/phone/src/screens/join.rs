@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 use syncroh_mobile::phone::{JoinState, Phone};
 
 use crate::parts::{block, body, main_button, outline_button, page, problem, quiet, text_button};
-use crate::platform::{Permission, allow};
+use crate::platform::{Permission, allow, never_fill_in};
 use crate::screens::SCANNER;
 
 const LINK_START: &str = "syncroh://";
@@ -79,7 +79,10 @@ fn choose(
     let join = move |invite: String| {
         dismiss_keyboard();
         said.set(None);
-        way.set(Way::Choose);
+        // The words stay, in case one of them is wrong.
+        if way.get_untracked() == Way::Scan {
+            way.set(Way::Choose);
+        }
         phone.join(invite);
     };
     let paste = move || {
@@ -234,6 +237,7 @@ fn typed(
     working: Memo<bool>,
     join: impl Fn(String) + Copy + 'static,
 ) -> View {
+    never_fill_in();
     let count = computed(move || words.with(|words| words.split_whitespace().count()));
     // Some paste the link here.
     let complete = computed(move || {
@@ -262,7 +266,8 @@ fn typed(
                 .text_color(move || theme().foreground)
                 .auto_capitalize(AutoCapitalize::None)
                 .auto_correct(false)
-                // Shown, but typed like a password: keyboards do not learn it.
+                // Shown, but typed like a password: keyboards do not learn it. `never_fill_in`
+                // keeps password managers away.
                 .auto_fill(AutoFill::Password)
                 .value(move || words.get())
                 .on_change(move |value: &str| words.set(value.to_owned())),
@@ -276,7 +281,6 @@ fn typed(
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect();
-                    words.set(String::new());
                     join(typed.join(" "));
                 }),
         )

@@ -27,7 +27,10 @@ final class Phone {
     private static final int CELLULAR = 3;
     private static final int OTHER = 4;
 
-    /** Whether the app wants to run without a screen, and the service that lets it. */
+    /**
+     * Whether the app wants to run without a screen, and the service that lets it. Both change only
+     * under the lock of this class, so that a service that ends does not take a new start with it.
+     */
     static volatile boolean background;
     static volatile SyncService service;
 
@@ -64,7 +67,7 @@ final class Phone {
         else awake.release();
     }
 
-    static void runInBackground(boolean on) {
+    static synchronized void runInBackground(boolean on) {
         background = on;
         SyncService running = service;
         if (!on) {
@@ -75,12 +78,19 @@ final class Phone {
         try {
             App.context.startForegroundService(new Intent(App.context, SyncService.class));
         } catch (IllegalStateException error) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-                    || !(error instanceof ForegroundServiceStartNotAllowedException)) throw error;
-            // From the background only while the battery exemption is given; opening the app starts it.
-            Log.w("syncroh", "Android does not let the service start now", error);
-            Notes.notRunning();
+            refused(error);
         }
+    }
+
+    /**
+     * Android lets the service start from the background only while the battery exemption is given;
+     * opening the app starts it.
+     */
+    static void refused(IllegalStateException error) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || !(error instanceof ForegroundServiceStartNotAllowedException)) throw error;
+        Log.w("syncroh", "Android does not let the service start now", error);
+        Notes.notRunning();
     }
 
     private static void watchNetwork() {

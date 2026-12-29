@@ -13,9 +13,9 @@ use keyring_core::api::{Credential, CredentialApi, CredentialStoreApi};
 use keyring_core::{Entry, Error, Result};
 use zeroize::Zeroizing;
 
-/// Keeps this device's secret key. The app has one for each system: on Android with a file encrypted by
-/// a Keystore key, on iOS with a Keychain item readable after the first unlock and never
-/// synced or restored to another device.
+/// Keeps this device's secret key. The app has one for each system: on Android with a file
+/// encrypted by a Keystore key, on iOS with a Keychain item readable after the first unlock and
+/// never synced or restored to another device.
 ///
 /// There is one secret per app. Whoever has it is this device, so it must not reach a backup.
 /// Both methods are called from a background thread and may block.
