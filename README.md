@@ -34,6 +34,40 @@ nix build .#syncroh          # binary in ./result/bin/syncroh
 nix develop -c cargo build   # or with the pinned toolchain from rust-toolchain.toml
 ```
 
+## Install a release
+
+There is no release yet; the files below come with the first one, on the
+[releases page](https://github.com/saanuregh/syncroh/releases). On NixOS or with Home Manager use the
+modules below instead. Nothing is signed by Apple or Microsoft yet. Check where a file comes from with
+`gh attestation verify <file> --repo saanuregh/syncroh`.
+
+**Linux** (x86_64 and aarch64, any distribution with glibc 2.28 or later, such as Debian 10 and
+RHEL 8). The tarball holds `syncroh`, `syncroh-tray` and the entry for the applications menu:
+
+```sh
+tar -xzf syncroh-*-linux.tar.gz --strip-components=1 -C ~/.local
+```
+
+**macOS** (11 or later). `Syncroh.app` is the menu bar icon with the `syncroh` command inside; the
+tarball has only the command. Move the app to Applications before you open it. macOS blocks it the
+first time; allow it in System Settings > Privacy & Security. To use the command in a terminal:
+
+```sh
+sudo ln -s /Applications/Syncroh.app/Contents/MacOS/syncroh /usr/local/bin/syncroh
+```
+
+**Windows** (64-bit, 10 or later). The installer needs no administrator:
+
+- It installs into `%LOCALAPPDATA%\Programs\syncroh` and offers to start the tray icon at login and to
+  put `syncroh` into your `PATH`. SmartScreen warns about it: choose "More info", then "Run anyway".
+- An update stops the daemon and the tray icon and starts them again after it. A daemon that you
+  started in a terminal is yours to stop; until then the installer changes nothing.
+- Uninstalling keeps your folders, config, keys and state. Tick the box, or pass `/PURGE`, to delete
+  the last three; synced folders are never deleted.
+- Silent: `syncroh-*-setup.exe /S /LOGIN /PATH`, where the last two are the choices above, and
+  `uninstall.exe /S`. Exit code 2 means a syncroh program was in the way.
+- The zip has the same programs without an installer.
+
 ## Quick start (two machines, CLI)
 
 On the first machine:
@@ -110,11 +144,13 @@ nix build .#syncroh-tray    # or: cargo build --release -p syncroh-tray
 syncroh-tray                # give it the --config, --state-dir and --socket the daemon has, if any
 ```
 
-- Tick `Start at login` in its menu. The line is missing for a program in the Nix store.
+- Tick `Start at login` in its menu. The line is missing for a program in the Nix store; use
+  `services.syncroh.tray.enable` of the Home Manager module instead. On Windows, switching the entry
+  off in the Task Manager works too.
 - It runs the `syncroh` command beside it, or else the one in `PATH`; both must be of the same version.
 - GNOME shows tray icons only with the AppIndicator extension. Without a tray, `syncroh-tray --open`,
   which is also the entry in the applications menu, opens the web UI.
-- It builds for macOS and Windows but is not tried out there yet.
+- On macOS and Windows it is not tried out by hand yet.
 
 ### Without an invite
 
@@ -320,7 +356,7 @@ read-only and `clusterRoot` is required. Pin the root as above instead.
 `syncroh root rotate` updates the pin on the machine that runs it. On every other device set
 `[cluster] root` (NixOS: `clusterRoot`) to the printed new root; until then `status` warns.
 
-## Home Manager (Linux)
+## Home Manager (Linux and macOS)
 
 ```nix
 imports = [ inputs.syncroh.homeManagerModules.default ];
@@ -329,17 +365,22 @@ services.syncroh = {
   deviceName = "laptop";
   clusterRoot = "sha384:…";
   folders.notes.path = "/home/alice/notes";
+  tray.enable = true;                      # the tray icon; off by default
 };
 ```
 
-This runs `syncroh run` as a systemd user service with its config in
-`~/.config/syncroh/syncroh.toml`; run the CLI as yourself, without `--system`. For the daemon
-to start at boot without a login, turn on lingering (`users.users.<name>.linger = true` on
-NixOS). `keyBackend` defaults to `auto`, so the key goes to the keychain when one is reachable.
+- Linux: `syncroh run` is a systemd user service with its config in
+  `~/.config/syncroh/syncroh.toml`. For the daemon to start at boot without a login, turn on
+  lingering (`users.users.<name>.linger = true` on NixOS). The tray icon starts and stops with
+  `graphical-session.target`, which your desktop or compositor must start.
+- macOS (Apple chips only, as nixpkgs no longer supports Intel): both are launchd agents, with the
+  config and `logs/` in `~/Library/Application Support/syncroh`. Not tried on a real Mac yet.
+
+Run the CLI as yourself, without `--system`. `keyBackend` defaults to `auto`, so the key goes to the keychain when one is reachable.
 The user daemon serves its web UI on `127.0.0.1:7318` by default (the NixOS system service
 uses `7317`), so both can run on one machine; set `services.syncroh.ui.address` to choose
 another loopback port. If the port is taken, the daemon logs a warning and runs without the
-web UI. A macOS launchd agent comes later.
+web UI.
 
 ## Development
 
@@ -354,7 +395,8 @@ nix build .#checks.x86_64-linux.syncroh-trial       # two-VM trial: poor link, c
 nix build .#checks.x86_64-linux.syncroh-tpm         # TPM-sealed device key in a VM
 nix build .#checks.x86_64-linux.syncroh-keychain    # device key in a GNOME keyring
 nix build .#checks.x86_64-linux.syncroh-pairing     # two VMs pair with an invite link
-nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager user service
+nix build .#checks.x86_64-linux.syncroh-home        # the Home Manager services, daemon and tray icon
+nix build .#checks.x86_64-linux.syncroh-home-macos  # what the Home Manager module sets up on macOS
 nix build .#checks.x86_64-linux.syncroh-service     # `syncroh service` with the real systemd
 nix build .#checks.x86_64-linux.syncroh-tray        # the tray icon in a headless desktop
 nix build .#checks.x86_64-linux.syncroh-speed       # three VMs on capped links: two holders beat one, two receivers share
@@ -366,6 +408,32 @@ done
 RUSTFLAGS='-D warnings' nix develop .#android -c cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node -p syncroh-mobile
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH
 ```
+
+### Releases
+
+A tag `v*` runs `.github/workflows/release.yml`. It fails when the tag is not the version in
+`Cargo.toml`, tests the Windows installer, and makes a draft release with `SHA256SUMS` and build
+attestations, which GitHub offers only for public repositories on most plans. You publish the draft.
+`gh workflow run release.yml -f dry_run=true` builds and tests the same files without a release.
+
+- Linux programs are built in the `manylinux_2_28` image: they need glibc 2.28 or later and no other
+  library. `packaging/linux/archive.py` checks that.
+- The run's artifact `package-managers` holds the Homebrew and winget files with the version and the
+  checksums filled in (`packaging/fill.py`). Copy `syncroh-app.rb` into `Casks/` and `syncroh.rb`
+  (the command only) into `Formula/` of your tap; both install the `syncroh` command, so people pick
+  one. Check the winget files with `winget validate` and open a pull request in `microsoft/winget-pkgs`.
+- The icons and the version of the Windows programs come from `nix build .#icons` and
+  `nix build .#windows-resources`; a plain `cargo build` has neither.
+
+```sh
+# Syncroh.app, on a Mac
+nix build .#icons && cargo build --release -p syncroh -p syncroh-tray
+packaging/macos/bundle.py --bin-dir target/release --icon result/syncroh.icns --out .
+```
+
+The Windows installer is `packaging/windows/syncroh.nsi`, built on any system with NSIS; its first
+lines show how. `packaging/windows/test_installer.py` installs, updates and uninstalls it, on a CI
+machine or under Wine.
 
 ## License
 

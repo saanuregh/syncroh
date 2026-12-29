@@ -1,0 +1,286 @@
+# Builds every file of a release. A tag `v*` makes a draft release out of them, which a person
+# publishes; `dry_run` only builds and tests them.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and test the files without making a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
+            echo "::error::$GITHUB_REF is not the tag v$version of the version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >>"$GITHUB_OUTPUT"
+
+  # The icon and the Windows resources, made with the tools flake.lock pins.
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: |
+          mkdir assets
+          for package in icons windows-resources; do
+            cp "$(nix build ".#$package" --no-link --print-out-paths)"/* assets/
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets
+          path: assets/
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a # 2026.12.26-1
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671 # 2026.12.26-1
+    runs-on: ${{ matrix.runner }}
+    env:
+      NAME: syncroh-${{ needs.version.outputs.version }}-${{ matrix.arch }}-linux
+      IMAGE: ${{ matrix.image }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+      # A program runs with the glibc it was linked with and every later one. This image has 2.28,
+      # the version of RHEL 8 and Debian 10, and a current compiler.
+      - name: Build with an old glibc
+        run: |
+          cargo fetch --locked --target "$TARGET"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            --volume "$HOME/.cargo:$HOME/.cargo" --volume "$HOME/.rustup:$HOME/.rustup" \
+            --env HOME --env "PATH=$HOME/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin" \
+            "$IMAGE" \
+            cargo build --offline --locked --release --target "$TARGET" -p syncroh -p syncroh-tray
+      - run: python3 packaging/linux/archive.py --bin-dir "target/$TARGET/release" --name "$NAME" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    needs: [version, assets]
+    strategy:
+      matrix:
+        arch: [aarch64, x86_64]
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch }}-apple-darwin
+      # LSMinimumSystemVersion in packaging/macos/Info.plist says the same.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ matrix.arch }}-apple-darwin
+          rustflags: ""
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assets
+          path: assets
+      - run: cargo build --locked --release --target "$TARGET" -p syncroh -p syncroh-tray
+      # `-s -` signs without an identity: Macs with an Apple chip run nothing unsigned. Signing
+      # with an Apple account and notarizing replace it here once there is an account.
+      - name: Make Syncroh.app
+        run: |
+          mkdir dist
+          python3 packaging/macos/bundle.py --bin-dir "target/$TARGET/release" --icon assets/syncroh.icns --out .
+          codesign --force -s - Syncroh.app/Contents/MacOS/syncroh
+          codesign --force -s - Syncroh.app
+          codesign --verify --deep --strict Syncroh.app
+          ditto -c -k --keepParent Syncroh.app "dist/syncroh-app-$VERSION-$ARCH-macos.zip"
+      - run: tar -czf "dist/syncroh-$VERSION-$ARCH-macos.tar.gz" -C "$PWD" LICENSE README.md -C "$PWD/target/$TARGET/release" syncroh
+      - name: Start the app
+        if: matrix.arch == 'aarch64'
+        run: python3 packaging/macos/test_app.py Syncroh.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # The target that CI tests. `crt-static`: no Visual C++ runtime to install.
+  windows:
+    needs: [version, assets]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: syncroh-${{ needs.version.outputs.version }}-x86_64-windows
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: -C target-feature=+crt-static
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assets
+          path: assets
+      - run: |
+          build() {
+            cargo rustc --locked --release --target "$TARGET" "${@:2}" --bin "$1" -- -C "link-arg=assets/$1.res"
+          }
+          build syncroh -p syncroh --features background
+          build syncroh-background -p syncroh --features background
+          build syncroh-tray -p syncroh-tray
+          mkdir -p "$NAME" dist
+          cp "target/$TARGET/release/"syncroh{,-background,-tray}.exe LICENSE README.md "$NAME/"
+          7z a "dist/$NAME.zip" "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-programs
+          path: ${{ env.NAME }}/
+          if-no-files-found: error
+
+  installer:
+    needs: [version, assets, windows]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assets
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-programs
+          path: programs
+      # The second one, of an older version, is only for the test of an update.
+      - run: |
+          mkdir dist older
+          make() {
+            nix shell --inputs-from . nixpkgs#nsis -c makensis -V2 -WX "-DVERSION=$1" "-DOUT_FILE=$PWD/$2" \
+              "-DBIN_DIR=$PWD/programs" "-DICON=$PWD/assets/syncroh.ico" packaging/windows/syncroh.nsi
+          }
+          make "$VERSION" "dist/syncroh-$VERSION-x86_64-setup.exe"
+          make 0.0.1 older/syncroh-0.0.1-x86_64-setup.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-installer
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: older-installer
+          path: older/
+          if-no-files-found: error
+
+  installer-test:
+    needs: installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: older-installer
+          path: older
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-installer
+          path: newer
+      - shell: bash
+        run: python packaging/windows/test_installer.py older/*.exe newer/*.exe
+
+  # ANDROID: the job that builds and signs the APK goes here. It uploads the file as the artifact
+  # `release-android`, and `collect` gets the job's name in `needs`; nothing else changes.
+
+  collect:
+    needs: [version, linux, macos, windows, installer, installer-test]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      # The checksums, and the Homebrew and winget files that hold them.
+      - run: |
+          (cd dist && sha256sum -- * >../SHA256SUMS && mv ../SHA256SUMS .)
+          python3 packaging/fill.py --version "$VERSION" --sums dist/SHA256SUMS --out package-managers \
+            packaging/homebrew packaging/windows/winget
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: all-release-files
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-managers
+          path: package-managers/
+          if-no-files-found: error
+
+  publish:
+    needs: [version, collect]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the draft release
+      id-token: write # the identity the attestation is signed with
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: all-release-files
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "syncroh $TAG" --generate-notes
