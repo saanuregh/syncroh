@@ -86,6 +86,11 @@ class SyncTest {
         eventually { computer.read("docs/from-computer.txt") == "hello phone, changed" }
         File(folder, "from-computer.txt").delete()
         eventually { computer.read("docs/from-computer.txt") == null }
+        assertTrue("awake while files move", keepsThePhoneAwake())
         app.syncer.overview.first { it?.state?.health == Health.SYNCED }
+        eventually { !keepsThePhoneAwake() }
     }
+
+    private fun keepsThePhoneAwake() =
+        shell("dumpsys power").lines().any { "PARTIAL_WAKE_LOCK" in it && "syncroh:sync" in it }
 }

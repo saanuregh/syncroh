@@ -8,7 +8,6 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
@@ -26,11 +25,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.saanuregh.syncroh.R
 import io.github.saanuregh.syncroh.Syncer
 import io.github.saanuregh.syncroh.Tone
+import io.github.saanuregh.syncroh.isGranted
 
 /** What the user has allowed. */
 data class Allowed(
@@ -58,7 +57,7 @@ fun SetupScreen(onDone: () -> Unit) {
     }
     // A second refusal answers at once without a dialog; the app's settings page is left then.
     val ask = rememberLauncherForActivityResult(RequestPermission()) { given ->
-        if (!given) context.startActivity(appSettings(context))
+        if (!given) context.startActivity(ownSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
         allowed = allowedNow(context)
     }
     SetupContent(
@@ -75,7 +74,7 @@ fun SetupScreen(onDone: () -> Unit) {
                     ask.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
                 }
             },
-            battery = { context.startActivity(batteryIntent(context, exempt = false)) },
+            battery = { openBatteryLimits(context, exempt = false) },
             done = onDone,
         ),
     )
@@ -139,18 +138,14 @@ private fun Permission(title: String, why: String, given: Boolean, onAllow: () -
 private fun allowedNow(context: Context) = Allowed(
     files = Environment.isExternalStorageManager(),
     notifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+        context.isGranted(Manifest.permission.POST_NOTIFICATIONS),
     localNetwork = Syncer.hasLocalNetwork(context),
     battery = isExemptFromBatteryLimits(context),
 )
 
-private fun appSettings(context: Context) =
-    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
-
 private fun openFilesAccess(context: Context) {
-    val own = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, "package:${context.packageName}".toUri())
     try {
-        context.startActivity(own)
+        context.startActivity(ownSettings(context, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION))
     } catch (_: ActivityNotFoundException) {
         // Some makers have only the list of all apps.
         context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))

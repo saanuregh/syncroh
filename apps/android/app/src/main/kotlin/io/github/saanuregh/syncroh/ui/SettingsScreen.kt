@@ -5,6 +5,7 @@
 package io.github.saanuregh.syncroh.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -107,7 +108,7 @@ fun SettingsScreen(
                 } else {
                     "Android stops syncroh while the phone sleeps; tap to allow it"
                 },
-                onClick = { context.startActivity(batteryIntent(context, exempt)) },
+                onClick = { openBatteryLimits(context, exempt) },
                 end = { Forward() },
             )
         }
@@ -133,13 +134,24 @@ fun SettingsScreen(
 fun isExemptFromBatteryLimits(context: Context): Boolean =
     context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
 
-/** The question to be exempt, or the list to take it back. */
+/** Opens the question to be exempt, or the list to take it back. */
 @SuppressLint("BatteryLife") // Syncing at any time is what the app is for.
-fun batteryIntent(context: Context, exempt: Boolean): Intent = if (exempt) {
-    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-} else {
-    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:${context.packageName}".toUri())
+fun openBatteryLimits(context: Context, exempt: Boolean) {
+    val page = if (exempt) {
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    } else {
+        ownSettings(context, Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+    }
+    try {
+        context.startActivity(page)
+    } catch (_: ActivityNotFoundException) {
+        // Some makers left these out; the app's own page leads to their battery settings.
+        context.startActivity(ownSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+    }
 }
+
+/** The page of the system's settings that [action] names, for this app. */
+fun ownSettings(context: Context, action: String) = Intent(action, "package:${context.packageName}".toUri())
 
 private fun versionOf(context: Context): String =
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""

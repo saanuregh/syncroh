@@ -31,6 +31,10 @@ pub trait OverviewListener: Send + Sync {
     /// Something new waits for the user: show a notification with this title and text. Each need
     /// is told once. Take the notification away once `Overview.needs` is empty.
     fn needs_you(&self, title: String, text: String);
+
+    /// Whether files are looked at, received or sent now. Keep the processor awake meanwhile;
+    /// pauses of a few seconds are normal.
+    fn busy(&self, busy: bool);
 }
 
 /// Everything the home screen, a notification or a tile shows. The texts are ready to show.
@@ -243,7 +247,9 @@ static NEWS: LazyLock<Mutex<News>> = LazyLock::new(Mutex::default);
 /// slow count as a change.
 pub(crate) async fn announce(node: Arc<Node>, listener: Arc<dyn OverviewListener>) {
     let mut events = node.subscribe();
+    let mut serving = node.serving();
     let mut shown = None;
+    let mut told_busy = false;
     loop {
         let asked = ask(&node).await;
         let next = Instant::now() + LISTENER_GAP;
@@ -260,9 +266,29 @@ pub(crate) async fn announce(node: Arc<Node>, listener: Arc<dyn OverviewListener
             }
             Err(error) => warn!(%error, "reading the overview for the app"),
         }
-        match events.recv().await {
-            Ok(_) | Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => return,
+        let syncing = shown.as_ref().is_some_and(|overview| {
+            matches!(
+                overview.state.health,
+                api::Health::Fetching | api::Health::Syncing
+            )
+        });
+        let busy = syncing || *serving.borrow_and_update() > 0;
+        if busy != told_busy {
+            told_busy = busy;
+            let listener = listener.clone();
+            let told = tokio::task::spawn_blocking(move || listener.busy(busy)).await;
+            if let Err(error) = told {
+                warn!(%error, "the app's overview listener failed");
+            }
+        }
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            changed = serving.changed() => if changed.is_err() {
+                return;
+            },
         }
         tokio::time::sleep_until(next).await;
         while !matches!(

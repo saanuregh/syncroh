@@ -80,7 +80,7 @@ private fun codeIn(image: ImageProxy): String? {
 }
 
 /** Also reads light codes on a dark ground, as a terminal prints them. */
-fun codeIn(source: LuminanceSource): String? = read(source) ?: read(source.invert())
+private fun codeIn(source: LuminanceSource): String? = read(source) ?: read(source.invert())
 
 private fun read(source: LuminanceSource): String? = try {
     val hints = mapOf(

@@ -55,7 +55,6 @@ android {
             .fold(0) { code, part -> code * 100 + part.toInt() }
         ndk.abiFilters += wantedAbis.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        testInstrumentationRunnerArguments += "clearPackageData" to "false"
     }
     // Without a key the release APK stays unsigned.
     val keystore = providers.environmentVariable("ANDROID_KEYSTORE").orNull

@@ -11,6 +11,7 @@ import io.github.saanuregh.syncroh.engine.KeyVault
 import io.github.saanuregh.syncroh.engine.VaultException
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.file.Files
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -27,8 +28,11 @@ class KeystoreVault(file: File, private val alias: String = "device-key") : KeyV
     override fun load(): ByteArray? {
         val sealed = try {
             file.readFully()
-        } catch (_: FileNotFoundException) {
-            return null
+        } catch (error: FileNotFoundException) {
+            // Also thrown for a file that is there and cannot be opened. "No key" would make a new
+            // one in its place.
+            if (Files.notExists(file.baseFile.toPath())) return null
+            throw VaultException.Unavailable(error.message ?: "the file cannot be opened")
         }
         return readable {
             // Never made here: a file without its key is damage, not a new phone.
@@ -76,7 +80,7 @@ class KeystoreVault(file: File, private val alias: String = "device-key") : KeyV
     private fun <T> readable(work: () -> T): T = try {
         work()
     } catch (error: Exception) {
-        throw VaultException.Unavailable("${error.message ?: error.javaClass.simpleName}")
+        throw VaultException.Unavailable(error.message ?: error.javaClass.simpleName)
     }
 
     private companion object {

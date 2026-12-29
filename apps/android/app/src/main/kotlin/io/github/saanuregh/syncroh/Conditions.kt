@@ -20,12 +20,15 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 
 /** The network the phone uses now. [id] tells two networks of one kind apart. */
-data class NetworkState(val id: Long?, val kind: NetworkKind, val metered: Boolean)
+data class NetworkState(val id: Long?, val kind: NetworkKind, val metered: Boolean) {
+    companion object {
+        val NONE = NetworkState(null, NetworkKind.NO_NETWORK, metered = false)
+    }
+}
 
 data class PowerState(val charging: Boolean, val batterySaver: Boolean)
 
 fun networkStates(context: Context): Flow<NetworkState> = callbackFlow {
-    val none = NetworkState(null, NetworkKind.NO_NETWORK, metered = false)
     val manager = context.getSystemService(ConnectivityManager::class.java)
     val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -34,11 +37,11 @@ fun networkStates(context: Context): Flow<NetworkState> = callbackFlow {
         }
 
         override fun onLost(network: Network) {
-            trySend(none)
+            trySend(NetworkState.NONE)
         }
     }
     // The callback says nothing while there is no network.
-    trySend(none)
+    trySend(NetworkState.NONE)
     manager.registerDefaultNetworkCallback(callback)
     awaitClose { manager.unregisterNetworkCallback(callback) }
 }.conflate()

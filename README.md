@@ -167,12 +167,14 @@ folders shared with it:
 
 - It syncs only on Wi-Fi, not on metered networks and not in battery saver. The settings change that.
   On mobile data an idle connection alone costs about 1.4 GB a month.
-- While it waits, the engine is stopped. `Sync now` runs it once whatever the settings say.
+- While it waits, the engine is stopped. `Sync now` runs it whatever the settings say, until this phone
+  and the devices online have each other's files. It says so when no other device is online.
 - It starts with the phone and shows one quiet notification, which Android requires. Some makers stop
-  background apps anyway; [dontkillmyapp.com](https://dontkillmyapp.com) says what to change.
+  background apps anyway; [dontkillmyapp.com](https://dontkillmyapp.com) says what to change. When
+  Android does not let it start again, a notification says so.
 - `Manage` opens the web UI for devices, conflicts, trash and held deletes.
 - Android's shared storage has no exec bits and no symlinks. Exec bits stay as the other devices set
-  them; symlinks are listed, not created.
+  them; symlinks are listed, not created, so you cannot delete one from the phone.
 - It is new and was tried only on emulators so far.
 
 ### Without an invite
@@ -247,8 +249,8 @@ Windows works but is new and not yet tried on real computers beyond CI:
 - Files live in `%LOCALAPPDATA%\syncroh` (`config\syncroh.toml` and `data`), the device key in the
   Windows Credential Manager, and the local API is a named pipe only you can open.
 - Folders must be on an NTFS or ReFS drive in the computer, not on FAT, exFAT or a network drive.
-- Symbolic links and names Windows cannot hold are listed by `syncroh status`, not created. Exec bits
-  stay as the other devices set them.
+- Symbolic links and names Windows cannot hold are listed by `syncroh status`, not created, so
+  you cannot delete them from there. Exec bits stay as the other devices set them.
 - Files that are only in the cloud (OneDrive "online-only") are neither downloaded nor synced.
 - `syncroh service install` makes a logon task. There is no `--system` service.
 
@@ -429,8 +431,8 @@ for t in aarch64-apple-darwin x86_64-pc-windows-gnu; do
 done
 # the Android app, and its tests on an emulator that is gone afterwards (needs /dev/kvm)
 nix develop .#android -c apps/android/gradlew --project-dir apps/android :app:testDebugUnitTest :app:lintRelease
-nix develop .#android-emulator -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest
-nix develop .#android-emulator -c apps/android/emulator.py --api 37.0 -- apps/android/device_test.py
+nix develop .#android-emulator-37 -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest
+nix develop .#android-emulator-37 -c apps/android/emulator.py apps/android/device_test.py   # also -30, -36
 # cargo check for Android phones and emulators
 RUSTFLAGS='-D warnings' nix develop .#android -c cargo ndk -t arm64-v8a -t x86_64 -P 30 check --locked -p syncroh-node -p syncroh-mobile
 nix run .#sim-sweep                                 # large simulator sweep, before a release; uses the cargo on PATH

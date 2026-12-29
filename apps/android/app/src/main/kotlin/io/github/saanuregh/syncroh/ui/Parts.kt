@@ -4,6 +4,7 @@
 
 package io.github.saanuregh.syncroh.ui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -34,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -42,8 +45,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.saanuregh.syncroh.R
+import io.github.saanuregh.syncroh.Tone
+
+/** Where any screen shows why something failed. */
+val LocalMessages = staticCompositionLocalOf { SnackbarHostState() }
 
 /** A screen with a title and a column that scrolls. [bottom] stays in place below it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,7 +59,6 @@ import io.github.saanuregh.syncroh.R
 fun Page(
     title: String,
     onBack: (() -> Unit)? = null,
-    messages: SnackbarHostState? = null,
     actions: @Composable () -> Unit = {},
     bottom: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -85,7 +92,7 @@ fun Page(
                 )
             }
         },
-        snackbarHost = { messages?.let { SnackbarHost(it) } },
+        snackbarHost = { SnackbarHost(LocalMessages.current) },
     ) { inside ->
         Column(
             Modifier.fillMaxSize().padding(inside).verticalScroll(rememberScrollState())
@@ -173,6 +180,12 @@ fun SwitchLine(
         detail,
         end = { Switch(checked, onCheckedChange = null, enabled = enabled) },
     )
+}
+
+/** The icon of a state, next to the words that say the same. */
+@Composable
+fun StateIcon(@DrawableRes icon: Int, tone: Tone, size: Dp = 28.dp) {
+    Icon(painterResource(icon), null, Modifier.size(size), tint = tone.color())
 }
 
 /** Says that a line leads to another screen. */

@@ -8,6 +8,7 @@ import android.os.Environment
 import androidx.activity.compose.BackHandler
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -38,17 +39,22 @@ private const val MANAGE = "manage"
 private const val ADD = "add:"
 private const val FOLDER = "folder:"
 
-/** Chooses the screen: what must be settled first, or the one the user opened. */
 @Composable
 fun Root(app: SyncrohApplication, asked: MutableStateFlow<String?>) {
+    val messages = remember { SnackbarHostState() }
+    LaunchedEffect(Unit) { app.messages.collect { messages.showSnackbar(it) } }
+    CompositionLocalProvider(LocalMessages provides messages) { Screen(app, asked) }
+}
+
+/** Chooses the screen: what must be settled first, or the one the user opened. */
+@Composable
+private fun Screen(app: SyncrohApplication, asked: MutableStateFlow<String?>) {
     val choices by app.settings.choices.collectAsStateWithLifecycle()
     val filesAccess by app.syncer.filesAccess.collectAsStateWithLifecycle()
     val state by app.syncer.state.collectAsStateWithLifecycle()
     val overview by app.syncer.overview.collectAsStateWithLifecycle()
     val joining by app.joining.state.collectAsStateWithLifecycle()
     val open = rememberSaveable(saver = STACK) { mutableStateListOf() }
-    val messages = remember { SnackbarHostState() }
-    LaunchedEffect(Unit) { app.messages.collect { messages.showSnackbar(it) } }
 
     val screen by asked.collectAsState()
     LaunchedEffect(screen) {
@@ -83,7 +89,6 @@ fun Root(app: SyncrohApplication, asked: MutableStateFlow<String?>) {
             status = statusOf(state, overview),
             overview = overview,
             running = state is EngineState.Running,
-            messages = messages,
             actions = HomeActions(
                 syncNow = { app.act { it.syncOnce() } },
                 setPaused = { paused -> app.act { it.setPaused(paused) } },
@@ -138,7 +143,7 @@ private fun SyncrohApplication.act(work: suspend (SyncApp) -> Unit) {
 
 /** Runs the engine for as long as this is on the screen. */
 @Composable
-fun KeepRunning(syncer: Syncer) {
+private fun KeepRunning(syncer: Syncer) {
     val scope = rememberCoroutineScope()
     LifecycleStartEffect(syncer) {
         val kept = scope.launch { syncer.needed { awaitCancellation() } }

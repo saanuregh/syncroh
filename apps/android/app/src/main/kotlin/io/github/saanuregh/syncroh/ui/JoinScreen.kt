@@ -7,7 +7,6 @@ package io.github.saanuregh.syncroh.ui
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
@@ -39,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.saanuregh.syncroh.JoinState
+import io.github.saanuregh.syncroh.isGranted
 
 private const val LINK_START = "syncroh://"
 private const val WORD_COUNT = 12
@@ -88,8 +88,7 @@ fun JoinScreen(
                 if (way == Way.CHOOSE) {
                     Button(
                         {
-                            val given = context.checkSelfPermission(Manifest.permission.CAMERA)
-                            if (given == PackageManager.PERMISSION_GRANTED) way = Way.SCAN else camera.launch(Manifest.permission.CAMERA)
+                            if (context.isGranted(Manifest.permission.CAMERA)) way = Way.SCAN else camera.launch(Manifest.permission.CAMERA)
                         },
                         Modifier.wideButton(),
                         enabled = !working,
@@ -115,19 +114,20 @@ fun JoinScreen(
             }
         },
     ) {
-        if (way == Way.SCAN) {
-            Scanner(
-                Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.large),
-                onProblem = {
-                    problem = it
-                    way = Way.CHOOSE
-                },
-            ) { text ->
-                text.startsWith(LINK_START).also { found -> if (found) join(text) }
+        when (way) {
+            Way.SCAN -> {
+                Scanner(
+                    Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.large),
+                    onProblem = {
+                        problem = it
+                        way = Way.CHOOSE
+                    },
+                ) { text ->
+                    text.startsWith(LINK_START).also { found -> if (found) join(text) }
+                }
+                Text("Point the camera at the code on the other device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text("Point the camera at the code on the other device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else if (way == Way.WORDS) {
-            OutlinedTextField(
+            Way.WORDS -> OutlinedTextField(
                 words,
                 { words = it },
                 Modifier.fillMaxWidth(),
@@ -140,17 +140,18 @@ fun JoinScreen(
                     keyboardType = KeyboardType.Password,
                 ),
             )
-        } else {
-            Block {
-                Step("1", "On a computer in your cluster, open syncroh and choose “Invite a device”, or run “syncroh device invite phone”.")
-                Step("2", "Scan the code it shows, paste its link, or type its $WORD_COUNT words.")
+            Way.CHOOSE -> {
+                Block {
+                    Step("1", "On a computer in your cluster, open syncroh and choose “Invite a device”, or run “syncroh device invite phone”.")
+                    Step("2", "Scan the code it shows, paste its link, or type its $WORD_COUNT words.")
+                }
+                Text(
+                    "No cluster yet? Create one on a computer with “syncroh init”. It shows recovery words to keep on paper.",
+                    Modifier.padding(horizontal = 4.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Text(
-                "No cluster yet? Create one on a computer with “syncroh init”. It shows recovery words to keep on paper.",
-                Modifier.padding(horizontal = 4.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
         if (working) {
             Block {
@@ -203,7 +204,7 @@ private fun ConfirmScreen(step: JoinState.Confirm, onConfirm: (String) -> Unit, 
 }
 
 /** A fingerprint in groups of four, which are easier to compare. */
-fun grouped(fingerprint: String): String =
+private fun grouped(fingerprint: String): String =
     fingerprint.removePrefix("sha384:").chunked(4).joinToString(" ")
 
 private fun clipboardText(context: Context): String =

@@ -62,7 +62,7 @@ class SyncTile : TileService() {
             else -> Tile.STATE_INACTIVE
         }
         tile.subtitle = if (choices.switchedOn) {
-            statusOf(app.syncer.state.value, app.syncer.overview.value).title
+            app.syncer.status.title
         } else {
             "Off"
         }

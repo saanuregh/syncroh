@@ -15,7 +15,7 @@ mod pairing_support;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,19 +52,26 @@ impl KeyVault for Vault {
 }
 
 #[derive(Default)]
-struct Listener(Mutex<Vec<(Instant, Overview)>>);
+struct Listener {
+    calls: Mutex<Vec<(Instant, Overview)>>,
+    was_busy: AtomicBool,
+}
 
 impl OverviewListener for Listener {
     fn changed(&self, overview: Overview) {
-        self.0.lock().unwrap().push((Instant::now(), overview));
+        self.calls.lock().unwrap().push((Instant::now(), overview));
     }
 
     fn needs_you(&self, _title: String, _text: String) {}
+
+    fn busy(&self, busy: bool) {
+        self.was_busy.fetch_or(busy, Ordering::Relaxed);
+    }
 }
 
 impl Listener {
     fn last(&self) -> Option<Overview> {
-        let calls = self.0.lock().unwrap();
+        let calls = self.calls.lock().unwrap();
         calls.last().map(|(_, overview)| overview.clone())
     }
 
@@ -197,14 +204,13 @@ async fn a_phone_joins_and_syncs_and_an_app_update_moves_its_files() {
             overview.offered == ["docs"]
         })
         .await;
-    assert_eq!(app.offered_folders().await.unwrap(), ["docs"]);
     let outside = dir.path().join("outside").to_str().unwrap().to_owned();
     let error = app.add_folder("docs".to_owned(), outside).await;
     assert!(error.unwrap_err().to_string().contains("is not below"));
     app.add_folder("docs".to_owned(), "Docs".to_owned())
         .await
         .unwrap();
-    assert!(app.offered_folders().await.unwrap().is_empty());
+    assert!(app.overview().await.unwrap().offered.is_empty());
 
     a.write("docs", "from-a.txt", b"hello phone");
     sync(&node_a).await;
@@ -215,12 +221,13 @@ async fn a_phone_joins_and_syncs_and_an_app_update_moves_its_files() {
     })
     .await;
     std::fs::write(phone.file("from-phone.txt"), b"hello desktop").unwrap();
+    // The app may stop the engine right after this, so the others must have the file by then.
     app.sync_once().await.unwrap();
-    eventually("the phone's file arrives", || async {
-        sync(&node_a).await;
-        a.read("docs", "from-phone.txt").as_deref() == Some(b"hello desktop")
-    })
-    .await;
+    assert_eq!(
+        a.read("docs", "from-phone.txt").as_deref(),
+        Some(&b"hello desktop"[..])
+    );
+    assert!(listener.was_busy.load(Ordering::Relaxed));
 
     app.set_paused(true).await.unwrap();
     listener.wait("paused", |overview| overview.paused).await;
@@ -230,7 +237,7 @@ async fn a_phone_joins_and_syncs_and_an_app_update_moves_its_files() {
     app.stop().await.unwrap();
     assert!(matches!(app.overview().await, Err(AppError::Stopped)));
     assert!(!phone.state_dir().join("device.key").exists());
-    let calls = listener.0.lock().unwrap().clone();
+    let calls = listener.calls.lock().unwrap().clone();
     for pair in calls.windows(2) {
         assert!(pair[1].0 - pair[0].0 >= Duration::from_millis(240));
         assert_ne!(pair[0].1, pair[1].1, "told the same twice");

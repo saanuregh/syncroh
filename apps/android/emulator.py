@@ -4,7 +4,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Runs a command against a throwaway, headless Android emulator.
 
-    nix develop .#android-emulator -c apps/android/emulator.py --api 37.0 -- ./gradlew ...
+    nix develop .#android-emulator-37 -c apps/android/emulator.py apps/android/device_test.py
+
+The shell decides which Android it is.
 
 The emulator, its disk and its adb server are the command's own: they use a temporary directory
 and free ports, and are gone when the command ends. `ANDROID_SERIAL` and
@@ -60,7 +62,6 @@ def wait_for_boot(emulator: subprocess.Popen, env: dict[str, str], log: pathlib.
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--api", default="37.0", help="the system image's API level")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     command = options.command[1:] if options.command[:1] == ["--"] else options.command
@@ -77,7 +78,7 @@ def main() -> int:
             "ANDROID_SERIAL": f"emulator-{port}",
         }
         (home / "avd").mkdir()
-        image = f"system-images;android-{options.api};default;x86_64"
+        image = f"system-images;android-{os.environ['EMULATOR_API']};default;x86_64"
         subprocess.run(
             ["avdmanager", "--silent", "create", "avd", "--name", "test", "--package", image,
              "--device", "medium_phone"],

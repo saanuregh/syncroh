@@ -26,8 +26,7 @@ pub use error::AppError;
 pub use logging::{init_logging, log_dir};
 pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, OverviewListener, SyncState};
 pub use run_conditions::{
-    DeviceConditions, NetworkKind, RunDecision, RunSettings, WaitReason, default_run_settings,
-    run_decision,
+    DeviceConditions, NetworkKind, RunDecision, RunSettings, default_run_settings, run_decision,
 };
 pub use vault::{KeyVault, VaultError};
 

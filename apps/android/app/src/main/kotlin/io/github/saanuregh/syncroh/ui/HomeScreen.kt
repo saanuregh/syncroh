@@ -4,13 +4,11 @@
 
 package io.github.saanuregh.syncroh.ui
 
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,13 +35,11 @@ fun HomeScreen(
     status: Status,
     overview: Overview?,
     running: Boolean,
-    messages: SnackbarHostState,
     actions: HomeActions,
 ) {
     val paused = overview?.paused == true
     Page(
         title = "syncroh",
-        messages = messages,
         actions = {
             IconButton(actions.settings) { Icon(painterResource(R.drawable.ic_settings), "Settings") }
         },
@@ -82,9 +78,7 @@ private fun StateCard(status: Status) {
             status.title,
             // The same height with and without a second line, so that nothing below it jumps.
             detail = status.detail ?: " ",
-            start = {
-                Icon(painterResource(status.icon), null, Modifier.size(28.dp), tint = status.tone.color())
-            },
+            start = { StateIcon(status.icon, status.tone) },
         )
     }
 }
@@ -101,7 +95,7 @@ private fun Folders(overview: Overview, actions: HomeActions) {
                     detail = folder.path.removePrefix("/storage/emulated/0/"),
                     detailLines = 1,
                     onClick = { actions.openFolder(folder.id) },
-                    start = { Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tone.color()) },
+                    start = { StateIcon(icon, tone, 20.dp) },
                     end = {
                         Text(
                             folder.state.label,

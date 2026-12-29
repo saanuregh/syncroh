@@ -11,7 +11,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
-import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,10 +36,8 @@ class SyncService : Service() {
             app.settings.change { it.copy(switchedOn = false) }
         }
         // Android wants this within seconds of every start, also of one that ends at once.
-        startForeground(
-            Notes.STATUS_ID,
-            app.notes.status(app.syncer.state.value, app.syncer.overview.value),
-        )
+        startForeground(Notes.STATUS_ID, app.notes.status(app.syncer.status))
+        app.notes.runs()
         if (!wanted(app)) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -55,7 +52,7 @@ class SyncService : Service() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     } else {
-                        app.notes.showStatus(app.notes.status(app.syncer.state.value, app.syncer.overview.value))
+                        app.notes.showStatus(app.notes.status(status))
                     }
                 }
             }
@@ -79,18 +76,14 @@ class SyncService : Service() {
         fun ensure(context: Context) {
             val app = context.applicationContext as SyncrohApplication
             if (!wanted(app)) return
-            val start = { app.startForegroundService(Intent(app, SyncService::class.java)); Unit }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) startIfAllowed(start) else start()
-        }
-
-        @RequiresApi(Build.VERSION_CODES.S)
-        private fun startIfAllowed(start: () -> Unit) {
             try {
-                start()
-            } catch (error: ForegroundServiceStartNotAllowedException) {
+                app.startForegroundService(Intent(app, SyncService::class.java))
+            } catch (error: IllegalStateException) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || error !is ForegroundServiceStartNotAllowedException) throw error
                 // From the background only while the battery exemption is given; opening the app
                 // starts it.
                 Log.w(TAG, "Android does not let the service start now", error)
+                app.notes.notRunning()
             }
         }
     }

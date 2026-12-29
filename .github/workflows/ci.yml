@@ -54,7 +54,7 @@ jobs:
         env:
           SYNCROH_TEST_LOGON_TASK: "1"
 
-  # Bundles the menu bar app and opens it. `-s -` signs without an identity.
+  # Bundles the menu bar app and opens it.
   macos-app:
     runs-on: macos-latest
     steps:
@@ -66,10 +66,7 @@ jobs:
       - run: nix build .#icons
       - run: cargo build --locked -p syncroh -p syncroh-tray
       - run: |
-          python3 packaging/macos/bundle.py --bin-dir target/debug --icon result/syncroh.icns --out .
-          codesign --force -s - Syncroh.app/Contents/MacOS/syncroh
-          codesign --force -s - Syncroh.app
-          codesign --verify --deep --strict Syncroh.app
+          python3 packaging/macos/bundle.py --bin-dir target/debug --icon result/syncroh.icns --out . --sign
           plutil -lint Syncroh.app/Contents/Info.plist
       - run: python3 packaging/macos/test_app.py Syncroh.app
 
@@ -96,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: ["30", "36", "37.0"]
+        api: ["30", "36", "37"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
@@ -104,10 +101,10 @@ jobs:
         run: sudo chmod 666 /dev/kvm
       # Built first, so that the emulator does not run meanwhile.
       - run: >-
-          nix develop .#android-emulator -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64
+          nix develop .#android-emulator-${{ matrix.api }} -c apps/android/gradlew --project-dir apps/android -Pabis=x86_64
           :app:assembleDebug :app:assembleDebugAndroidTest
       - run: >-
-          nix develop .#android-emulator -c apps/android/emulator.py --api ${{ matrix.api }} --
+          nix develop .#android-emulator-${{ matrix.api }} -c apps/android/emulator.py
           apps/android/device_test.py --out device-test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

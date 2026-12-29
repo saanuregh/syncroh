@@ -28,8 +28,7 @@ class Notes(private val context: Context) {
         )
     }
 
-    fun status(state: EngineState, overview: Overview?): Notification {
-        val status = statusOf(state, overview)
+    fun status(status: Status): Notification {
         val stop = Intent(context, SyncService::class.java).setAction(SyncService.SWITCH_OFF)
         val stopPending =
             PendingIntent.getService(context, 0, stop, PendingIntent.FLAG_IMMUTABLE)
@@ -62,6 +61,24 @@ class Notes(private val context: Context) {
 
     fun nothingNeedsYou() = manager.cancel(NEEDS_ID)
 
+    /** Android refused to start the service, which it does only while the app is not open. */
+    fun notRunning() {
+        val text = "Android did not let it start in the background. Open syncroh to start it, and " +
+            "remove its battery limits in the settings."
+        val note = Notification.Builder(context, NEEDS)
+            .setSmallIcon(R.drawable.ic_needs_you)
+            .setContentTitle("syncroh is not running")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open(MainActivity.HOME))
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(NOT_RUNNING_ID, note)
+    }
+
+    fun runs() = manager.cancel(NOT_RUNNING_ID)
+
     private fun open(screen: String): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).setAction(screen)
         return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
@@ -72,6 +89,7 @@ class Notes(private val context: Context) {
         private const val NEEDS = "needs"
         const val STATUS_ID = 1
         private const val NEEDS_ID = 2
+        private const val NOT_RUNNING_ID = 3
     }
 }
 
@@ -89,10 +107,10 @@ fun statusOf(state: EngineState, overview: Overview?): Status = when (state) {
     is EngineState.Waiting -> Status(state.text.removeSuffix("."), null, R.drawable.ic_paused, Tone.QUIET)
     EngineState.NoFilesAccess ->
         Status("No access to files", "Allow it in the app to sync.", R.drawable.ic_needs_you, Tone.NEEDS_YOU)
-    EngineState.Starting -> Status("Starting", null, R.drawable.ic_syncing, Tone.BUSY)
     is EngineState.Failed -> Status("Could not start", state.message, R.drawable.ic_broken, Tone.BROKEN)
-    is EngineState.Running -> overview?.let(::statusOf)
-        ?: Status("Starting", null, R.drawable.ic_syncing, Tone.BUSY)
+    is EngineState.Running if overview != null -> statusOf(overview)
+    EngineState.Starting, is EngineState.Running ->
+        Status("Starting", null, R.drawable.ic_syncing, Tone.BUSY)
 }
 
 fun statusOf(overview: Overview): Status {

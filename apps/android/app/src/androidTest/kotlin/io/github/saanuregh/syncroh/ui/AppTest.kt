@@ -17,7 +17,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.Lifecycle
 import io.github.saanuregh.syncroh.Computer
+import io.github.saanuregh.syncroh.EngineState
 import io.github.saanuregh.syncroh.MainActivity
 import io.github.saanuregh.syncroh.SharedDirectory
 import io.github.saanuregh.syncroh.allowFiles
@@ -64,7 +66,7 @@ class AppTest {
         computer.write("docs/hello.txt", "hello phone")
         val clipboard = testedApp.getSystemService(ClipboardManager::class.java)
         rule.waitUntilExactlyOneExists(hasText("Continue"), SOON)
-        picture("app-setup")
+        rule.picture("app-setup")
         rule.onNodeWithText("Continue").performClick()
 
         val link = computer.invite("phone", "docs")
@@ -75,20 +77,29 @@ class AppTest {
         rule.onNodeWithText("Paste the link").performClick()
 
         rule.waitUntilExactlyOneExists(hasText("Add"), SOON)
-        picture("app-offered")
+        rule.picture("app-offered")
         rule.onNodeWithText("Add").performClick()
         val folder = File(phoneFiles.file, "docs")
         rule.onNodeWithText("Folder on this phone").performTextReplacement(folder.path)
         rule.onNodeWithText("Add folder").performClick()
         rule.waitUntilExactlyOneExists(hasText("synced"), SOON)
         assertEquals("hello phone", File(folder, "hello.txt").readText())
-        picture("app-home")
+        rule.picture("app-home")
 
         rule.onNodeWithContentDescription("Settings").performClick()
         rule.onNodeWithText("Manage devices, conflicts and trash").performScrollTo().performClick()
         rule.waitUntilExactlyOneExists(hasText("Done"), SOON)
         rule.waitUntil("the web page shows the folder", SOON) { webPageShows("Shared with") }
-        picture("app-manage")
+        rule.picture("app-manage")
+
+        // In the background only the settings decide, also with the page left open.
+        testedApp.settings.change { it.copy(switchedOn = false) }
+        rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        rule.waitUntil("the engine stops", SOON) { testedApp.syncer.state.value is EngineState.Waiting }
+        rule.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        rule.waitUntil("the web page is back", SOON) {
+            testedApp.syncer.state.value is EngineState.Running && webPageShows("Shared with")
+        }
         rule.onNodeWithText("Done").performClick()
         rule.onNodeWithContentDescription("Back").performClick()
         rule.onNodeWithText("Sync now").assertExists()
@@ -107,11 +118,6 @@ class AppTest {
         is WebView -> view
         is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { webView(view.getChildAt(it)) }
         else -> null
-    }
-
-    private fun picture(name: String) {
-        rule.waitForIdle()
-        savePicture(name)
     }
 
     companion object {

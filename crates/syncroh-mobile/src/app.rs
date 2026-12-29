@@ -38,6 +38,11 @@ const MAX_SUGGESTED_NAME: usize = 32;
 /// How long `stop` waits for the last users of the node, such as an open page of the web UI.
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long `sync_once` tries to reach another device.
+const REACH_LIMIT: Duration = Duration::from_secs(20);
+/// Longer than another device takes to ask for a file it just heard of, or for its next one.
+const QUIET: Duration = Duration::from_secs(5);
+
 static RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .thread_name("syncroh")
@@ -165,12 +170,6 @@ impl SyncApp {
             .await
     }
 
-    /// The ids of folders the cluster shares with this device that it has not added
-    /// (`Overview.offered`).
-    pub async fn offered_folders(&self) -> Result<Vec<String>, AppError> {
-        Ok(self.overview().await?.offered)
-    }
-
     /// Syncs the folder `id` into the directory `path`, which is created if needed. `path` is
     /// absolute, or relative to `folderBase` when `start` got one. Files already there are
     /// merged with the cluster's.
@@ -201,15 +200,19 @@ impl SyncApp {
         .await
     }
 
-    /// Scans every folder, exchanges changes with every connected device, and returns when that
-    /// is done. It takes as long as the files need; `stop` ends it early with
-    /// `AppError.Stopped`, and the next run goes on from there.
+    /// Scans every folder, exchanges changes with every connected device, and returns when this
+    /// device has theirs and has sent what they asked for. It takes as long as the files need;
+    /// `stop` ends it early with `AppError.Stopped`, and the next run goes on from there. It
+    /// fails when no other device can be reached.
     pub async fn sync_once(&self) -> Result<(), AppError> {
         self.call(Duration::ZERO, |node| async move {
+            wait_for_a_device(&node).await?;
             match api::handle(&node, Command::Sync).await? {
-                Reply::Synced { .. } => Ok(()),
-                other => Err(overview::unexpected(&other)),
+                Reply::Synced { .. } => {}
+                other => return Err(overview::unexpected(&other)),
             }
+            sent_all(&node).await;
+            Ok(())
         })
         .await
     }
@@ -389,6 +392,36 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|error| Err(AppError::new(format!("syncroh failed: {error}"))))
 }
 
+/// Waits for the first connection after a start, which takes a few seconds.
+async fn wait_for_a_device(node: &Arc<Node>) -> Result<(), AppError> {
+    let deadline = Instant::now() + REACH_LIMIT;
+    loop {
+        let overview = overview::fetch(node).await?;
+        if overview.others == 0 || overview.others_online > 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::new("no other device is online"));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Waits until no device has asked for content for [`QUIET`]: they fetch what this one changed
+/// only after they heard of it.
+async fn sent_all(node: &Node) {
+    let mut serving = node.serving();
+    loop {
+        if serving.wait_for(|streams| *streams == 0).await.is_err() {
+            return;
+        }
+        let asked = tokio::time::timeout(QUIET, serving.wait_for(|streams| *streams > 0)).await;
+        if asked.is_err() {
+            return;
+        }
+    }
+}
+
 /// Takes the node out once every call let go of it, and stops it. A second call waits for the
 /// first and finds nothing.
 async fn stop(running: Arc<RwLock<Option<Running>>>) -> Result<(), AppError> {
@@ -406,22 +439,26 @@ async fn stop(running: Arc<RwLock<Option<Running>>>) -> Result<(), AppError> {
     announcer.abort();
     let _ = announcer.await;
     ui.stop().await;
-    let deadline = Instant::now() + RELEASE_LIMIT;
-    let node = loop {
-        match Arc::try_unwrap(node) {
-            Ok(node) => break node,
-            Err(_) if Instant::now() >= deadline => {
-                return Err(AppError::new(
-                    "syncroh is still in use and could not save its latest state",
-                ));
+    // The lock goes with the node: another start must wait until this one has really stopped.
+    let finish = tokio::spawn(async move {
+        let node = loop {
+            match Arc::try_unwrap(node) {
+                Ok(node) => break node,
+                Err(shared) => node = shared,
             }
-            Err(shared) => node = shared,
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    let stopped = node.stop().await;
-    drop(lock);
-    stopped.map_err(|error| AppError::from_error(&error))
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let stopped = node.stop().await;
+        drop(lock);
+        stopped
+    });
+    match tokio::time::timeout(RELEASE_LIMIT, finish).await {
+        Ok(Ok(stopped)) => stopped.map_err(|error| AppError::from_error(&error)),
+        Ok(Err(error)) => Err(AppError::new(format!("syncroh failed: {error}"))),
+        Err(_) => Err(AppError::new(
+            "syncroh is still in use and stops once it is not",
+        )),
+    }
 }
 
 fn reloaded(reply: Reply) -> Result<(), AppError> {

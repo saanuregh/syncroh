@@ -16,7 +16,6 @@ import android.util.Log
 import io.github.saanuregh.syncroh.engine.AppException
 import io.github.saanuregh.syncroh.engine.DeviceConditions
 import io.github.saanuregh.syncroh.engine.Health
-import io.github.saanuregh.syncroh.engine.NetworkKind
 import io.github.saanuregh.syncroh.engine.Overview
 import io.github.saanuregh.syncroh.engine.OverviewListener
 import io.github.saanuregh.syncroh.engine.RunDecision
@@ -31,12 +30,13 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -90,19 +91,24 @@ class Syncer(
     /** The engine's last word, which stays when it stops. */
     val overview: StateFlow<Overview?> = lastOverview.asStateFlow()
 
+    /** What to show now, outside of a screen. */
+    val status: Status get() = statusOf(state.value, overview.value)
+
     private val access = MutableStateFlow(readAccess())
     val filesAccess: StateFlow<Boolean> = access.map { it.files }
         .stateIn(scope, SharingStarted.Eagerly, access.value.files)
 
     /** How many screens and actions need the engine whatever the conditions are. */
     private val needs = MutableStateFlow(0)
-    private val retries = MutableSharedFlow<Unit>(
-        extraBufferCapacity = 1,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
+
+    /** Keeps one, so that it counts also when it comes just before the wait for it. */
+    private val retries = Channel<Unit>(Channel.CONFLATED)
+
+    /** Whether files move now, to or from this phone. */
+    private val busy = MutableStateFlow(false)
 
     private val network = networkStates(context)
-        .stateIn(scope, SharingStarted.Eagerly, NetworkState(null, NetworkKind.NO_NETWORK, false))
+        .stateIn(scope, SharingStarted.Eagerly, NetworkState.NONE)
 
     private val wifi = context.getSystemService(WifiManager::class.java)
         .createMulticastLock("syncroh").apply { setReferenceCounted(false) }
@@ -125,7 +131,7 @@ class Syncer(
                 val changed = wishes.filter { it != wish }.map {}
                 val settled = follow(wish) { changed.first() }
                 withTimeoutOrNull(if (settled) Duration.INFINITE else RETRY_EVERY) {
-                    merge(changed, retries).first()
+                    merge(changed, retries.receiveAsFlow()).first()
                 }
             }
         }
@@ -134,6 +140,19 @@ class Syncer(
                 (engine.value as? EngineState.Running)?.app?.networkChanged()
             }
         }
+        scope.launch { busy.collectLatest(::keepAwake) }
+    }
+
+    /** Without this the processor sleeps between packets once the screen is off. */
+    private suspend fun keepAwake(busy: Boolean) {
+        if (busy) {
+            while (true) {
+                awake.acquire(LONGEST_AWAKE.inWholeMilliseconds)
+                delay(LONGEST_AWAKE - 1.minutes)
+            }
+        }
+        delay(BEFORE_SLEEP)
+        awake.release()
     }
 
     /** Looks again at what the user allowed, which no broadcast tells. */
@@ -144,7 +163,7 @@ class Syncer(
     /** Runs [work] with the engine, which starts for it if it does not run. */
     suspend fun <T> withEngine(work: suspend (SyncApp) -> T): T = needed {
         if (engine.value is EngineState.Failed) {
-            retries.tryEmit(Unit)
+            retries.trySend(Unit)
             engine.first { it !is EngineState.Failed }
         }
         when (val now = engine.first { it !is EngineState.Starting && it !is EngineState.Waiting }) {
@@ -248,7 +267,7 @@ class Syncer(
         } finally {
             running.app.close()
             wifi.release()
-            awake.release()
+            busy.value = false
         }
     }
 
@@ -257,11 +276,10 @@ class Syncer(
             lastOverview.value = overview
             settings.change { it.copy(joined = overview.state.health != Health.NOT_IN_CLUSTER) }
             if (overview.needs.isEmpty()) notes.nothingNeedsYou()
-            when (overview.state.health) {
-                // Without it the processor sleeps between packets once the screen is off.
-                Health.FETCHING, Health.SYNCING -> awake.acquire(LONGEST_AWAKE.inWholeMilliseconds)
-                else -> awake.release()
-            }
+        }
+
+        override fun busy(busy: Boolean) {
+            this@Syncer.busy.value = busy
         }
 
         override fun needsYou(title: String, text: String) = notes.needsYou(title, text)
@@ -282,18 +300,23 @@ class Syncer(
         private val BEFORE_STOP = 5.seconds
         private val RETRY_EVERY = 1.minutes
 
-        /** Every change of the overview starts it again. */
+        /** It is asked for again before that; this ends it if the app dies. */
         private val LONGEST_AWAKE = 5.minutes
+
+        /** Between two files, or before the answer to what was just sent. */
+        private val BEFORE_SLEEP = 10.seconds
 
         fun vaultFile(context: Context) = File(context.noBackupFilesDir, "device-key")
 
         /** Older versions of Android ask for no permission to use the local network. */
         fun hasLocalNetwork(context: Context): Boolean =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN ||
-                context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) ==
-                PackageManager.PERMISSION_GRANTED
+                context.isGranted(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }
 }
+
+fun Context.isGranted(permission: String): Boolean =
+    checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
 /** The engine's own words for [error], which are made to be shown. */
 fun messageOf(error: Throwable): String {

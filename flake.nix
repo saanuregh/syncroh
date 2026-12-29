@@ -134,53 +134,63 @@
                 includeNDK = true;
               };
               shell =
-                sdk: extra:
+                sdk:
                 let
                   root = "${sdk.androidsdk}/libexec/android-sdk";
                 in
-                pkgs.mkShell (
-                  {
-                    packages = [
-                      (toolchain.override {
-                        targets = [
-                          "aarch64-linux-android"
-                          "x86_64-linux-android"
-                        ];
-                      })
-                      pkgs.cargo-ndk
-                      pkgs.jdk21_headless
-                      pkgs.python3
-                      sdk.androidsdk
-                    ];
-                    ANDROID_HOME = root;
-                    ANDROID_NDK_HOME = "${root}/ndk/${sdk.ndk-bundle.version}";
-                    JAVA_HOME = pkgs.jdk21_headless.home;
-                    # The aapt2 that Gradle downloads does not run on NixOS.
-                    GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${buildTools}/aapt2";
-                  }
-                  // extra
-                );
+                pkgs.mkShell {
+                  packages = [
+                    (toolchain.override {
+                      targets = [
+                        "aarch64-linux-android"
+                        "x86_64-linux-android"
+                      ];
+                    })
+                    pkgs.cargo-ndk
+                    pkgs.jdk21_headless
+                    pkgs.python3
+                    sdk.androidsdk
+                  ];
+                  ANDROID_HOME = root;
+                  ANDROID_NDK_HOME = "${root}/ndk/${sdk.ndk-bundle.version}";
+                  JAVA_HOME = pkgs.jdk21_headless.home;
+                  # The aapt2 that Gradle downloads does not run on NixOS.
+                  GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${root}/build-tools/${buildTools}/aapt2";
+                };
             in
             {
-              build = shell (sdkPkgs.androidenv.composeAndroidPackages (
-                versions // { platformVersions = [ "37.2" ]; }
-              )) { };
-              # `apps/android/emulator.py` starts these.
-              emulator = shell (sdkPkgs.androidenv.composeAndroidPackages (
-                versions
-                // {
-                  platformVersions = [
-                    "30"
-                    "36"
-                    "37.0"
-                    "37.2"
-                  ];
-                  includeEmulator = true;
-                  includeSystemImages = true;
-                  systemImageTypes = [ "default" ];
-                  abiVersions = [ "x86_64" ];
-                }
-              )) { };
+              build = shell (
+                sdkPkgs.androidenv.composeAndroidPackages (versions // { platformVersions = [ "37.2" ]; })
+              );
+              # The oldest Android the app runs on, one in between, and the newest. One shell each,
+              # because a system image takes gigabytes.
+              emulators =
+                pkgs.lib.mapAttrs'
+                  (name: api: {
+                    name = "android-emulator-${name}";
+                    value =
+                      (shell (
+                        sdkPkgs.androidenv.composeAndroidPackages (
+                          versions
+                          // {
+                            platformVersions = [
+                              api
+                              "37.2"
+                            ];
+                            includeEmulator = true;
+                            includeSystemImages = true;
+                            systemImageTypes = [ "default" ];
+                            abiVersions = [ "x86_64" ];
+                          }
+                        )
+                      )).overrideAttrs
+                        { EMULATOR_API = api; };
+                  })
+                  {
+                    "30" = "30";
+                    "36" = "36";
+                    "37" = "37.0";
+                  };
             };
         in
         {
@@ -353,8 +363,8 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           cross = s.cross.shell;
           android = s.android.build;
-          android-emulator = s.android.emulator;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux s.android.emulators
       );
     };
 }

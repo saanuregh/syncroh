@@ -5,13 +5,13 @@
 package io.github.saanuregh.syncroh.ui
 
 import android.graphics.Bitmap
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -51,23 +51,17 @@ class ScreensTest {
         shown = screen
         for (theme in listOf(false, true)) {
             dark = theme
-            picture(if (theme) "$name-dark" else name)
+            rule.picture(if (theme) "$name-dark" else name)
         }
     }
 
     private fun begin() = rule.setContent { SyncrohTheme(dark) { shown() } }
-
-    private fun picture(name: String) {
-        rule.waitForIdle()
-        savePicture(name)
-    }
 
     private fun home(state: EngineState?, overview: Overview?): @Composable () -> Unit = {
         HomeScreen(
             status = state?.let { statusOf(it, overview) } ?: statusOf(overview!!),
             overview = overview,
             running = state == null,
-            messages = SnackbarHostState(),
             actions = HomeActions(
                 syncNow = { clicked += "sync" },
                 setPaused = { clicked += "pause $it" },
@@ -163,7 +157,7 @@ class ScreensTest {
         clicked.clear()
         show("folder") { FolderScreen(folder("notes", Health.SYNCED, "synced"), {}, {}, { clicked += "remove" }) }
         rule.onNodeWithText("Stop syncing on this phone").performClick()
-        picture("folder-remove-dark")
+        rule.picture("folder-remove-dark")
         assertEquals(emptyList<String>(), clicked)
         rule.onNodeWithText("Stop syncing").performClick()
         assertEquals(listOf("remove"), clicked)
@@ -192,7 +186,12 @@ class ScreensTest {
         offered = emptyList(),
         needs = emptyList(),
     )
+}
 
+/** [savePicture], once the screen has settled. */
+fun ComposeTestRule.picture(name: String) {
+    waitForIdle()
+    savePicture(name)
 }
 
 /** Saves the whole screen, if the tests were started to save pictures. */

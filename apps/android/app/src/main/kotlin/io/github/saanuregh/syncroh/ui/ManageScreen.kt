@@ -22,42 +22,57 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleStartEffect
 import io.github.saanuregh.syncroh.Syncer
+import io.github.saanuregh.syncroh.engine.SyncApp
 import io.github.saanuregh.syncroh.messageOf
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+
+/** A page works until its [engine] stops. */
+private class OpenPage(val engine: SyncApp, val url: String)
 
 /** The engine's web UI, signed in with a link that works once. */
 @Composable
 fun ManageScreen(syncer: Syncer, onBack: () -> Unit) {
-    var link by remember { mutableStateOf<String?>(null) }
+    var page by remember { mutableStateOf<OpenPage?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(syncer) {
-        try {
-            // The page needs the engine for as long as it is open.
-            syncer.withEngine {
-                link = it.webUiUrl()
-                awaitCancellation()
+    val scope = rememberCoroutineScope()
+    // The page needs the engine for as long as it is on the screen, and not when the user leaves
+    // the app with it open.
+    LifecycleStartEffect(syncer) {
+        val using = scope.launch {
+            problem = null
+            try {
+                syncer.withEngine {
+                    if (page?.engine !== it) page = OpenPage(it, it.webUiUrl())
+                    awaitCancellation()
+                }
+            } catch (error: Exception) {
+                problem = messageOf(error)
+                page = null
             }
-        } catch (error: Exception) {
-            problem = messageOf(error)
         }
+        onStopOrDispose { using.cancel() }
     }
-    val url = link
+    val url = page?.url
     val said = problem
     when {
-        url != null -> WebPage(url, onBack)
+        url != null -> key(url) { WebPage(url, onBack) }
         said != null -> Page("Manage", onBack) {
             Block { Line("The page could not be opened", detail = said) }
             OutlinedButton(onBack, Modifier.wideButton()) { Text("Back") }
@@ -87,6 +102,7 @@ private fun WebPage(url: String, onBack: () -> Unit) {
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             ),
         ) { Text("Done") }
+        SnackbarHost(LocalMessages.current, Modifier.align(Alignment.BottomCenter))
     }
 }
 

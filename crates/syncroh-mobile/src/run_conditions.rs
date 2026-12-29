@@ -57,11 +57,11 @@ pub enum RunDecision {
     /// Keep a `SyncApp` running.
     Run,
     /// Stop it, because even an idle one uses data and battery. `text` is a sentence to show.
-    Wait { reason: WaitReason, text: String },
+    Wait { text: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum WaitReason {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitReason {
     SwitchedOff,
     BatterySaver,
     NotCharging,
@@ -96,7 +96,6 @@ pub fn run_decision(conditions: DeviceConditions, settings: RunSettings) -> RunD
     match wait_reason(conditions, settings) {
         None => RunDecision::Run,
         Some(reason) => RunDecision::Wait {
-            reason,
             text: reason.text().to_owned(),
         },
     }
@@ -214,7 +213,6 @@ mod tests {
         ];
         for (conditions, settings, expected) in cases {
             let expected = expected.map_or(RunDecision::Run, |reason| RunDecision::Wait {
-                reason,
                 text: reason.text().to_owned(),
             });
             assert_eq!(
