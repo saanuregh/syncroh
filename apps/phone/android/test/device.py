@@ -193,6 +193,12 @@ class Phone:
         quarter = len(screen) // 16 * 4
         return len({screen[at : at + 4] for at in range(quarter, 2 * quarter, 4)}) > 20
 
+    def see_page(self, title: str) -> None:
+        """Waits until the web page with this title is there and drawn. Its texts do not tell: after
+        the app was left, Android sometimes lists none of them, though they are on the screen."""
+        self.see(f"{title} · syncroh")
+        eventually("the page is drawn", self.is_drawn)
+
     def running(self) -> str:
         return shell(f"pidof {APP}", check=False).strip()
 
