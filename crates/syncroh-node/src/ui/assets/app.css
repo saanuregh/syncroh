@@ -69,8 +69,9 @@ h1 a { color: var(--text2); font-weight: 400; text-decoration: none; }
 .cmd.short { width: auto; }
 .sec { display: flex; align-items: center; gap: 8px; min-height: 24px; margin: 16px 0 4px; }
 h2 { font-size: 11px; line-height: 16px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; color: var(--text2); margin: 0; }
+.sec h2 { flex: none; }
 .sec .n { color: var(--text3); font-size: 11px; }
-.sec .note { color: var(--text2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sec .note { color: var(--text2); font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
 .sec .acts { flex: none; }
 
 /* Rows: one line each. The .grow cell takes the spare width and truncates. */

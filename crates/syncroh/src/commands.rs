@@ -121,7 +121,12 @@ pub fn set_paused(paths: &Paths, paused: bool) -> Result<()> {
 /// ([`login_redirect_file`]), so the token is in no process's arguments, which other local users
 /// can read.
 pub fn ui(paths: &Paths, print: bool) -> Result<()> {
-    let url = match request(paths, Command::UiLogin)? {
+    let url = match request(
+        paths,
+        Command::UiLogin {
+            page: "/".to_owned(),
+        },
+    )? {
         Reply::UiLogin { url } => url,
         other => return Err(unexpected(other)),
     };

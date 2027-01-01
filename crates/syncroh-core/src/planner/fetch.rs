@@ -104,6 +104,7 @@ impl Planner {
                 })
         });
         if superseded {
+            self.names_freed |= remote.deleted;
             self.drop_fetch(&remote.path, cancelled);
         }
     }

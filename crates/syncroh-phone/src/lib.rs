@@ -21,5 +21,5 @@ pub use error::AppError;
 pub use logging::{init_logging, log_dir};
 pub use overview::OverviewListener;
 pub use run_conditions::{NetworkKind, RunSettings};
-pub use syncroh_node::api::{FolderOverview, Health, Need, NeedKind, Overview, State};
+pub use syncroh_node::api::{FolderOverview, Health, Need, NeedKind, Overview, State, folder_page};
 pub use vault::{KeyVault, VaultError};

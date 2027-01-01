@@ -11,7 +11,7 @@ use nsh_base::alert_dialog;
 use nsh_core::element::NavPage;
 use nsh_core::prelude::*;
 use syncroh_phone::phone::{Look, Phone, capitalized};
-use syncroh_phone::{FolderOverview, Overview};
+use syncroh_phone::{FolderOverview, Overview, folder_page};
 
 use crate::parts::{block, danger_button, line, on_ios, opening, page, quiet, state_icon};
 use crate::platform::short_path;
@@ -71,7 +71,10 @@ pub(crate) fn screen(
         .child(block().child(opening(
             "Conflicts, trash and history",
             "Opens this phone’s web page",
-            move || open(Route::Manage),
+            {
+                let id = id.clone();
+                move || open(Route::Manage(folder_page(&id)))
+            },
         )))
         .child(danger_button("Stop syncing on this phone").on_press({
             let id = id.clone();

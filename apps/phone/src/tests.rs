@@ -127,7 +127,7 @@ fn the_home_screen_leads_to_what_needs_the_user() {
     assert_eq!(
         *opened,
         [
-            Route::Manage,
+            Route::Manage("/folders/notes".to_owned()),
             Route::AddFolder("Music".to_owned()),
             Route::Folder("Camera".to_owned()),
             Route::Settings,

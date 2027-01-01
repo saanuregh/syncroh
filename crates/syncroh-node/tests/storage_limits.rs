@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Folders on filesystems that cannot store everything that syncs: exec bits, symlinks. Two
+//! Folders on filesystems that cannot store everything that syncs: exec bits, symlinks, names. Two
 //! planners exchange their batches and run their steps on in-memory folders, as nodes do.
 
 mod storage_support;
@@ -239,11 +239,19 @@ fn folders_report_what_their_filesystem_cannot_store() {
             ..all
         }
     );
+    assert_eq!(
+        target(MemFs::new().without_special_chars()),
+        Target {
+            no_special_chars: !cfg!(windows),
+            ..all
+        }
+    );
 
     let root = local_root();
     let local = open_local(LocalFs::new(), root.path()).target();
     assert_eq!(local.no_exec_bit, cfg!(windows), "{local:?}");
     assert_eq!(local.no_symlinks, cfg!(windows), "{local:?}");
+    assert!(!local.no_special_chars, "{local:?}");
     let left: Vec<_> = fs::read_dir(root.path().join(".syncroh/tmp"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -396,4 +404,34 @@ fn an_incoming_symlink_is_listed_where_links_cannot_exist() {
     unlink(&pair);
     pair.sync();
     assert!(pair.limited.record("latest").deleted);
+}
+
+/// A name the filesystem refuses is listed without fetching its content, and the file arrives once
+/// it is renamed.
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_refused_character_is_listed_until_it_is_renamed() {
+    let mut pair = Pair::new(MemFs::new().without_special_chars());
+    pair.capable.write("at 10:30?.txt", b"notes", T1);
+    pair.capable.write("plain.txt", b"plain", T1);
+    for _ in 0..2 {
+        let [_, by_limited] = pair.sync();
+        assert_eq!(by_limited, []);
+        let not_stored: Vec<_> = pair.limited.planner.not_stored().collect();
+        let name = path("at 10:30?.txt");
+        assert_eq!(not_stored, [(&name, InvalidReason::WindowsName)]);
+    }
+    assert!(pair.limited.read("plain.txt").is_some());
+    let capable = &pair.capable;
+    capable
+        .fs
+        .user_remove(&capable.root, "at 10:30?.txt")
+        .unwrap();
+    pair.capable.write("at 10.30.txt", b"notes", T1);
+    pair.sync();
+    assert_eq!(pair.limited.planner.not_stored().count(), 0);
+    assert_eq!(
+        pair.limited.read("at 10.30.txt").as_deref(),
+        Some(&b"notes"[..])
+    );
 }

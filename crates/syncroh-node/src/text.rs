@@ -32,6 +32,19 @@ pub(crate) fn short_fingerprint(fingerprint: &str) -> String {
     format!("{}…{}", &hex[..4], &hex[hex.len() - 4..])
 }
 
+/// `text` percent-encoded for one URL path segment or query value.
+pub(crate) fn url_part(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// A duration in its largest whole unit: `12 s`, `4 min`, `3 h`, `3 d`.
 pub(crate) fn span(seconds: u64) -> String {
     match seconds {

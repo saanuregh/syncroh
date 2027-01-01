@@ -42,11 +42,9 @@ pub(super) struct Op {
 }
 
 impl Op {
-    /// Whether this step takes an entry away without putting another in its place.
-    pub(super) fn deletes(&self) -> bool {
-        self.commit
-            .as_ref()
-            .is_some_and(|entry| entry.record.deleted)
+    /// Whether nothing is at the path once this step ran.
+    pub(super) fn frees_name(&self) -> bool {
+        self.commit.as_ref().is_some_and(IndexEntry::frees_name)
     }
 }
 

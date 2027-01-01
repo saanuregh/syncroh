@@ -17,7 +17,7 @@ use super::handlers::Answer;
 use super::snapshot::Snapshot;
 use super::{FolderRow, Reply, StatusReply};
 use crate::node::Node;
-use crate::text::{count, names_or, short_fingerprint, span};
+use crate::text::{count, names_or, short_fingerprint, span, url_part};
 
 /// A state, worst first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -98,6 +98,25 @@ pub struct Need {
     pub text: String,
 }
 
+impl Need {
+    /// Where the web UI shows it, for its links and [`Command::UiLogin`](super::Command::UiLogin).
+    pub fn page(&self) -> String {
+        match self.kind {
+            NeedKind::Cluster => "/cluster".to_owned(),
+            NeedKind::BrokenFolder | NeedKind::Folder | NeedKind::NotStored => {
+                folder_page(&self.subject)
+            }
+            NeedKind::Conflicts => "/conflicts".to_owned(),
+            NeedKind::Proposal => "/proposals".to_owned(),
+        }
+    }
+}
+
+/// The web UI's page of the folder `id`.
+pub fn folder_page(id: &str) -> String {
+    format!("/folders/{}", url_part(id))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NeedKind {
     /// Something about the whole cluster, such as conflicting changes to it.
@@ -106,6 +125,8 @@ pub enum NeedKind {
     BrokenFolder,
     /// A folder with held deletes, out-of-sync paths or a missing marker.
     Folder,
+    /// Files this device cannot store until someone renames them, say.
+    NotStored,
     Conflicts,
     /// A proposal this device may approve.
     Proposal,
@@ -248,6 +269,9 @@ fn running(folder: &FolderRow) -> State {
             "Scanning, applying or pulling changes.",
         );
     }
+    if let Some((files, text)) = folder.not_stored_need() {
+        return State::new(Health::NeedsYou, format!("{files} not stored"), text);
+    }
     State::new(Health::Synced, "synced", "Nothing to send or fetch.")
 }
 
@@ -278,7 +302,7 @@ pub(crate) fn device_state(snapshot: &Snapshot, needs: usize) -> State {
         return State::new(
             Health::NeedsYou,
             format!("{needs} need you"),
-            "Held deletes, conflicts or proposals wait for a decision. See Needs you.",
+            "Held deletes, conflicts, proposals or files not stored wait for you. See Needs you.",
         );
     }
     if snapshot.status.paused {
@@ -333,7 +357,7 @@ pub(crate) fn device_state(snapshot: &Snapshot, needs: usize) -> State {
 }
 
 /// What waits for the user, worst first: cluster warnings, stopped folders, held deletes and
-/// out-of-sync paths, conflicts, proposals.
+/// out-of-sync paths, files not stored here, conflicts, proposals.
 pub(crate) fn needs(snapshot: &Snapshot) -> Vec<Need> {
     let mut needs = Vec::new();
     for warning in cluster_warnings(&snapshot.status) {
@@ -358,6 +382,16 @@ pub(crate) fn needs(snapshot: &Snapshot) -> Vec<Need> {
             needs.push(Need {
                 id: format!("folder-{}", folder.id),
                 kind: NeedKind::Folder,
+                subject: folder.id.clone(),
+                text,
+            });
+        }
+    }
+    for folder in folders.iter().filter(|folder| !broken(folder)) {
+        if let Some((_, text)) = folder.not_stored_need() {
+            needs.push(Need {
+                id: format!("not-stored-{}", folder.id),
+                kind: NeedKind::NotStored,
                 subject: folder.id.clone(),
                 text,
             });

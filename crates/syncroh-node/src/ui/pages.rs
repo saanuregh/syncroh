@@ -20,7 +20,7 @@ use super::rows::{self, Cx};
 use super::{AppState, node, states};
 use crate::api::ApiError;
 pub(super) use crate::api::handle as ask;
-use crate::api::overview::{self, Need, NeedKind};
+use crate::api::overview::{self, Need, NeedKind, folder_page};
 pub(super) use crate::api::snapshot::{Snapshot, unexpected};
 use crate::node::Node;
 
@@ -61,10 +61,7 @@ pub(super) fn finish(
         .flatten();
     let mut go = Vec::new();
     for folder in &snapshot.status.folders {
-        go.push((
-            format!("Folder {}", folder.id),
-            format!("/folders/{}", url_part(&folder.id)),
-        ));
+        go.push((format!("Folder {}", folder.id), folder_page(&folder.id)));
     }
     for device in &snapshot.devices {
         go.push((
@@ -194,32 +191,27 @@ fn needs_rows(context: &mut Cx<'_>, needs: &[Need]) -> Vec<String> {
     needs
         .iter()
         .map(|need| {
-            let (href, controls) = match need.kind {
-                NeedKind::Cluster => ("/cluster".to_owned(), Vec::new()),
-                NeedKind::Conflicts => ("/conflicts".to_owned(), Vec::new()),
-                NeedKind::BrokenFolder => {
-                    (format!("/folders/{}", url_part(&need.subject)), Vec::new())
-                }
-                NeedKind::Folder => {
-                    let controls = snapshot
-                        .folder(&need.subject)
-                        .map(|folder| super::controls::folder_controls(context, folder))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|control| control.enabled() && control.key != Some('w'))
-                        .collect();
-                    (format!("/folders/{}", url_part(&need.subject)), controls)
-                }
-                NeedKind::Proposal => {
-                    let approve = snapshot
-                        .awaiting_me()
-                        .into_iter()
-                        .find(|row| need.id == format!("proposal-{}", row.id))
-                        .map(|row| super::controls::approve_control(context, row).hidden());
-                    ("/proposals".to_owned(), approve.into_iter().collect())
-                }
+            let controls = match need.kind {
+                NeedKind::Cluster
+                | NeedKind::Conflicts
+                | NeedKind::BrokenFolder
+                | NeedKind::NotStored => Vec::new(),
+                NeedKind::Folder => snapshot
+                    .folder(&need.subject)
+                    .map(|folder| super::controls::folder_controls(context, folder))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|control| control.enabled() && control.key != Some('w'))
+                    .collect(),
+                NeedKind::Proposal => snapshot
+                    .awaiting_me()
+                    .into_iter()
+                    .find(|row| need.id == format!("proposal-{}", row.id))
+                    .map(|row| super::controls::approve_control(context, row).hidden())
+                    .into_iter()
+                    .collect(),
             };
-            rows::need_row(&need.id, &need.subject, &href, &need.text, controls)
+            rows::need_row(&need.id, &need.subject, &need.page(), &need.text, controls)
         })
         .collect()
 }

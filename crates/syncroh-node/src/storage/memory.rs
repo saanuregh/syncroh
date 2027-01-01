@@ -24,6 +24,7 @@ struct Missing {
     exchange: bool,
     exec_bit: bool,
     symlinks: bool,
+    special_chars: bool,
 }
 
 /// In-memory folders keyed by root path. Clones share the folders.
@@ -52,6 +53,11 @@ impl MemFs {
     /// The same folders on a filesystem where symlinks cannot be created, as FAT.
     pub fn without_symlinks(&self) -> MemFs {
         self.lacking(|missing| missing.symlinks = true)
+    }
+
+    /// The same folders on a filesystem that refuses names with a `?`, as Android's shared storage.
+    pub fn without_special_chars(&self) -> MemFs {
+        self.lacking(|missing| missing.special_chars = true)
     }
 
     fn lacking(&self, change: impl FnOnce(&mut Missing)) -> MemFs {
@@ -246,6 +252,9 @@ impl Backend for MemBackend {
     }
 
     fn create_new(&self, path: &[u8]) -> Result<Box<dyn FileWrite>, FsError> {
+        if self.missing.special_chars && path.contains(&b'?') {
+            return Err(FsError::Io(io::ErrorKind::PermissionDenied.into()));
+        }
         let data = Data::File {
             bytes: Arc::new(Vec::new()),
             exec: false,

@@ -133,7 +133,7 @@ pub(crate) fn screen(
                 .child(opening(
                     "Manage devices, conflicts and trash",
                     "Opens this phone’s web page",
-                    move || open(Route::Manage),
+                    move || open(Route::Manage("/".to_owned())),
                 ))
                 .child(opening(
                     "Save the log",

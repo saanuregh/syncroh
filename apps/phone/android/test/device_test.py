@@ -21,6 +21,7 @@ import time
 
 from device import (
     APP,
+    COMPUTER,
     HOME,
     PROGRAMS,
     Computer,
@@ -111,6 +112,32 @@ def join_and_sync(phone: Phone, computer: Computer) -> None:
         raise Failed("the phone may sleep while files move")
     eventually("the phone may sleep again", lambda: not phone.keeps_awake())
     phone.picture("home")
+
+
+def names(phone: Phone, _computer: Computer) -> None:
+    """The phone says which files it cannot store, and gets them once they are renamed."""
+    # At once, so that neither of the two is there first.
+    shell(f"cd {COMPUTER}/docs && for name in Same.txt same.txt 'a?.txt'; do echo -n \"$name\" > \"$name\"; done")
+    phone.see("docs, 3 not stored")
+    phone.picture("not-stored")
+    words = phone.screen()
+    for part in ("Same.txt and same.txt differ", "a?.txt has a name not allowed here"):
+        if part not in words:
+            raise Failed(f"the phone does not say {part}")
+    phone.press("docs, 3 not stored")
+    phone.press("Conflicts, trash and history")
+    # The folder's own page, and not the first one.
+    phone.see("Members")
+    eventually("the page is drawn", phone.is_drawn)
+    phone.picture("not-stored-page")
+    phone.press("Done")
+    phone.see("Folder on this phone")
+    phone.back()
+    shell(f"cd {COMPUTER}/docs && rm same.txt && mv 'a?.txt' a.txt")
+    phone.see("All synced")
+    for name, text in (("Same.txt", "Same.txt"), ("a.txt", "a?.txt")):
+        if (found := shell(f"cat /sdcard/docs/{name}", check=False)) != text:
+            raise Failed(f"{name}: {found}")
 
 
 def screens(phone: Phone, _computer: Computer) -> None:
@@ -320,7 +347,7 @@ def scan(phone: Phone, computer: Computer) -> None:
 
 
 TESTS = [
-    storage, first_start, join_and_sync, screens, save_log, web_page, notification, tile,
+    storage, first_start, join_and_sync, names, screens, save_log, web_page, notification, tile,
     ended_by_android, conditions, same_device, access_revoked, reboot, scan,
 ]
 

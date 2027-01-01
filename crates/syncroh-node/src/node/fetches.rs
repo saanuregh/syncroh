@@ -188,6 +188,10 @@ impl Engine {
             self.transport.cancel_fetch(folder, content);
             self.discard_unwanted(folder, content);
             for path in fetch.paths {
+                if let Some(runtime) = self.folders.get_mut(folder) {
+                    let error = "no device holds its content any more".to_owned();
+                    runtime.step_errors.insert(path.clone(), error);
+                }
                 self.pending
                     .push_back((folder.to_owned(), Event::ApplyFailed { path }));
             }

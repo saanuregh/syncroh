@@ -21,7 +21,8 @@ use crate::screens::{add_folder, folder, home, join, manage, settings, setup};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Route {
     Settings,
-    Manage,
+    /// A page of the engine's web UI.
+    Manage(String),
     Folder(String),
     AddFolder(String),
 }
@@ -33,7 +34,7 @@ static ASKED: std::sync::LazyLock<watch::Sender<Option<Route>>> =
 /// Opens the screen that a pressed notification names.
 pub(crate) fn open_from_notification(screen: &str) {
     if screen == "manage" {
-        ASKED.send_replace(Some(Route::Manage));
+        ASKED.send_replace(Some(Route::Manage("/".to_owned())));
     }
 }
 
@@ -139,7 +140,7 @@ fn shell(phone: &'static Arc<Phone>) -> View {
     let above = move |route: ReadSignal<Route>, at: ReadSignal<usize>| -> NavPage {
         let page = match route.get_untracked() {
             Route::Settings => settings::screen(phone, choices, allowed, open),
-            Route::Manage => manage::screen(phone, move || {
+            Route::Manage(page) => manage::screen(phone, page, move || {
                 routes.update(|routes| routes.truncate(at.get_untracked()));
             }),
             Route::Folder(id) => folder::screen(phone, id, overview, routes, open),

@@ -65,6 +65,7 @@ fn title(need: &Need) -> String {
         NeedKind::BrokenFolder => format!("{} stopped syncing", need.subject),
         NeedKind::Folder => format!("{} needs you", need.subject),
         NeedKind::Cluster => "The cluster needs you".to_owned(),
+        NeedKind::NotStored => format!("{} has files this device cannot store", need.subject),
         NeedKind::Conflicts => "Conflicts need you".to_owned(),
         NeedKind::Proposal => "A proposal needs you".to_owned(),
     }

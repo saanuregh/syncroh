@@ -17,6 +17,7 @@ pub(crate) const CASE_PROBE: &[u8] = b"case-probe";
 const REMEMBERED: &[u8] = b".syncroh/limits";
 const EXEC: &str = "exec";
 const LINK: &str = "link";
+const CHARS: &str = "chars";
 
 const LINK_TARGET: &[u8] = b"syncroh-probe-target";
 
@@ -46,6 +47,8 @@ pub(super) fn probe(folder: &FolderHandle) -> Result<Target, StorageError> {
         windows_names: cfg!(windows),
         no_exec_bit: !has(EXEC, keeps_exec_bit),
         no_symlinks: !has(LINK, holds_symlinks),
+        // On Windows `windows_names` covers them.
+        no_special_chars: !cfg!(windows) && !has(CHARS, holds_special_chars),
     };
     if now != before {
         remember(folder, &now);
@@ -126,14 +129,19 @@ fn refused(error: &FsError) -> bool {
     }
 }
 
+/// A file to probe with. That it cannot be created tells nothing about the feature, whatever the
+/// reason.
+fn create_plain(backend: &dyn Backend, raw: &[u8]) -> Result<(), FsError> {
+    backend.create_new(raw).map(drop).map_err(|error| {
+        let error = std::io::Error::other(format!("no file to probe with: {error:?}"));
+        FsError::Io(error)
+    })
+}
+
 /// Whether an exec bit set on a new file reads back, and is gone once cleared: some
 /// filesystems accept the change and drop it, and some show every file as executable.
 fn keeps_exec_bit(backend: &dyn Backend, raw: &[u8]) -> Result<bool, FsError> {
-    if let Err(error) = backend.create_new(raw) {
-        // This tells nothing about exec bits, whatever the reason.
-        let error = std::io::Error::other(format!("no file to probe with: {error:?}"));
-        return Err(FsError::Io(error));
-    }
+    create_plain(backend, raw)?;
     for exec in [true, false] {
         backend.set_exec(raw, exec)?;
         if backend.lstat(raw)?.is_none_or(|meta| meta.exec != exec) {
@@ -149,4 +157,16 @@ fn holds_symlinks(backend: &dyn Backend, raw: &[u8]) -> Result<bool, FsError> {
         .lstat(raw)?
         .is_some_and(|meta| meta.kind == EntryKind::Symlink);
     Ok(is_link && backend.read_link(raw)? == LINK_TARGET)
+}
+
+/// Whether a name can have a character that FAT and Android's shared storage refuse.
+fn holds_special_chars(backend: &dyn Backend, raw: &[u8]) -> Result<bool, FsError> {
+    create_plain(backend, raw)?;
+    let name = [raw, b"?"].concat();
+    backend.create_new(&name)?;
+    if let Err(error) = backend.remove(&name) {
+        // Opening the folder removes old entries in `tmp`.
+        tracing::debug!(?error, "removing a filesystem probe");
+    }
+    Ok(true)
 }

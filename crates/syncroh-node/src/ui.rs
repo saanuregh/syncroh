@@ -204,9 +204,9 @@ async fn login(
         .map(|(_, value)| value.as_str())
         .unwrap_or("");
     match app.ui.redeem(token) {
-        Some(session) => (
+        Some((session, page)) => (
             [(header::SET_COOKIE, auth::session_cookie(session))],
-            Redirect::to("/"),
+            Redirect::to(&page),
         )
             .into_response(),
         None => layout::signed_out().into_response(),

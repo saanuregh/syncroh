@@ -14,6 +14,8 @@ Status: fourth milestone, not released. The wire and storage formats may still c
   conflict copies, and mass deletes pause a folder until you confirm (`folder resume`) or undo
   them (`folder reject`). Local deletes are judged together a couple of seconds after the last
   one, so a large delete is caught as a whole.
+- Files a device cannot store, such as two names that differ only in case on Android or macOS, are
+  listed with the reason in its status, and arrive once they are renamed.
 - Fast: an edited file arrives as only its changed 64 KiB blocks, a renamed or duplicated file
   is copied locally instead of downloaded, one file is fetched from up to 4 peers at once,
   devices share the pieces of a file they are still downloading, and local copies use

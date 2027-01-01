@@ -179,7 +179,7 @@ async fn a_phone_joins_and_syncs_and_an_app_update_moves_its_files() {
         .await;
 
     // The web UI answers in this process, to its one-time link only.
-    let url = app.web_ui_url().await.unwrap();
+    let url = app.web_ui_url("/".to_owned()).await.unwrap();
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
     assert!(get(&url).starts_with("HTTP/1.1 303"));
     assert!(

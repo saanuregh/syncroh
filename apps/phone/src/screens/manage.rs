@@ -16,7 +16,12 @@ use crate::parts::{header, problem, text_button};
 use crate::platform::{web_page_closed, web_page_opened};
 use crate::root::keep_engine;
 
-pub(crate) fn screen(phone: &'static Arc<Phone>, close: impl Fn() + 'static) -> NavPage {
+/// Opens `page` first, and everything else from there.
+pub(crate) fn screen(
+    phone: &'static Arc<Phone>,
+    page: String,
+    close: impl Fn() + 'static,
+) -> NavPage {
     // A page works until its engine stops.
     let engine = stored(None::<Arc<SyncApp>>);
     let url = signal(None::<String>);
@@ -35,8 +40,9 @@ pub(crate) fn screen(phone: &'static Arc<Phone>, close: impl Fn() + 'static) -> 
             return;
         }
         failed.set(None);
+        let page = page.clone();
         spawn(async move {
-            let page = phone
+            let link = phone
                 .with_engine(|app| async move {
                     let same = engine.with(|before| {
                         before
@@ -46,12 +52,12 @@ pub(crate) fn screen(phone: &'static Arc<Phone>, close: impl Fn() + 'static) -> 
                     if same {
                         return Ok(None);
                     }
-                    let link = app.web_ui_url().await?;
+                    let link = app.web_ui_url(page).await?;
                     engine.replace(Some(app));
                     Ok(Some(link))
                 })
                 .await;
-            match page {
+            match link {
                 Ok(Some(link)) => {
                     can_go_back.set(false);
                     url.set(Some(link));

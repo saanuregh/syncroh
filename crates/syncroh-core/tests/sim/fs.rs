@@ -162,6 +162,7 @@ impl FakeFs {
         Target {
             case_insensitive: self.mode.case_insensitive,
             windows_names: self.mode.windows_names,
+            no_special_chars: false,
             no_exec_bit: self.mode.no_exec_bit,
             no_symlinks: self.mode.no_symlinks,
         }

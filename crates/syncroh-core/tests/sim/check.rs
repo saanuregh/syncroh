@@ -197,7 +197,7 @@ fn skipped_for_nothing(
         .map(|entry| &entry.record)
         .filter(|record| !record.deleted)
         .collect();
-    let mut names: Vec<NfcPath> = fs.entries().into_iter().map(|(path, _)| path).collect();
+    let mut names: Vec<NfcPath> = fs.entries().map(|(path, _)| path).collect();
     names.extend(skipped.iter().map(|record| record.path.clone()));
     let clashes = unrepresentable(&names, fs.target());
     skipped

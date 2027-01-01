@@ -40,6 +40,13 @@ pub(super) fn newest(records: Vec<FileRecord>) -> Vec<FileRecord> {
 }
 
 impl Planner {
+    /// Paths whose step failed with the disk unchanged, until a retry works or the path changes.
+    pub fn stuck(&self) -> impl Iterator<Item = &NfcPath> {
+        self.stuck
+            .iter()
+            .filter(|path| self.failed.contains_key(path) || self.ops.contains_key(path))
+    }
+
     pub(super) fn on_applied(&mut self, path: &NfcPath) {
         self.note_step_finished(path);
         let fetching = self.ops.get(path).is_some_and(|op| op.fetch.is_some());
@@ -50,10 +57,10 @@ impl Planner {
             return;
         };
         if let Some(entry) = op.commit {
-            let deleted = entry.record.deleted;
+            let frees = entry.frees_name();
             self.commit_step(entry, op.resolution);
             // Once after many deletes: looking for free names reads the whole index.
-            self.names_freed |= deleted && !self.ops.values().any(Op::deletes);
+            self.names_freed |= frees && !self.ops.values().any(Op::frees_name);
         }
         self.copy_done(path);
         self.stuck.remove(path);

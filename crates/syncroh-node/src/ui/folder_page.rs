@@ -20,7 +20,7 @@ use super::rows::{self, Cx};
 use super::{AppState, states};
 use crate::api::folder_rows::RUNNING;
 use crate::api::overview;
-use crate::api::{Command, ConflictRow, FolderRow, Reply, TrashRow};
+use crate::api::{Command, ConflictRow, FolderRow, PathSample, Reply, TrashRow, folder_page};
 
 pub(super) async fn folder(
     State(app): State<AppState>,
@@ -80,7 +80,7 @@ pub(super) async fn folder(
     let page = Page {
         nav: "folders",
         title: folder.id.clone(),
-        path: format!("/folders/{}", url_part(&folder.id)),
+        path: folder_page(&folder.id),
         keys: String::new(),
         up: Some("/folders".to_owned()),
         main,
@@ -133,7 +133,7 @@ fn folder_main(
     };
     let _ = write!(
         out,
-        "<nav class=\"chips\" aria-label=\"Sections\">{}{}{}{}<a class=\"chip\" \
+        "<nav class=\"chips\" aria-label=\"Sections\">{}{}{}{}{}<a class=\"chip\" \
          href=\"{trash_href}\">Trash <b>{trash_count}</b></a>{}</nav>",
         chip(
             "Held deletes",
@@ -158,6 +158,12 @@ fn folder_main(
             folder.out_of_sync.count,
             "out-of-sync",
             "Only a send-only folder can be out of sync."
+        ),
+        chip(
+            "Not stored",
+            folder.not_stored_count(),
+            "not-stored",
+            "Files this device cannot store, because of their names for example."
         ),
         chip(
             "Members",
@@ -192,21 +198,16 @@ fn folder_main(
             "incoming changes this send-only device did not apply",
         ),
     ] {
-        if sample.count == 0 {
-            continue;
-        }
-        let shown = if sample.count > sample.sample.len() {
-            format!(" · the first {}", sample.sample.len())
-        } else {
-            String::new()
-        };
-        let _ = write!(
-            out,
-            "<div class=\"sec\" id=\"{anchor}\"><h2>{title}</h2><span class=\"n\">{}</span><span \
-             class=\"note\">{note}{shown}</span></div>{}",
-            sample.count,
-            paths_list(&sample.sample, sample.count - sample.sample.len())
-        );
+        out.push_str(&paths_section(anchor, title, sample, note));
+    }
+    for (index, row) in folder.not_stored.iter().enumerate() {
+        let anchor = if index == 0 { "not-stored" } else { "" };
+        out.push_str(&paths_section(
+            anchor,
+            "Not stored",
+            &row.paths,
+            &esc(&row.why.note()).to_string(),
+        ));
     }
     if !folder_conflicts.is_empty() {
         let _ = write!(
@@ -240,6 +241,29 @@ fn folder_main(
     out.push_str("</div>");
     out.push_str(&context.templates.html());
     out
+}
+
+/// The paths in some state under a heading, or nothing when there are none. `note` is HTML.
+fn paths_section(anchor: &str, title: &str, sample: &PathSample, note: &str) -> String {
+    if sample.count == 0 {
+        return String::new();
+    }
+    let shown = if sample.count > sample.sample.len() {
+        format!(" · the first {}", sample.sample.len())
+    } else {
+        String::new()
+    };
+    let id = if anchor.is_empty() {
+        String::new()
+    } else {
+        format!(" id=\"{anchor}\"")
+    };
+    format!(
+        "<div class=\"sec\"{id}><h2>{title}</h2><span class=\"n\">{}</span><span \
+         class=\"note\">{note}{shown}</span></div>{}",
+        sample.count,
+        paths_list(&sample.sample, sample.count - sample.sample.len())
+    )
 }
 
 /// The callout over a folder that needs a decision or is not syncing.

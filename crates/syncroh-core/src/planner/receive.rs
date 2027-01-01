@@ -140,7 +140,7 @@ impl Planner {
             } else {
                 entry.local
             };
-            self.names_freed |= lacks_name(local);
+            self.names_freed |= lacks_name(entry.local);
             self.store(record, local, entry.disk_name);
         }
         self.run_steps(now, steps, Some(DeleteSource::Incoming), out);

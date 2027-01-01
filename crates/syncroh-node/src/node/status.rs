@@ -4,15 +4,16 @@
 
 //! What `Node::status` reports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use iroh::EndpointId;
 use syncroh_core::crypto::Fingerprint;
 use syncroh_core::log::LogHash;
-use syncroh_core::paths::NfcPath;
+use syncroh_core::paths::{InvalidReason, NfcPath};
 use syncroh_core::planner::{PauseReason, StatusEvent};
 
+use super::folder::FolderRuntime;
 use crate::keys::KeyBackend;
 
 /// What [`Node::status`] reports.
@@ -64,12 +65,23 @@ pub struct FolderStatus {
     pub waiting_scan: Detail,
     /// On a send-only device, paths whose incoming changes it did not apply (M2 decision 19).
     pub out_of_sync: Detail,
+    /// What the cluster holds and this device cannot store (decision 18), by reason.
+    pub not_stored: BTreeMap<NotStored, Detail>,
     /// Counted members that have not acknowledged all of this device's current epoch, which
     /// compacting it waits for (M2 decision 2); empty until the first acknowledgements arrive.
     pub compaction_waits: Vec<Fingerprint>,
     /// Members silent past the spec's absence limit, which compaction no longer waits for (M2
     /// decision 4).
     pub absent: Vec<Fingerprint>,
+}
+
+/// Why this device lacks something the cluster holds.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotStored {
+    /// The planner does not try.
+    Skipped(InvalidReason),
+    /// It failed with this error, and is tried again at the next full scan.
+    Failed(String),
 }
 
 /// How many paths are in some state, and the first [`Detail::SAMPLE`] of them.
@@ -107,4 +119,82 @@ pub enum FolderState {
     IdentityMismatch,
     /// The folder could not start or hit an error it cannot continue past.
     Failed(String),
+}
+
+impl FolderRuntime {
+    fn not_stored(&self) -> BTreeMap<NotStored, Detail> {
+        let mut paths: BTreeMap<NotStored, Vec<&NfcPath>> = BTreeMap::new();
+        let Some(planner) = &self.planner else {
+            return BTreeMap::new();
+        };
+        for (path, reason) in planner.not_stored() {
+            paths
+                .entry(NotStored::Skipped(reason))
+                .or_default()
+                .push(path);
+        }
+        for path in planner.stuck() {
+            let error = self.step_errors.get(path).cloned().unwrap_or_default();
+            paths
+                .entry(NotStored::Failed(error))
+                .or_default()
+                .push(path);
+        }
+        paths
+            .into_iter()
+            .map(|(why, paths)| (why, Detail::of(paths.into_iter())))
+            .collect()
+    }
+
+    /// Forgets the errors of steps that no longer matter.
+    pub(super) fn prune_step_errors(&mut self) {
+        if let Some(planner) = &self.planner {
+            let stuck: BTreeSet<&NfcPath> = planner.stuck().collect();
+            self.step_errors.retain(|path, _| stuck.contains(path));
+        }
+    }
+
+    pub(super) fn status(&self, members: &[syncroh_core::crypto::Fingerprint]) -> FolderStatus {
+        FolderStatus {
+            id: self.config.id.clone(),
+            path: self.root(),
+            state: self.state(),
+            busy: !self.is_idle(members),
+            pending_fetches: self.fetches.len(),
+            conflicts: self.conflicts.clone(),
+            not_scanned: self.not_scanned.iter().cloned().collect(),
+            reports: self.reports.iter().cloned().collect(),
+            held_deletes: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.held_deletes()))
+                .unwrap_or_default(),
+            unsent: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.unsent()))
+                .unwrap_or_default(),
+            waiting_scan: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.waiting_scan()))
+                .unwrap_or_default(),
+            out_of_sync: self
+                .planner
+                .as_ref()
+                .map(|planner| Detail::of(planner.out_of_sync()))
+                .unwrap_or_default(),
+            not_stored: self.not_stored(),
+            compaction_waits: self
+                .planner
+                .as_ref()
+                .map(|planner| planner.compaction_waits())
+                .unwrap_or_default(),
+            absent: self
+                .planner
+                .as_ref()
+                .map(|planner| planner.absent_members())
+                .unwrap_or_default(),
+        }
+    }
 }

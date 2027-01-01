@@ -13,7 +13,7 @@ use super::html::{
 };
 use super::pages::Snapshot;
 use super::states;
-use crate::api::{DeviceRow, FolderRow, TrashRow};
+use crate::api::{DeviceRow, FolderRow, TrashRow, folder_page};
 pub(super) use crate::text::names_or;
 
 /// What a page's rows need: the snapshot, the form token and the dialogs they open.
@@ -95,7 +95,7 @@ pub(super) fn need_row(
 }
 
 pub(super) fn folder_row(context: &mut Cx<'_>, folder: &FolderRow) -> String {
-    let href = format!("/folders/{}", url_part(&folder.id));
+    let href = folder_page(&folder.id);
     let controls = folder_controls(context, folder);
     let mut notes = Vec::new();
     if folder.conflicts > 0 {
@@ -106,6 +106,10 @@ pub(super) fn folder_row(context: &mut Cx<'_>, folder: &FolderRow) -> String {
     }
     if folder.not_scanned > 0 {
         notes.push(format!("{} not scanned", folder.not_scanned));
+    }
+    let not_stored = folder.not_stored_count();
+    if not_stored > 0 {
+        notes.push(format!("{not_stored} not stored"));
     }
     format!(
         "<tr data-row tabindex=\"-1\" data-id=\"folder-{}\" data-href=\"{}\" data-keys=\"{}\"><td>\

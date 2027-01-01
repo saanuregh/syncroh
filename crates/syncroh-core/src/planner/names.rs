@@ -5,7 +5,7 @@
 //! The name check (decision 18): steps that would create a name, or a symlink, this device
 //! cannot hold, and taking those names once it can.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::time::Duration;
 
@@ -13,7 +13,9 @@ use super::limits::lacks_kind;
 use super::{Command, DiskState, Planner, StatusEvent, Step};
 use crate::guard::DeleteSource;
 use crate::index::{FileRecord, LocalState};
-use crate::paths::{InvalidReason, NfcPath, unrepresentable};
+use crate::paths::{
+    CaseNames, InvalidReason, NfcPath, case_fold, prefixes, refused_name, unrepresentable,
+};
 
 /// Whether this device lacks the entry only because of its name.
 pub(super) fn lacks_name(local: LocalState) -> bool {
@@ -21,14 +23,53 @@ pub(super) fn lacks_name(local: LocalState) -> bool {
 }
 
 impl Planner {
+    /// What the cluster holds and this device skips, and why (decision 18). Left out are paths
+    /// whose step is under way or failed ([`Planner::stuck`]), names in the way of which a delete
+    /// is under way, as when a rename changed only the case, and a send-only device's, which
+    /// takes nothing.
+    pub fn not_stored(&self) -> impl Iterator<Item = (&NfcPath, InvalidReason)> {
+        let ending: BTreeSet<String> = self
+            .ops
+            .iter()
+            .filter(|(_, op)| op.frees_name())
+            .map(|(path, _)| path)
+            .chain(
+                self.blocked
+                    .iter()
+                    .filter(|(_, step)| step.target.deleted)
+                    .map(|(path, _)| path),
+            )
+            .map(|path| case_fold(path.as_str()))
+            .collect();
+        self.index
+            .iter()
+            .filter(|(path, entry)| {
+                !self.send_only
+                    && !entry.record.deleted
+                    && !self.ops.contains_key(*path)
+                    && !self.failed.contains_key(*path)
+            })
+            .filter_map(|(path, entry)| match entry.local {
+                LocalState::Invalid(reason) => Some((path, reason)),
+                _ => None,
+            })
+            .filter(move |(path, reason)| {
+                *reason != InvalidReason::CaseClash
+                    || ending.is_empty()
+                    || !prefixes(&case_fold(path.as_str())).any(|prefix| ending.contains(prefix))
+            })
+    }
+
     /// Takes the skipped names that fit by now: what they clashed with was deleted or renamed,
     /// or the folder moved to another filesystem. Names that clash only with each other all
     /// stay skipped, as when they arrived. A delete of this device's own at such a name becomes
-    /// an ordinary one, so the records held unmerged there merge (decision 68).
-    pub(super) fn take_freed_names(&mut self, now: Duration, out: &mut Vec<Command>) {
+    /// an ordinary one, so the records held unmerged there merge (decision 68). Returns whether
+    /// it took any.
+    pub(super) fn take_freed_names(&mut self, now: Duration, out: &mut Vec<Command>) -> bool {
         if self.send_only || !std::mem::take(&mut self.names_freed) {
-            return;
+            return false;
         }
+        let target = self.config.target;
         let skipped: Vec<NfcPath> = self
             .index
             .iter()
@@ -37,14 +78,18 @@ impl Planner {
                     && (!entry.record.deleted || self.unmerged.contains_key(*path))
                     && self.settled(path)
                     && !self.failed.contains_key(*path)
+                    && !self.waiting.contains_key(*path)
+                    // No delete makes room for these, and there can be many.
+                    && !refused_name(path, target)
             })
             .map(|(path, _)| path.clone())
             .collect();
         if skipped.is_empty() {
-            return;
+            return false;
         }
         let invalid = self.invalid_names(self.names_in_use(&[]), skipped.clone());
         let mut steps = Vec::new();
+        let mut taken = false;
         for path in skipped {
             if invalid.contains_key(&path) {
                 continue;
@@ -52,6 +97,7 @@ impl Planner {
             let Some(entry) = self.index.get_mut(&path) else {
                 continue;
             };
+            taken = true;
             if entry.record.deleted {
                 entry.local = LocalState::Present;
             } else {
@@ -59,6 +105,7 @@ impl Planner {
             }
         }
         self.run_steps(now, steps, Some(DeleteSource::Incoming), out);
+        taken
     }
 
     /// Drops steps that would create a name this device cannot hold (decision 18), or a symlink
@@ -191,34 +238,32 @@ impl Planner {
         candidates: Vec<NfcPath>,
     ) -> BTreeMap<NfcPath, InvalidReason> {
         let target = self.config.target;
-        let with = |extra: &[NfcPath]| {
-            let mut names = existing.clone();
-            names.extend_from_slice(extra);
-            unrepresentable(&names, target)
-        };
-        let flagged: Vec<NfcPath> = {
-            let all = with(&candidates);
-            candidates
+        let (refused, rest): (Vec<NfcPath>, Vec<NfcPath>) = candidates
+            .into_iter()
+            .partition(|candidate| refused_name(candidate, target));
+        let mut invalid: BTreeMap<NfcPath, InvalidReason> = refused
+            .into_iter()
+            .map(|path| (path, InvalidReason::WindowsName))
+            .collect();
+        if !target.case_insensitive || rest.is_empty() {
+            return invalid;
+        }
+        let mut names = CaseNames::default();
+        for path in &existing {
+            names.add(path);
+        }
+        let (taken, rest): (Vec<NfcPath>, Vec<NfcPath>) =
+            rest.into_iter().partition(|path| names.clash(path));
+        for path in &rest {
+            names.add(path);
+        }
+        let among_themselves = rest.iter().filter(|path| names.clash(path)).cloned();
+        invalid.extend(
+            taken
                 .into_iter()
-                .filter(|candidate| all.contains_key(candidate))
-                .collect()
-        };
-        let mut invalid = BTreeMap::new();
-        let mut rest = Vec::new();
-        for candidate in flagged {
-            match with(std::slice::from_ref(&candidate)).get(&candidate) {
-                Some(&reason) => {
-                    invalid.insert(candidate, reason);
-                }
-                None => rest.push(candidate),
-            }
-        }
-        let among_themselves = with(&rest);
-        for candidate in rest {
-            if let Some(&reason) = among_themselves.get(&candidate) {
-                invalid.insert(candidate, reason);
-            }
-        }
+                .chain(among_themselves)
+                .map(|path| (path, InvalidReason::CaseClash)),
+        );
         invalid
     }
 }

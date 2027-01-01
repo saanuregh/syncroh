@@ -23,9 +23,9 @@
 //!   it ([`FolderHandle::discard_content`]).
 //! - `tmp/stage-*`, `tmp/ob-*`: a directory or symlink about to be put in place, an outboard
 //!   being written.
-//! - `tmp/case-probe`, `tmp/exec-probe-*`, `tmp/link-probe-*`: probe at open whether the
-//!   filesystem folds case, stores exec bits and holds symlinks (`probe.rs`). The last two are
-//!   removed at once.
+//! - `tmp/case-probe`, `tmp/exec-probe-*`, `tmp/link-probe-*`, `tmp/chars-probe-*`: probe at
+//!   open whether the filesystem folds case, stores exec bits, holds symlinks and allows every
+//!   character in names (`probe.rs`). All but the first are removed at once.
 //! - `trash/<id>/meta` and `trash/<id>/data`: a replaced or deleted entry and what is known
 //!   about it (`trash.rs` has the format). The metadata is written before the entry moves, so
 //!   a crash never leaves the old entry anywhere but at its path or in the trash.
@@ -240,6 +240,18 @@ pub enum StorageError {
 impl StorageError {
     pub fn is_marker_missing(&self) -> bool {
         matches!(self, StorageError::MarkerMissing { .. })
+    }
+
+    /// What went wrong, without the path: the same for every path it happens to.
+    pub(crate) fn cause(&self) -> String {
+        match self {
+            StorageError::ConcurrentChange { .. } => "the disk changed meanwhile".to_owned(),
+            StorageError::Refused { reason, .. } => reason.to_string(),
+            StorageError::Io { source, .. } => source.to_string(),
+            StorageError::ContentMissing { .. } => "its content is missing".to_owned(),
+            StorageError::ContentMismatch { .. } => "its content is damaged".to_owned(),
+            other => other.to_string(),
+        }
     }
 }
 

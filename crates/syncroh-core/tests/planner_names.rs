@@ -164,3 +164,117 @@ fn an_edit_held_for_a_taken_name_merges_when_the_name_is_free() {
     let commands = handle_and_judge(&mut planner, at(20), scan_of(&["Same.txt"], Vec::new()));
     assert_eq!(fetched(&commands), wants("same.txt", 3));
 }
+
+/// Nobody deleted the file: the scan leaves out what is ignored (decision 52).
+#[test]
+fn an_ignored_name_is_neither_taken_nor_deleted_when_it_is_free() {
+    let world = World::new();
+    let mut planner = folding(&world);
+    planner.handle(at(0), full_scan(vec![file("Same.txt", 1, 10)]));
+    let lower = record(&world.peer, "same.txt", Some(2), 10);
+    planner.handle(at(1), batch(&world, &world.peer, 1, vec![lower]));
+    let ignored = IgnoreMatcher::new(|path, _| path.as_str() == "same.txt");
+    planner.handle(at(2), Event::IgnoreChanged(ignored));
+    assert!(skipped(&planner).is_empty());
+    let commands = handle_and_judge(&mut planner, at(3), full_scan(Vec::new()));
+    assert_eq!(sent_paths(&commands), [("Same.txt".to_owned(), true)]);
+    assert!(fetched(&commands).is_empty(), "{commands:?}");
+
+    // No longer ignored, it arrives like any other file.
+    planner.handle(at(10), Event::IgnoreChanged(IgnoreMatcher::none()));
+    let commands = planner.handle(at(11), scan_of(&["same.txt"], Vec::new()));
+    assert_eq!(fetched(&commands), wants("same.txt", 2));
+}
+
+/// The file the clash was with is still on its way here when its delete arrives.
+#[test]
+fn a_name_is_free_when_the_fetch_in_its_way_is_dropped() {
+    let world = World::new();
+    let mut planner = folding(&world);
+    planner.handle(at(0), full_scan(Vec::new()));
+    let upper = record(&world.peer, "Same.txt", Some(1), 10);
+    let commands = planner.handle(at(1), batch(&world, &world.peer, 1, vec![upper.clone()]));
+    assert_eq!(fetched(&commands), wants("Same.txt", 1));
+    let lower = record(&world.peer, "same.txt", Some(2), 10);
+    planner.handle(at(2), batch(&world, &world.peer, 2, vec![lower]));
+    assert_eq!(skipped(&planner), ["same.txt"]);
+    let gone = edit(&world.peer, &upper, None, 20, 2);
+    let commands = planner.handle(at(3), batch(&world, &world.peer, 3, vec![gone]));
+    assert_eq!(fetched(&commands), wants("same.txt", 2));
+}
+
+#[test]
+fn a_name_is_free_when_a_symlink_this_disk_cannot_hold_replaces_the_file() {
+    let world = World::new();
+    let mut config = folding_config(&world);
+    config.target.no_symlinks = true;
+    let mut planner = world.build(config, world.local.clone());
+    planner.handle(at(0), full_scan(vec![file("Same.txt", 1, 10)]));
+    let lower = record(&world.peer, "same.txt", Some(2), 10);
+    planner.handle(at(1), batch(&world, &world.peer, 1, vec![lower]));
+    let link = FileRecord {
+        kind: Kind::Symlink,
+        symlink_target: Some("elsewhere".to_owned()),
+        content: None,
+        ..edit(&world.peer, &current(&planner, "Same.txt"), Some(3), 20, 2)
+    };
+    let commands = planner.handle(at(2), batch(&world, &world.peer, 2, vec![link]));
+    assert_eq!(trashed(&commands), ["Same.txt"]);
+    let applied = Event::Applied {
+        path: path("Same.txt"),
+    };
+    let commands = planner.handle(at(3), applied);
+    assert_eq!(fetched(&commands), wants("same.txt", 2));
+}
+
+/// Storing the freed file fails while a newer version waits: the newer one is tried next, and not
+/// the failed one again and again.
+#[test]
+fn a_newer_version_replaces_a_freed_one_that_cannot_be_stored() {
+    let world = World::new();
+    let mut planner = folding(&world);
+    let (upper, lower) = clashing_pair(&world, &mut planner);
+    let gone = edit(&world.peer, &lower, None, 20, 2);
+    planner.handle(at(2), batch(&world, &world.peer, 3, vec![gone]));
+    planner.handle(at(3), Event::BlocksReady { content: hash(1) });
+    let newer = edit(&world.peer, &upper, Some(3), 30, 3);
+    planner.handle(at(4), batch(&world, &world.peer, 4, vec![newer.clone()]));
+    let failed = || Event::ApplyFailed {
+        path: path("Same.txt"),
+    };
+    planner.handle(at(5), failed());
+    let commands = planner.handle(at(6), scan_of(&["Same.txt"], Vec::new()));
+    assert_eq!(fetched(&commands), wants("Same.txt", 3));
+
+    // It fails too, and is then tried again only for a reason, such as the next version.
+    planner.handle(at(7), Event::BlocksReady { content: hash(3) });
+    planner.handle(at(8), failed());
+    let commands = planner.handle(at(9), scan_of(&["Same.txt"], Vec::new()));
+    assert!(fetched(&commands).is_empty(), "{commands:?}");
+    assert_eq!(planner.stuck().collect::<Vec<_>>(), [&path("Same.txt")]);
+    assert!(skipped(&planner).is_empty(), "it clashes with nothing");
+    let newest = edit(&world.peer, &newer, Some(4), 40, 4);
+    let commands = planner.handle(at(10), batch(&world, &world.peer, 5, vec![newest]));
+    assert_eq!(fetched(&commands), wants("Same.txt", 4));
+}
+
+/// A file renamed to another case elsewhere is no clash for the moment its old name still is
+/// here.
+#[test]
+fn a_rename_that_changes_only_the_case_is_not_listed() {
+    let world = World::new();
+    let mut planner = folding(&world);
+    planner.handle(at(0), full_scan(vec![file("Same.txt", 1, 10)]));
+    let renamed = vec![
+        edit(&world.peer, &current(&planner, "Same.txt"), None, 20, 1),
+        record(&world.peer, "same.txt", Some(1), 20),
+    ];
+    let commands = planner.handle(at(1), batch(&world, &world.peer, 1, renamed));
+    assert_eq!(trashed(&commands), ["Same.txt"]);
+    assert!(skipped(&planner).is_empty());
+    let applied = Event::Applied {
+        path: path("Same.txt"),
+    };
+    let commands = planner.handle(at(2), applied);
+    assert_eq!(fetched(&commands), wants("same.txt", 1));
+}

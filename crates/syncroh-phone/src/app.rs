@@ -222,11 +222,11 @@ impl SyncApp {
             .await;
     }
 
-    /// A link that opens the web UI signed in, for a web view. It works once and within two
+    /// A link that opens `page` of the web UI signed in, for a web view. It works once and within two
     /// minutes, so ask for a new one each time. Allow the web view only this address, and never
     /// log the link.
-    pub async fn web_ui_url(&self) -> Result<String, AppError> {
-        self.ask(Command::UiLogin, |reply| match reply {
+    pub async fn web_ui_url(&self, page: String) -> Result<String, AppError> {
+        self.ask(Command::UiLogin { page }, |reply| match reply {
             Reply::UiLogin { url } => Ok(url),
             other => Err(overview::unexpected(&other)),
         })

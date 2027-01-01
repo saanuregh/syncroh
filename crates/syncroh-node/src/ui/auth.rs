@@ -78,6 +78,7 @@ enum Listening {
 struct Login {
     token: [u8; SECRET_LEN],
     expires: Instant,
+    page: String,
 }
 
 /// A signed-in browser, and what its next page shows once.
@@ -197,8 +198,16 @@ impl UiState {
         }
     }
 
-    /// A new one-time login link (`Command::UiLogin`).
-    pub(crate) fn login_url(&self) -> Result<String, String> {
+    /// A new one-time login link (`Command::UiLogin`) that opens `page` of this UI. The link does
+    /// not name the page, so nobody who changes it can send the browser elsewhere. Browsers drop
+    /// tabs and line ends from addresses and read `\` as `/`.
+    pub(crate) fn login_url(&self, page: &str) -> Result<String, String> {
+        let plain = page
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'\\');
+        if !plain || !page.starts_with('/') || page.starts_with("//") {
+            return Err(format!("{page:?} is not a page of the web UI"));
+        }
         let token = random()?;
         let mut inner = lock(&self.inner);
         let address = match &inner.listening {
@@ -217,6 +226,7 @@ impl UiState {
         inner.logins.push(Login {
             token,
             expires: now + LOGIN_LIFETIME,
+            page: page.to_owned(),
         });
         Ok(format!(
             "http://{address}/login?t={}",
@@ -224,8 +234,9 @@ impl UiState {
         ))
     }
 
-    /// Uses up a login token and opens a session; `None` for an unknown, used or expired one.
-    pub(super) fn redeem(&self, token: &str) -> Option<SessionId> {
+    /// Uses up a login token and opens a session, for the page the link was made for; `None` for
+    /// an unknown, used or expired one.
+    pub(super) fn redeem(&self, token: &str) -> Option<(SessionId, String)> {
         let token = decode(token)?;
         let id = match random() {
             Ok(id) => id,
@@ -249,7 +260,7 @@ impl UiState {
                     found
                 }
             })?;
-        inner.logins.remove(found);
+        let page = inner.logins.remove(found).page;
         if inner.sessions.len() >= MAX_SESSIONS {
             inner.sessions.remove(0);
         }
@@ -261,7 +272,7 @@ impl UiState {
             invite: None,
             join: None,
         });
-        Some(SessionId(id))
+        Some((SessionId(id), page))
     }
 
     fn session(&self, cookie: &str) -> Option<SessionId> {
@@ -469,21 +480,31 @@ mod tests {
     #[test]
     fn a_login_token_opens_one_session_once() {
         let state = listening();
-        let url = state.login_url().unwrap();
+        let url = state.login_url("/conflicts").unwrap();
         assert!(url.starts_with("http://127.0.0.1:7317/login?t="), "{url}");
         assert_eq!(token_of(&url).len(), 32);
-        let session = state.redeem(token_of(&url)).expect("first use works");
+        let (session, page) = state.redeem(token_of(&url)).expect("first use works");
+        assert_eq!(page, "/conflicts");
         assert!(state.redeem(token_of(&url)).is_none(), "second use refused");
         let cookie = HEXLOWER.encode(&session.0);
         assert!(state.session(&cookie).is_some());
         assert!(state.session(&"00".repeat(16)).is_none());
         assert!(state.redeem("zz").is_none());
+        for elsewhere in [
+            "",
+            "conflicts",
+            "//example.org",
+            "/\\example.org",
+            "/\r\nx: y",
+        ] {
+            assert!(state.login_url(elsewhere).is_err(), "{elsewhere:?}");
+        }
     }
 
     #[test]
     fn an_expired_login_token_is_refused() {
         let state = listening();
-        let url = state.login_url().unwrap();
+        let url = state.login_url("/").unwrap();
         for login in &mut lock(&state.inner).logins {
             login.expires = Instant::now() - Duration::from_secs(1);
         }
@@ -494,7 +515,10 @@ mod tests {
     fn sessions_end_when_idle_or_old() {
         let state = listening();
         let cookie = |state: &UiState| {
-            let id = state.redeem(token_of(&state.login_url().unwrap())).unwrap();
+            let id = state
+                .redeem(token_of(&state.login_url("/").unwrap()))
+                .unwrap()
+                .0;
             HEXLOWER.encode(&id.0)
         };
         let (idle, busy) = (cookie(&state), cookie(&state));
@@ -519,8 +543,14 @@ mod tests {
     #[test]
     fn form_tokens_belong_to_their_session() {
         let state = listening();
-        let a = state.redeem(token_of(&state.login_url().unwrap())).unwrap();
-        let b = state.redeem(token_of(&state.login_url().unwrap())).unwrap();
+        let a = state
+            .redeem(token_of(&state.login_url("/").unwrap()))
+            .unwrap()
+            .0;
+        let b = state
+            .redeem(token_of(&state.login_url("/").unwrap()))
+            .unwrap()
+            .0;
         let token = state.form_token(a);
         assert_eq!(token.len(), 96);
         assert!(state.form_token_ok(a, &token));
@@ -552,10 +582,10 @@ mod tests {
             enable: false,
             ..UiSettings::default()
         });
-        assert!(off.login_url().unwrap_err().contains("enable = false"));
+        assert!(off.login_url("/").unwrap_err().contains("enable = false"));
         let failed = UiState::new(UiSettings::default());
         failed.set_failed("the web UI could not listen on 127.0.0.1:7317: in use".to_owned());
-        assert!(failed.login_url().unwrap_err().contains("in use"));
+        assert!(failed.login_url("/").unwrap_err().contains("in use"));
         assert_eq!(
             failed.warning().as_deref(),
             Some("the web UI could not listen on 127.0.0.1:7317: in use")

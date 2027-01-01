@@ -35,6 +35,7 @@ pub mod server;
 
 pub(crate) mod folder_rows;
 pub(crate) mod handlers;
+mod not_stored;
 pub(crate) mod overview;
 pub(crate) mod snapshot;
 
@@ -60,11 +61,12 @@ pub use client::{ClientError, EventStream, call, subscribe};
 pub use frames::{read_frame, write_frame};
 pub use handlers::handle;
 pub use lock::{LockError, StateLock, lock_state_dir};
-pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, State};
+pub use not_stored::{NotStoredRow, WhyNotStored};
+pub use overview::{FolderOverview, Health, Need, NeedKind, Overview, State, folder_page};
 pub use server::{ApiListener, ServeError, serve};
 
 /// The request format version; a daemon refuses any other.
-pub const API_VERSION: u32 = 17;
+pub const API_VERSION: u32 = 18;
 /// The largest request or response body.
 pub const MAX_API_FRAME: usize = 1024 * 1024;
 /// Roughly how many bytes of rows one page of a listing holds, well under [`MAX_API_FRAME`].
@@ -221,7 +223,10 @@ pub enum Command {
     },
     /// A one-time login link for the web UI ([`Reply::UiLogin`]): valid for one use within two
     /// minutes. Refused while the daemon serves no UI.
-    UiLogin,
+    UiLogin {
+        /// The page to open, such as `/` or [`Need::page`].
+        page: String,
+    },
 }
 
 /// A coarse change notice after [`Command::Subscribe`] (M3 decision 9); clients refetch what
@@ -458,6 +463,8 @@ pub struct FolderRow {
     pub waiting_scan: PathSample,
     /// On a send-only device, paths whose incoming changes it did not apply.
     pub out_of_sync: PathSample,
+    /// What the cluster holds and this device cannot store.
+    pub not_stored: Vec<NotStoredRow>,
     /// The devices in `shared_with`, each with when its latest acknowledgement of the folder
     /// was signed (Unix seconds), if one arrived.
     pub acks: Vec<MemberHeard>,

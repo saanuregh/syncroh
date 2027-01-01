@@ -141,6 +141,13 @@ fn case_clash_marked_on_insensitive_target() {
 
     assert!(unrepresentable(&paths, Target::default()).is_empty());
 
+    let android = Target {
+        no_special_chars: true,
+        ..Target::default()
+    };
+    let expected = BTreeMap::from([(path("what?.txt"), InvalidReason::WindowsName)]);
+    assert_eq!(unrepresentable(&paths, android), expected);
+
     let windows = Target {
         case_insensitive: true,
         windows_names: true,

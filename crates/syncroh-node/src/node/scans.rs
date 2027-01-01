@@ -194,6 +194,7 @@ impl Engine {
                 let runtime = self.folders.get_mut(folder).expect("checked above");
                 if scope == ScanScope::Full {
                     runtime.not_scanned_before = std::mem::take(&mut runtime.not_scanned);
+                    runtime.prune_step_errors();
                 }
                 self.feed(folder, Event::Scanned(report.result)).await;
                 if let Some(runtime) = self.folders.get_mut(folder) {

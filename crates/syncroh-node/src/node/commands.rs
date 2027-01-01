@@ -152,7 +152,13 @@ impl Engine {
                 return;
             }
         }
-        info!(folder, ?event, "folder report");
+        match &event {
+            StatusEvent::ApplyStuck { path } => {
+                let error = runtime.step_errors.get(path).map(String::as_str);
+                info!(folder, ?event, error, "folder report");
+            }
+            _ => info!(folder, ?event, "folder report"),
+        }
         runtime.record(event);
     }
 
@@ -294,6 +300,7 @@ impl Engine {
         };
         match outcome {
             Ok(outcome) => {
+                runtime.step_errors.remove(&path);
                 if let Some(copy) = outcome.conflict_copy {
                     info!(folder, %path, %copy, "kept the losing version as a conflict copy");
                     runtime.conflicts.push(copy.clone());
@@ -314,6 +321,7 @@ impl Engine {
             }
             Err(error) => {
                 debug!(folder, %path, %error, "step refused");
+                runtime.step_errors.insert(path.clone(), error.cause());
                 self.feed(folder, Event::ApplyFailed { path }).await;
             }
         }

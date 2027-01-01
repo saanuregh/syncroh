@@ -25,10 +25,10 @@ use syncroh_core::planner::{BlockRequest, Event, PauseReason, Planner, ScanScope
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use super::FolderState;
 use super::open::Opened;
 use super::run::{Engine, Internal, RescanKind, now};
 use super::scans::KnownMap;
-use super::{Detail, FolderState, FolderStatus};
 use crate::config::FolderConfig;
 use crate::scan::{FolderWatcher, IgnoreRules};
 use crate::storage::{FolderHandle, TrashContents};
@@ -152,6 +152,8 @@ pub(super) struct FolderRuntime {
     /// `not_scanned` before the full scan being handled, so only new paths are reported.
     pub(super) not_scanned_before: BTreeSet<NfcPath>,
     pub(super) reports: VecDeque<StatusEvent>,
+    /// Why the last step at a path failed, for the paths the planner reports as stuck.
+    pub(super) step_errors: BTreeMap<NfcPath, String>,
     /// The acknowledgement this run last sent (`acks.rs`).
     pub(super) ack_sent: Option<super::acks::AckSent>,
     pub(super) acks_fed: Option<super::acks::AcksFed>,
@@ -195,6 +197,7 @@ impl FolderRuntime {
             not_scanned: BTreeSet::new(),
             not_scanned_before: BTreeSet::new(),
             reports: VecDeque::new(),
+            step_errors: BTreeMap::new(),
             ack_sent: None,
             acks_fed: None,
         }
@@ -282,49 +285,6 @@ impl FolderRuntime {
                 .fetches
                 .values()
                 .any(|fetch| Self::fetch_busy(fetch, members))
-    }
-
-    pub(super) fn status(&self, members: &[syncroh_core::crypto::Fingerprint]) -> FolderStatus {
-        FolderStatus {
-            id: self.config.id.clone(),
-            path: self.root(),
-            state: self.state(),
-            busy: !self.is_idle(members),
-            pending_fetches: self.fetches.len(),
-            conflicts: self.conflicts.clone(),
-            not_scanned: self.not_scanned.iter().cloned().collect(),
-            reports: self.reports.iter().cloned().collect(),
-            held_deletes: self
-                .planner
-                .as_ref()
-                .map(|planner| Detail::of(planner.held_deletes()))
-                .unwrap_or_default(),
-            unsent: self
-                .planner
-                .as_ref()
-                .map(|planner| Detail::of(planner.unsent()))
-                .unwrap_or_default(),
-            waiting_scan: self
-                .planner
-                .as_ref()
-                .map(|planner| Detail::of(planner.waiting_scan()))
-                .unwrap_or_default(),
-            out_of_sync: self
-                .planner
-                .as_ref()
-                .map(|planner| Detail::of(planner.out_of_sync()))
-                .unwrap_or_default(),
-            compaction_waits: self
-                .planner
-                .as_ref()
-                .map(|planner| planner.compaction_waits())
-                .unwrap_or_default(),
-            absent: self
-                .planner
-                .as_ref()
-                .map(|planner| planner.absent_members())
-                .unwrap_or_default(),
-        }
     }
 }
 

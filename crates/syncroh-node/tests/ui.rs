@@ -9,8 +9,8 @@
 mod node_support;
 mod ui_support;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Instant;
 
 use node_support::*;
 use syncroh_node::api::{self, Command, Reply};
@@ -20,58 +20,6 @@ use ui_support::*;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
                    frame-ancestors 'none'";
-#[cfg(unix)]
-mod hostile {
-    pub const PATH: &str = "<script>x</script>";
-    pub const PATH_ESCAPED: &str = "&lt;script&gt;x&lt;/script&gt;";
-    pub const FILE: &str = "\"<img src=x>.txt";
-    pub const FILE_ESCAPED: &str = "&quot;&lt;img src=x&gt;.txt";
-}
-/// Windows allows no `<`, `>` or `"` in names.
-#[cfg(windows)]
-mod hostile {
-    pub const PATH: &str = "x' & y";
-    pub const PATH_ESCAPED: &str = "x&#39; &amp; y";
-    pub const FILE: &str = "&lt;img&gt;.txt";
-    pub const FILE_ESCAPED: &str = "&amp;lt;img&amp;gt;.txt";
-}
-
-/// A cluster of admin `a` and members `b` and `c`, with `photos` (at a path with markup in it
-/// on `a`) shared by `a` and `b`; `a`'s config names it `a"b`. Only `a` runs, with its UI.
-async fn admin_with_ui(a: &Device, b: &Device) -> (Cluster, Served, PathBuf) {
-    let c = Device::new("c", a.seed[0].wrapping_add(100));
-    let cluster = Cluster::with_admins(
-        1,
-        &[a.member(), b.member(), c.member()],
-        &[("photos", &["a", "b"])],
-        &[("a", a)],
-    );
-    let photos = folder_dir(a, hostile::PATH);
-    let text = config(
-        "a\"b",
-        Some(&cluster.root_fp()),
-        &[("photos", &photos)],
-        UI_ON,
-    );
-    std::fs::write(a.config_path(), text).unwrap();
-    let served = serve(a, a.start(&cluster).await.unwrap()).await;
-    (cluster, served, photos)
-}
-
-/// Starts `b` (no UI) and lets it and `a` find each other.
-async fn peer(a: &Device, node_a: &Node, b: &Device, cluster: &Cluster) -> (Node, PathBuf) {
-    let photos = folder_dir(b, "photos");
-    let text = config(
-        "b",
-        Some(&cluster.root_fp()),
-        &[("photos", &photos)],
-        "\n[ui]\nenable = false\n",
-    );
-    std::fs::write(b.config_path(), text).unwrap();
-    let node_b = b.start(cluster).await.unwrap();
-    introduce(a, node_a, b, &node_b);
-    (node_b, photos)
-}
 
 /// `b` deletes `name`, so `a` moves its copy to the trash when it applies the delete.
 async fn trash_on_a(node_a: &Node, node_b: &Node, b_photos: &Path, name: &str) {
@@ -81,14 +29,6 @@ async fn trash_on_a(node_a: &Node, node_b: &Node, b_photos: &Path, name: &str) {
     std::fs::remove_file(b_photos.join(name)).unwrap();
     sync(node_b).await;
     sync(node_a).await;
-}
-
-async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !check().await {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn folder_state(node: &Node, id: &str) -> FolderState {
@@ -124,7 +64,7 @@ async fn trip_guard(node: &Node, peer: &Node, dir: &Path, names: &[&str]) {
 async fn login_link_works_once_and_sets_a_strict_session_cookie() {
     let (a, b) = (Device::new("a", 61), Device::new("b", 62));
     let (_, served, _) = admin_with_ui(&a, &b).await;
-    let url = served.login_url().await.unwrap();
+    let url = served.login_url("/").await.unwrap();
     assert!(
         url.starts_with(&format!("http://{}/login?t=", served.addr())),
         "{url}"
@@ -650,7 +590,7 @@ async fn a_disabled_ui_opens_no_port() {
     let served = serve(&a, a.start(&cluster).await.unwrap()).await;
     assert_eq!(served.ui.address(), None);
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
-    let refused = served.login_url().await.unwrap_err();
+    let refused = served.login_url("/").await.unwrap_err();
     assert!(refused.contains("enable = false"), "{refused}");
     served.stop().await;
 }

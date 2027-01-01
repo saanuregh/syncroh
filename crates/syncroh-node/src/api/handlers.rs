@@ -170,8 +170,8 @@ pub async fn handle(node: &Arc<Node>, command: Command) -> Result<Reply, ApiErro
         }
         Command::DeviceJoin { link_or_words } => super::pairing::join(node, &link_or_words).await,
         Command::DeviceJoinConfirm { root } => super::pairing::confirm(node, &root).await,
-        Command::UiLogin => Ok(Reply::UiLogin {
-            url: node.ui().login_url().map_err(ApiError::new)?,
+        Command::UiLogin { page } => Ok(Reply::UiLogin {
+            url: node.ui().login_url(&page).map_err(ApiError::new)?,
         }),
     }
 }

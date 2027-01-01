@@ -52,7 +52,7 @@ use crate::crypto::{Fingerprint, SigningKey};
 use crate::guard::{DeleteGuard, DeleteSource, GuardSettings};
 use crate::ignore::reevaluate;
 use crate::index::{BaseInfo, DeviceShort, FileRecord, IndexEntry, LocalState, VersionVector};
-use crate::paths::{InvalidReason, NfcPath, Target};
+use crate::paths::{NfcPath, Target};
 use crate::policy::{Action, Authorizer, Decision, Principal, Resource};
 use crate::spec::EffectiveSpec;
 use apply::{Failed, Held, Op, Step};
@@ -276,7 +276,9 @@ impl Planner {
             Event::SpecChanged(spec) => self.set_spec(now, &spec, &mut out),
             Event::IgnoreChanged(matcher) => self.ignore_changed(now, matcher, &mut out),
             Event::Scanned(scan) => {
-                self.names_freed = true;
+                // Only a folder that was on another filesystem before has names to take here.
+                self.names_freed |=
+                    scan.scope == ScanScope::Full || !self.config.target.holds_every_entry();
                 self.on_scan(now, scan, &mut out);
             }
             Event::RemoteBatch(batch) => self.on_batch(now, batch, &mut out),
@@ -302,8 +304,10 @@ impl Planner {
         // published record rather than the unsigned one it replaces.
         self.publish_resolutions(now, &mut out);
         if self.phase == Phase::Running {
-            self.take_freed_names(now, &mut out);
             self.retry_waiting(now, &mut out);
+            if self.take_freed_names(now, &mut out) {
+                self.retry_waiting(now, &mut out);
+            }
             self.publish_resolutions(now, &mut out);
         }
         self.prune_committed();
@@ -375,23 +379,6 @@ impl Planner {
     /// create its name (decision 68).
     pub fn waiting_scan(&self) -> impl Iterator<Item = &NfcPath> {
         self.unmerged.keys()
-    }
-
-    /// What the cluster holds and this device cannot store, and why (decision 18).
-    pub fn not_stored(&self) -> impl Iterator<Item = (&NfcPath, InvalidReason)> {
-        self.index
-            .iter()
-            .filter_map(|(path, entry)| match entry.local {
-                LocalState::Invalid(reason) if !entry.record.deleted => Some((path, reason)),
-                _ => None,
-            })
-    }
-
-    /// Paths whose step failed with the disk unchanged, until a retry works or the path changes.
-    pub fn stuck(&self) -> impl Iterator<Item = &NfcPath> {
-        self.stuck
-            .iter()
-            .filter(|path| self.failed.contains_key(path) || self.ops.contains_key(path))
     }
 
     /// The content hash and path of every file the index holds as present on this device,

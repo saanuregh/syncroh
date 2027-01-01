@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use super::auth::FORM_TOKEN_FIELD;
-pub(super) use crate::text::{count, short_fingerprint, span};
+pub(super) use crate::text::{count, short_fingerprint, span, url_part};
 
 /// Text made safe for HTML content and quoted attribute values.
 pub(super) struct Esc<'a>(&'a str);
@@ -37,19 +37,6 @@ impl fmt::Display for Esc<'_> {
         }
         f.write_str(rest)
     }
-}
-
-/// `text` percent-encoded for one URL path segment or query value.
-pub(super) fn url_part(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 /// A state shown as a glyph and a word; only exceptions (`warn`, `bad`, `wait`) are pills.

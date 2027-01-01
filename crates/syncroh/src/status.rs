@@ -141,6 +141,7 @@ pub(crate) fn folder_line(folder: &FolderRow) -> String {
         ("not-sent", folder.unsent.count),
         ("waiting-scan", folder.waiting_scan.count),
         ("out-of-sync", folder.out_of_sync.count),
+        ("not-stored", folder.not_stored_count()),
     ] {
         if count > 0 {
             line += &format!(" {label}={count}");
@@ -218,6 +219,15 @@ fn folder_details(folder: &FolderRow) {
             folder.id
         );
         sample_lines(out_of_sync);
+    }
+    for row in &folder.not_stored {
+        out!(
+            "  {} file{} not stored on this device: {}",
+            row.paths.count,
+            plural(row.paths.count),
+            row.why.note()
+        );
+        sample_lines(&row.paths);
     }
 }
 

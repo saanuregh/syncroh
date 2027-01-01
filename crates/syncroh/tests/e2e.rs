@@ -476,6 +476,39 @@ fn receive_only_edits_are_not_accepted() {
     );
 }
 
+/// `status` lists what this device could not store, and why, until it can (decision 18).
+#[cfg(unix)]
+#[test]
+fn status_lists_a_file_that_could_not_be_stored() {
+    use std::os::unix::fs::PermissionsExt;
+    let trio = Trio::start(Options::default());
+    write(trio.a(), "locked/old.txt", "old");
+    sync_from(trio.a(), &[trio.b(), trio.c()]);
+    assert_has(trio.b(), "locked/old.txt", "old");
+    let locked = file(trio.b(), "locked");
+    let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    if fs::write(locked.join("root-writes-anywhere"), "").is_ok() {
+        return;
+    }
+    write(trio.a(), "locked/new.txt", "new");
+    sync(trio.a());
+    wait_until("B lists the file", || {
+        trio.b().ok(&["status"]).contains(" not-stored=1")
+    });
+    let status = trio.b().ok(&["status", "-v"]);
+    assert!(
+        status.contains("1 file not stored on this device: Permission denied"),
+        "{status}"
+    );
+    assert!(status.contains("    locked/new.txt"), "{status}");
+    allow(0o700);
+    sync(trio.b());
+    assert_has(trio.b(), "locked/new.txt", "new");
+    let status = trio.b().ok(&["status"]);
+    assert!(!status.contains("not-stored"), "{status}");
+}
+
 /// After the admin removes B, B's later edits reach neither A nor C, and A refuses B's
 /// connections, while A and C keep syncing.
 #[test]

@@ -4,7 +4,7 @@
 
 //! Path safety, NFC keys, and the case and Windows name rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,9 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 const METADATA_DIR: &str = ".syncroh";
 const METADATA_DIR_SHORT_PREFIX: &str = "syncro~";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, thiserror::Error,
+)]
 pub enum PathError {
     #[error("path is empty")]
     Empty,
@@ -32,11 +34,13 @@ pub enum PathError {
 }
 
 /// Why a name is skipped on this device and listed in `syncroh status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InvalidReason {
     NotUtf8,
     NormalizationTwin,
     CaseClash,
+    /// The system or the filesystem does not allow the name ([`Target::windows_names`],
+    /// [`Target::no_special_chars`]).
     WindowsName,
     Unsafe(PathError),
     /// The entry is a symlink and this device's filesystem has none ([`Target::no_symlinks`]).
@@ -177,7 +181,7 @@ fn strip_ignorable(text: &str) -> String {
 
 /// Upper then lower case approximates full case folding (`ſ` and `S` both become `s`), so a
 /// name matches more spellings, never fewer.
-fn case_fold(text: &str) -> String {
+pub(crate) fn case_fold(text: &str) -> String {
     let nfc: String = text.nfc().collect();
     nfc.to_uppercase().to_lowercase().nfc().collect()
 }
@@ -233,6 +237,9 @@ pub fn check_local_names(disk_names: &[Vec<u8>]) -> Vec<LocalName> {
 pub struct Target {
     pub case_insensitive: bool,
     pub windows_names: bool,
+    /// Names cannot have the characters Windows forbids (Android shared storage, FAT, exFAT);
+    /// the other Windows rules do not apply.
+    pub no_special_chars: bool,
     /// Exec bits are not stored (FAT, exFAT, Windows, Android shared storage). What a scan
     /// reads there says nothing, so this device never changes a file's bit in its records.
     pub no_exec_bit: bool,
@@ -244,38 +251,72 @@ pub struct Target {
 impl Target {
     /// Whether every entry can be created here, whatever its name and kind.
     pub fn holds_every_entry(self) -> bool {
-        !self.case_insensitive && !self.windows_names && !self.no_symlinks
+        !self.case_insensitive && !self.windows_names && !self.no_special_chars && !self.no_symlinks
     }
 }
 
 /// Returns the paths whose names cannot exist on `target`, with the reason. Every member of a case
 /// clash is listed, including paths under clashing directories, so none overwrites another.
 pub fn unrepresentable(paths: &[NfcPath], target: Target) -> BTreeMap<NfcPath, InvalidReason> {
-    let mut invalid = BTreeMap::new();
-    if target.windows_names {
-        for path in paths {
-            if path.components().any(is_windows_invalid) {
-                invalid.insert(path.clone(), InvalidReason::WindowsName);
-            }
-        }
-    }
+    let mut invalid: BTreeMap<NfcPath, InvalidReason> = paths
+        .iter()
+        .filter(|path| refused_name(path, target))
+        .map(|path| (path.clone(), InvalidReason::WindowsName))
+        .collect();
     if target.case_insensitive {
-        let folded: Vec<String> = paths.iter().map(|path| case_fold(path.as_str())).collect();
-        let spellings: Vec<(&str, &str)> = paths
-            .iter()
-            .zip(&folded)
-            .map(|(path, key)| (path.as_str(), key.as_str()))
-            .collect();
-        let clashes = clashing(&spellings);
+        let mut names = CaseNames::default();
         for path in paths {
-            if clashes.contains(path.as_str()) {
-                invalid
-                    .entry(path.clone())
-                    .or_insert(InvalidReason::CaseClash);
-            }
+            names.add(path);
+        }
+        for path in paths.iter().filter(|path| names.clash(path)) {
+            invalid
+                .entry(path.clone())
+                .or_insert(InvalidReason::CaseClash);
         }
     }
     invalid
+}
+
+/// Whether `target` does not allow the name of `path` or of a directory above it, whatever else
+/// is there.
+pub(crate) fn refused_name(path: &NfcPath, target: Target) -> bool {
+    if target.windows_names {
+        path.components().any(is_windows_invalid)
+    } else {
+        target.no_special_chars && path.components().any(has_special_char)
+    }
+}
+
+/// Names on a case-insensitive filesystem, with the directories above them.
+#[derive(Default)]
+pub(crate) struct CaseNames<'a>(HashMap<String, BTreeSet<&'a str>>);
+
+impl<'a> CaseNames<'a> {
+    pub(crate) fn add(&mut self, path: &'a NfcPath) {
+        let key = case_fold(path.as_str());
+        for (spelling, key) in prefixes(path.as_str()).zip(prefixes(&key)) {
+            match self.0.get_mut(key) {
+                Some(spellings) => {
+                    spellings.insert(spelling);
+                }
+                None => {
+                    self.0.insert(key.to_owned(), BTreeSet::from([spelling]));
+                }
+            }
+        }
+    }
+
+    /// Whether `path` or a directory above it is there in another spelling.
+    pub(crate) fn clash(&self, path: &NfcPath) -> bool {
+        let key = case_fold(path.as_str());
+        prefixes(path.as_str())
+            .zip(prefixes(&key))
+            .any(|(spelling, key)| {
+                self.0
+                    .get(key)
+                    .is_some_and(|there| there.iter().any(|other| *other != spelling))
+            })
+    }
 }
 
 /// Takes `(spelling, key)` pairs whose components line up and returns the spellings that have a
@@ -297,7 +338,7 @@ fn clashing<'a>(paths: &[(&'a str, &str)]) -> BTreeSet<&'a str> {
         .collect()
 }
 
-fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
         .map(|(end, _)| &path[..end])
         .chain(std::iter::once(path))
@@ -309,13 +350,15 @@ const WINDOWS_RESERVED: &[&str] = &[
     "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
+fn has_special_char(name: &str) -> bool {
+    name.chars()
+        .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
+}
+
 fn is_windows_invalid(name: &str) -> bool {
-    let bad_char = name
-        .chars()
-        .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'));
     let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let reserved = WINDOWS_RESERVED
         .iter()
         .any(|reserved| base.to_uppercase() == *reserved);
-    bad_char || reserved || name.ends_with(['.', ' '])
+    has_special_char(name) || reserved || name.ends_with(['.', ' '])
 }

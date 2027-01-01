@@ -125,7 +125,7 @@ fn need_card(need: ReadSignal<Need>, open: impl Fn(Route) + Copy + 'static) -> V
     block().bg(token("warn-background")).child(pressed(
         line(None, subject, Some(quiet(what)), Some(forward())),
         move || format!("{}: {}", subject(), what()),
-        move || open(Route::Manage),
+        move || open(Route::Manage(need.with_untracked(Need::page))),
     ))
 }
 

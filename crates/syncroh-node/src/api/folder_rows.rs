@@ -13,8 +13,8 @@ use syncroh_core::planner::PauseReason;
 use syncroh_core::spec::EffectiveSpec;
 
 use super::handlers::{failed, log_if_enrolled, node_status};
-use super::{ApiError, FolderRow, MemberHeard, PathSample};
-use crate::node::{Detail, FolderState, FolderStatus, Node, NodeStatus};
+use super::{ApiError, FolderRow, MemberHeard, NotStoredRow, PathSample};
+use crate::node::{Detail, FolderState, FolderStatus, Node, NodeStatus, NotStored};
 
 /// One row per running folder, with the other devices the effective spec shares it with, when
 /// each last acknowledged it, and the conflict copies its index holds.
@@ -75,6 +75,7 @@ pub(super) async fn folder_rows_of(
                 unsent: path_sample(&folder.unsent),
                 waiting_scan: path_sample(&folder.waiting_scan),
                 out_of_sync: path_sample(&folder.out_of_sync),
+                not_stored: folder.not_stored.iter().map(not_stored_row).collect(),
                 acks,
                 compaction_waits_on: compaction_waits_on(effective.as_ref(), folder),
                 absent: names(&folder.absent),
@@ -116,6 +117,13 @@ fn compaction_waits_on(effective: Option<&EffectiveSpec>, folder: &FolderStatus)
             })
         })
         .collect()
+}
+
+fn not_stored_row((why, paths): (&NotStored, &Detail)) -> NotStoredRow {
+    NotStoredRow {
+        why: why.into(),
+        paths: path_sample(paths),
+    }
 }
 
 fn path_sample(detail: &Detail) -> PathSample {

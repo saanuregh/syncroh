@@ -11,6 +11,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use syncroh_node::api::{self, ApiListener, Command, Reply};
 use syncroh_node::ui::{self, UiServer};
@@ -91,20 +92,22 @@ impl Served {
     }
 
     /// `Command::UiLogin` over the API socket, as `syncroh ui` sends it.
-    pub async fn login_url(&self) -> Result<String, String> {
-        let socket = self.socket.clone();
-        tokio::task::spawn_blocking(move || match api::call(&socket, Command::UiLogin) {
-            Ok(Reply::UiLogin { url }) => Ok(url),
-            Ok(other) => panic!("unexpected {other:?}"),
-            Err(error) => Err(error.to_string()),
-        })
+    pub async fn login_url(&self, page: &str) -> Result<String, String> {
+        let (socket, page) = (self.socket.clone(), page.to_owned());
+        tokio::task::spawn_blocking(
+            move || match api::call(&socket, Command::UiLogin { page }) {
+                Ok(Reply::UiLogin { url }) => Ok(url),
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(error) => Err(error.to_string()),
+            },
+        )
         .await
         .unwrap()
     }
 
     /// A client signed in through a fresh login link.
     pub async fn client(&self) -> Client {
-        let url = self.login_url().await.unwrap();
+        let url = self.login_url("/").await.unwrap();
         let path = url
             .strip_prefix(&format!("http://{}", self.addr()))
             .expect("the link names the UI's address");
@@ -121,6 +124,67 @@ impl Served {
         self.api.await.unwrap();
         let node = Arc::into_inner(self.node).expect("only the test holds the node");
         node.stop().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub mod hostile {
+    pub const PATH: &str = "<script>x</script>";
+    pub const PATH_ESCAPED: &str = "&lt;script&gt;x&lt;/script&gt;";
+    pub const FILE: &str = "\"<img src=x>.txt";
+    pub const FILE_ESCAPED: &str = "&quot;&lt;img src=x&gt;.txt";
+}
+/// Windows allows no `<`, `>` or `"` in names.
+#[cfg(windows)]
+pub mod hostile {
+    pub const PATH: &str = "x' & y";
+    pub const PATH_ESCAPED: &str = "x&#39; &amp; y";
+    pub const FILE: &str = "&lt;img&gt;.txt";
+    pub const FILE_ESCAPED: &str = "&amp;lt;img&amp;gt;.txt";
+}
+
+/// A cluster of admin `a` and members `b` and `c`, with `photos` (at a path with markup in it
+/// on `a`) shared by `a` and `b`; `a`'s config names it `a"b`. Only `a` runs, with its UI.
+pub async fn admin_with_ui(a: &Device, b: &Device) -> (Cluster, Served, PathBuf) {
+    let c = Device::new("c", a.seed[0].wrapping_add(100));
+    let cluster = Cluster::with_admins(
+        1,
+        &[a.member(), b.member(), c.member()],
+        &[("photos", &["a", "b"])],
+        &[("a", a)],
+    );
+    let photos = folder_dir(a, hostile::PATH);
+    let text = config(
+        "a\"b",
+        Some(&cluster.root_fp()),
+        &[("photos", &photos)],
+        UI_ON,
+    );
+    std::fs::write(a.config_path(), text).unwrap();
+    let served = serve(a, a.start(&cluster).await.unwrap()).await;
+    (cluster, served, photos)
+}
+
+/// Starts `b` (no UI) and lets it and `a` find each other.
+pub async fn peer(a: &Device, node_a: &Node, b: &Device, cluster: &Cluster) -> (Node, PathBuf) {
+    let photos = folder_dir(b, "photos");
+    let text = config(
+        "b",
+        Some(&cluster.root_fp()),
+        &[("photos", &photos)],
+        "\n[ui]\nenable = false\n",
+    );
+    std::fs::write(b.config_path(), text).unwrap();
+    let node_b = b.start(cluster).await.unwrap();
+    introduce(a, node_a, b, &node_b);
+    (node_b, photos)
+}
+
+pub async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !check().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

@@ -75,7 +75,7 @@ pub use rotation::RotationPlan;
 use run::Engine;
 pub use snapshot::SnapshotPlan;
 pub use state_dir::create_state_dir;
-pub use status::{Detail, FolderState, FolderStatus, NodeStatus, PeerStatus};
+pub use status::{Detail, FolderState, FolderStatus, NodeStatus, NotStored, PeerStatus};
 
 pub const STORE_FILE_NAME: &str = "index.redb";
 const STOP_RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);

@@ -180,6 +180,11 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
+    /// Whether nothing is on disk at the path of a step that stored this entry.
+    pub(crate) fn frees_name(&self) -> bool {
+        self.record.deleted || self.local != LocalState::Present
+    }
+
     /// What a scan does when the path is not on disk.
     pub fn missing_on_disk(&self) -> MissingAction {
         if self.record.deleted {
