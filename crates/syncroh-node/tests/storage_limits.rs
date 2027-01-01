@@ -49,6 +49,16 @@ impl Device {
         let root = PathBuf::from("/folder");
         fs.user_create_dir(&root, ".syncroh").unwrap();
         let folder = fs.open_folder(&root, FolderSettings::default()).unwrap();
+        Device::with_folder(fs, root, folder, key, spec)
+    }
+
+    fn with_folder(
+        fs: MemFs,
+        root: PathBuf,
+        folder: FolderHandle,
+        key: Arc<SigningKey>,
+        spec: &EffectiveSpec,
+    ) -> Device {
         let config = PlannerConfig {
             folder: PHOTOS.to_owned(),
             cluster_id: device_key(1).public().fingerprint(),
@@ -129,6 +139,19 @@ impl Device {
 
 impl Pair {
     fn new(limited: MemFs) -> Pair {
+        Pair::with_limited(|key, spec| Device::new(limited, key, spec))
+    }
+
+    /// `limited` is the folder at `root` on this computer's disk; a test reads and changes its
+    /// files there.
+    fn on_disk(root: &Path) -> Pair {
+        Pair::with_limited(|key, spec| {
+            let folder = open_local(LocalFs::new(), root);
+            Device::with_folder(MemFs::new(), root.to_owned(), folder, key, spec)
+        })
+    }
+
+    fn with_limited(limited: impl FnOnce(Arc<SigningKey>, &EffectiveSpec) -> Device) -> Pair {
         let keys = [device_key(2), device_key(3)];
         let members: BTreeSet<_> = keys.iter().map(|key| key.public().fingerprint()).collect();
         let device = |name: &str| EffectiveDevice {
@@ -154,7 +177,7 @@ impl Pair {
         let [first, second] = keys;
         Pair {
             capable: Device::new(MemFs::new(), first, &spec),
-            limited: Device::new(limited, second, &spec),
+            limited: limited(second, &spec),
             clock: 0,
         }
     }
@@ -433,5 +456,91 @@ fn a_name_with_a_refused_character_is_listed_until_it_is_renamed() {
     assert_eq!(
         pair.limited.read("at 10.30.txt").as_deref(),
         Some(&b"notes"[..])
+    );
+}
+
+/// On the disk of this computer, which ignores case on macOS and Windows. The other device is in
+/// memory, where both names can exist.
+#[test]
+fn names_that_differ_only_in_case_on_a_real_disk() {
+    let root = local_root();
+    let mut pair = Pair::on_disk(root.path());
+    let ignores_case = pair.limited.folder.target().case_insensitive;
+    // A Mac can have a disk that does not; GitHub's has none.
+    if cfg!(windows) || (cfg!(target_os = "macos") && std::env::var_os("GITHUB_ACTIONS").is_some())
+    {
+        assert!(ignores_case, "this run tests nothing");
+    }
+    let on_disk = || -> Vec<(String, String)> {
+        let mut files: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != ".syncroh")
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                (name, fs::read_to_string(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let files = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+            .collect()
+    };
+    let skipped = |pair: &Pair| -> Vec<String> {
+        let not_stored = pair.limited.planner.not_stored();
+        not_stored
+            .map(|(path, reason)| {
+                assert_eq!(reason, InvalidReason::CaseClash);
+                path.to_string()
+            })
+            .collect()
+    };
+    let remove = |pair: &Pair, name: &str| {
+        let capable = &pair.capable;
+        capable.fs.user_remove(&capable.root, name).unwrap();
+    };
+
+    pair.capable.write("Same.txt", b"upper", T1);
+    pair.capable.write("same.txt", b"lower", T1);
+    let [_, by_limited] = pair.sync();
+    assert_eq!(by_limited, []);
+    if !ignores_case {
+        assert_eq!(
+            on_disk(),
+            files(&[("Same.txt", "upper"), ("same.txt", "lower")])
+        );
+        return;
+    }
+    assert_eq!(on_disk(), []);
+    assert_eq!(skipped(&pair), ["Same.txt", "same.txt"]);
+
+    // The other one arrives once one is gone, and follows a rename that changes only the case.
+    remove(&pair, "same.txt");
+    let [_, by_limited] = pair.sync();
+    assert_eq!(by_limited, []);
+    assert_eq!(on_disk(), files(&[("Same.txt", "upper")]));
+    remove(&pair, "Same.txt");
+    pair.capable.write("SAME.txt", b"upper", T2);
+    let [_, by_limited] = pair.sync();
+    assert_eq!(by_limited, []);
+    assert_eq!(on_disk(), files(&[("SAME.txt", "upper")]));
+
+    // A file that is here already stays untouched until its user deletes it.
+    pair.capable.write("same.txt", b"lower", T3);
+    pair.sync();
+    assert_eq!(on_disk(), files(&[("SAME.txt", "upper")]));
+    assert_eq!(skipped(&pair), ["same.txt"]);
+    fs::remove_file(root.path().join("SAME.txt")).unwrap();
+    pair.sync();
+    assert_eq!(on_disk(), files(&[("same.txt", "lower")]));
+    assert_eq!(skipped(&pair), [""; 0]);
+    assert_eq!(pair.capable.read("SAME.txt"), None);
+    assert_eq!(
+        pair.capable.read("same.txt").as_deref(),
+        Some(&b"lower"[..])
     );
 }
