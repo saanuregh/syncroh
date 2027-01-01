@@ -58,9 +58,9 @@ fn unignore_never_emits_tombstone() {
 
     let clash = LocalState::Invalid(InvalidReason::CaseClash);
     let ignored_clash = reevaluate(&entry.record.path, clash, ignores_build);
-    assert_eq!(ignored_clash, clash);
+    assert_eq!(ignored_clash, LocalState::Ignored);
     assert_eq!(
-        reevaluate(&entry.record.path, ignored_clash, ignores_nothing),
+        reevaluate(&entry.record.path, clash, ignores_nothing),
         clash
     );
 }

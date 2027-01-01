@@ -13,6 +13,7 @@ use super::{
 };
 use crate::crypto::SigningKey;
 use crate::guard::DeleteGuard;
+use crate::ignore::reevaluate;
 use crate::index::{FileRecord, LocalState};
 use crate::spec::EffectiveSpec;
 
@@ -45,6 +46,11 @@ impl Planner {
             if lacks_kind(entry.local) && !planner.config.target.no_symlinks {
                 entry.local = LocalState::NeedsScan;
             }
+            // The patterns may have changed while the folder did not run.
+            let kind = entry.record.kind;
+            entry.local = reevaluate(&entry.record.path, entry.local, |path| {
+                planner.config.is_ignored.matches(path, kind)
+            });
             planner.index.insert(entry.record.path.clone(), entry);
         }
         for record in state.unsent {

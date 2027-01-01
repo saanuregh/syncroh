@@ -10,15 +10,17 @@ use crate::paths::NfcPath;
 
 /// The local state after the patterns change. A newly ignored path keeps its record, so other
 /// devices keep the file; a path that stops being ignored waits for the next scan, so a missing
-/// file is pulled rather than deleted. Invalid and not-stored paths keep their state either
-/// way, so un-ignoring never pulls a name this device cannot hold.
+/// file is pulled rather than deleted, after the name check where this device could not hold it
+/// before. Not-stored paths keep their state either way.
 pub fn reevaluate(
     path: &NfcPath,
     state: LocalState,
     is_ignored: impl Fn(&NfcPath) -> bool,
 ) -> LocalState {
     match (is_ignored(path), state) {
-        (true, LocalState::Present | LocalState::NeedsScan) => LocalState::Ignored,
+        (true, LocalState::Present | LocalState::NeedsScan | LocalState::Invalid(_)) => {
+            LocalState::Ignored
+        }
         (false, LocalState::Ignored) => LocalState::NeedsScan,
         (_, other) => other,
     }

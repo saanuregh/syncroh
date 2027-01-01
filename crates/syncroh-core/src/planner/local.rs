@@ -114,6 +114,7 @@ impl Planner {
         let mut pulls = Vec::new();
         let mut confirmed_deleted = Vec::new();
         let mut refused = Vec::new();
+        let mut ignored = Vec::new();
         for (path, entry) in &self.index {
             let skip = seen.contains(path)
                 || parked.contains(path)
@@ -127,6 +128,12 @@ impl Planner {
                 // The folder was on another filesystem before: no user deleted this symlink.
                 MissingAction::Tombstone if self.refused_kind(&entry.record).is_some() => {
                     refused.push(path.clone());
+                }
+                // Ignored while its step was under way. The scan leaves it out, so nobody deleted it.
+                MissingAction::Tombstone
+                    if self.config.is_ignored.matches(path, entry.record.kind) =>
+                {
+                    ignored.push(path.clone());
                 }
                 MissingAction::Tombstone if self.on_disk(path) => deletes.push(path.clone()),
                 MissingAction::Pull => pulls.push(Step::take(entry.record.clone())),
@@ -146,6 +153,11 @@ impl Planner {
         for path in confirmed_deleted {
             if let Some(entry) = self.index.get_mut(&path) {
                 entry.local = LocalState::Present;
+            }
+        }
+        for path in ignored {
+            if let Some(entry) = self.index.get_mut(&path) {
+                entry.local = LocalState::Ignored;
             }
         }
         for path in refused {
