@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::limits::lacks_kind;
+use super::names::lacks_name;
 use super::unmerged::awaits_holding;
 use super::{Command, Held, Phase, Planner, Step};
 use crate::conflict::{self, Resolution, same_payload};
@@ -139,6 +140,7 @@ impl Planner {
             } else {
                 entry.local
             };
+            self.names_freed |= lacks_name(local);
             self.store(record, local, entry.disk_name);
         }
         self.run_steps(now, steps, Some(DeleteSource::Incoming), out);

@@ -3,15 +3,64 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The name check (decision 18): steps that would create a name, or a symlink, this device
-//! cannot hold.
+//! cannot hold, and taking those names once it can.
 
 use std::collections::BTreeMap;
 
+use std::time::Duration;
+
+use super::limits::lacks_kind;
 use super::{Command, DiskState, Planner, StatusEvent, Step};
+use crate::guard::DeleteSource;
 use crate::index::{FileRecord, LocalState};
 use crate::paths::{InvalidReason, NfcPath, unrepresentable};
 
+/// Whether this device lacks the entry only because of its name.
+pub(super) fn lacks_name(local: LocalState) -> bool {
+    matches!(local, LocalState::Invalid(_)) && !lacks_kind(local)
+}
+
 impl Planner {
+    /// Takes the skipped names that fit by now: what they clashed with was deleted or renamed,
+    /// or the folder moved to another filesystem. Names that clash only with each other all
+    /// stay skipped, as when they arrived. A delete of this device's own at such a name becomes
+    /// an ordinary one, so the records held unmerged there merge (decision 68).
+    pub(super) fn take_freed_names(&mut self, now: Duration, out: &mut Vec<Command>) {
+        if self.send_only || !std::mem::take(&mut self.names_freed) {
+            return;
+        }
+        let skipped: Vec<NfcPath> = self
+            .index
+            .iter()
+            .filter(|(path, entry)| {
+                lacks_name(entry.local)
+                    && (!entry.record.deleted || self.unmerged.contains_key(*path))
+                    && self.settled(path)
+                    && !self.failed.contains_key(*path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if skipped.is_empty() {
+            return;
+        }
+        let invalid = self.invalid_names(self.names_in_use(&[]), skipped.clone());
+        let mut steps = Vec::new();
+        for path in skipped {
+            if invalid.contains_key(&path) {
+                continue;
+            }
+            let Some(entry) = self.index.get_mut(&path) else {
+                continue;
+            };
+            if entry.record.deleted {
+                entry.local = LocalState::Present;
+            } else {
+                steps.push(Step::take(entry.record.clone()));
+            }
+        }
+        self.run_steps(now, steps, Some(DeleteSource::Incoming), out);
+    }
+
     /// Drops steps that would create a name this device cannot hold (decision 18), or a symlink
     /// where it can have none ([`super::limits`]). A conflict copy name that cannot exist falls
     /// back to the trash for a local loser; for a remote one it is skipped, and this device

@@ -41,6 +41,15 @@ pub(super) struct Op {
     pub(super) resolution: bool,
 }
 
+impl Op {
+    /// Whether this step takes an entry away without putting another in its place.
+    pub(super) fn deletes(&self) -> bool {
+        self.commit
+            .as_ref()
+            .is_some_and(|entry| entry.record.deleted)
+    }
+}
+
 /// A failed step's records, parked until a rescan shows the disk changed, a new record for the
 /// path arrives, a step above or below it completes, or a full scan retries it.
 pub(super) struct Failed {

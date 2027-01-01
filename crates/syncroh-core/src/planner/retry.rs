@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{
-    Command, DiskState, Failed, Held, Planner, ScanResult, ScanScope, StatusEvent, is_under,
+    Command, DiskState, Failed, Held, Op, Planner, ScanResult, ScanScope, StatusEvent, is_under,
 };
 use crate::guard::DeleteSource;
 use crate::index::{FileRecord, LocalState, VectorOrder};
@@ -50,7 +50,10 @@ impl Planner {
             return;
         };
         if let Some(entry) = op.commit {
+            let deleted = entry.record.deleted;
             self.commit_step(entry, op.resolution);
+            // Once after many deletes: looking for free names reads the whole index.
+            self.names_freed |= deleted && !self.ops.values().any(Op::deletes);
         }
         self.copy_done(path);
         self.stuck.remove(path);

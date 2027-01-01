@@ -10,6 +10,7 @@ use crate::planner_support::*;
 use crate::sim::Sim;
 use syncroh_core::conflict::{conflict_copy_name, resolve};
 use syncroh_core::index::{IndexEntry, LocalState, VectorOrder};
+use syncroh_core::paths::unrepresentable;
 
 /// After draining: every node holds the same record for every path, nothing is left pending,
 /// and each disk matches its index for live paths. A record waiting for content no node
@@ -173,8 +174,37 @@ pub fn converged(sim: &Sim) -> Vec<String> {
             broken.push(format!("{}: folder still paused: {reason:?}", node.name));
         }
         broken.extend(disk_matches_index(sim, node.name, &node.fs, state));
+        if !send_only(node) {
+            let takeable =
+                |record: &FileRecord| !sim.revoked_at(&record.path) && !unavailable(record);
+            broken.extend(skipped_for_nothing(node.name, &node.fs, state, takeable));
+        }
     }
     broken
+}
+
+/// A name skipped for a clash must still clash with one on disk or another skipped one.
+fn skipped_for_nothing(
+    name: &str,
+    fs: &crate::fs::FakeFs,
+    state: &PlannerState,
+    takeable: impl Fn(&FileRecord) -> bool,
+) -> Vec<String> {
+    let skipped: Vec<&FileRecord> = state
+        .entries
+        .iter()
+        .filter(|entry| entry.local == LocalState::Invalid(InvalidReason::CaseClash))
+        .map(|entry| &entry.record)
+        .filter(|record| !record.deleted)
+        .collect();
+    let mut names: Vec<NfcPath> = fs.entries().into_iter().map(|(path, _)| path).collect();
+    names.extend(skipped.iter().map(|record| record.path.clone()));
+    let clashes = unrepresentable(&names, fs.target());
+    skipped
+        .into_iter()
+        .filter(|record| takeable(record) && !clashes.contains_key(&record.path))
+        .map(|record| format!("{name}: {} is skipped for nothing", describe(Some(record))))
+        .collect()
 }
 
 fn same_but_mtime(a: &FileRecord, b: &FileRecord) -> bool {
